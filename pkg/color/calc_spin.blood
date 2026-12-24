@@ -35,9 +35,13 @@ const SP_PATIENCE: u64 = 500
     }
     let base = p.scratch
     let side = base + loop_rows(l) * STRIDE
-    ws.ids.clear()
     ws.keys.clear()
-    for i in 0..n { ws.ids.push(i.to_u32()) }
+    if ws.ids.len() < BATCH {
+        ws.ids = Vec.filled(BATCH, 0)
+        ws.stay = Vec.filled(BATCH, 0)
+        ws.done = Vec.filled(BATCH, 0)
+    }
+    for i in 0..n { ws.ids[i] = i.to_u32() }
     for j in 0..vars {
         let at = row(l, base, j, 0)
         match l.roles[j].class {
@@ -49,7 +53,7 @@ const SP_PATIENCE: u64 = 500
     let live = n
     let left = total
     // Rounds of this stage, those since the state was saved and those after which it is saved again.
-    let stage: u64 = if l.kernel.code.len() > SP_HEAVY { 4 } else { 8 }
+    let stage: u64 = if l.kernel.code.len() > SP_HEAVY { 2 } else { 8 }
     let since: u64 = 0
     let save: u64 = 0
     let many = true
@@ -67,30 +71,20 @@ const SP_PATIENCE: u64 = 500
         let chunks = std.num.max(std.num.min(stage, left) / k, 1)
         p.chunk(l, k, chunks, live, many, ws.fast, mut ws.mem, base)
         // Lanes that go on, lanes that will never change again, and lanes in longer cycles.
-        ws.stay.clear()
-        ws.done.clear()
-        let period = row_period(l, base)
-        let rounds = row_rounds(l, base)
-        for i in 0..live {
-            let q = ws.mem[period + i].to_bits()
-            if q == 0 { ws.stay.push(i.to_u32()) } else { ws.done.push(i.to_u32()) }
-        }
-        if !ws.done.is_empty() {
-            for x in 0..ws.done.len() {
+        let (stay, flat, turning) = ws.sort_lanes(row_period(l, base), live)
+        if stay < live {
+            for x in live - turning..live {
                 let i = ws.done[x].to_u64()
-                let q = ws.mem[period + i].to_bits()
-                let did = ws.mem[rounds + i].to_bits()
-                let id = ws.ids[i].to_u64()
-                let more = left - did
-                let turn = q & PERIOD_MASK
-                if turn == 1 { l.rest(binds, id, q, more, mut ws, base, i) } else { l.around(binds, id, since + turn, since + did, more, mut ws, base, side, i) }
+                let did = ws.mem[row_rounds(l, base) + i].to_bits()
+                l.around(binds, ws.ids[i].to_u64(), since + (ws.mem[row_period(l, base) + i].to_bits() & PERIOD_MASK), since + did, left - did, mut ws, base, side, i)
             }
-            for j in 0..vars { l.close_ranks(j, base, mut ws) }
-            for q in 0..ws.stay.len() { ws.ids[q] = ws.ids[ws.stay[q].to_u64()] }
+            for j in 0..vars { l.rest(j, binds[j].to_u64(), flat, left, mut ws, base) }
+            for j in 0..vars { l.close_ranks(j, base, stay, mut ws) }
+            for q in 0..stay { ws.ids[q] = ws.ids[ws.stay[q].to_u64()] }
         }
         // Where many stop, running without looking and going back costs more than it saves.
-        many = ws.done.len() * 32 > live || chunks * k < 32
-        live = ws.stay.len()
+        many = (live - stay) * 32 > live || chunks * k < 32
+        live = stay
         left -= k * chunks
         since += k * chunks
         stage = std.num.min(stage + stage / 2 + 2, if done > 1024 { 384 } else { 64 })
@@ -111,14 +105,44 @@ const SP_PATIENCE: u64 = 500
     }
     if ws.open.is_empty() { 0 } else { left }
 }
-/// Lane `i` stays as it is for its last `more` rounds; `q` says which counters go on.
-@overflow(wrap) priv fn Loop.rest(l: Loop, binds: [u32], id: u64, q: u64, more: u64, mut ws: Work, base: u64, i: u64) {
-    for j in 0..l.roles.len() {
-        let c = l.roles[j].class
-        if c == C_STATE { ws.mem[binds[j].to_u64() + id] = ws.mem[row(l, base, j, 0) + i] } else if c == C_COUNTER {
-            let on = if (q >> (GAIN_BIT + j)) & 1 == 1 { more.to_f64() } else { 0.0 }
-            let at = binds[j].to_u64() + id
-            ws.mem[at] = ws.mem[at] + (turns_in(l, ws.fast, ws.mem[row(l, base, j, 0) + i], l.roles[j].gain) + on) * l.roles[j].gain
+/// Which of the first `n` lanes go on (`ws.stay`), and which stop: those that stay as they are first in `ws.done`, those in
+/// longer cycles at its end, up to place `n`. Returns how many of each.
+@overflow(wrap) priv fn Work.sort_lanes(mut ws: Work, period: u64, n: u64) -> (u64, u64, u64) {
+    let stay: u64 = 0
+    let flat: u64 = 0
+    let turning: u64 = 0
+    let q = ws.mem.view_of()[period..period + n]
+    let a = ws.stay.slice_mut(0, BATCH)
+    let b = ws.done.slice_mut(0, BATCH)
+    for i in 0..n {
+        let v = q[i].to_bits()
+        a[stay & (BATCH - 1)] = i.to_u32()
+        if v == 0 { stay += 1 } else if v & PERIOD_MASK == 1 {
+            b[flat & (BATCH - 1)] = i.to_u32()
+            flat += 1
+        } else {
+            turning += 1
+            b[(n - turning) & (BATCH - 1)] = i.to_u32()
+        }
+    }
+    (stay, flat, turning)
+}
+/// The first `flat` lanes of `ws.done` stay as they are for the rounds they have left of `left`: variable `j` goes back to the
+/// program. Their periods say which counters go on.
+@overflow(wrap) priv fn Loop.rest(l: Loop, j: u64, to: u64, flat: u64, left: u64, mut ws: Work, base: u64) {
+    let c = l.roles[j].class
+    let from = row(l, base, j, 0)
+    if c == C_STATE && !l.idle {
+        for x in ws.done.view_of()[0..flat] { ws.mem[to + ws.ids[x.to_u64()].to_u64()] = ws.mem[from + x.to_u64()] }
+    } else if c == C_COUNTER {
+        let g = l.roles[j].gain
+        let period = row_period(l, base)
+        let rounds = row_rounds(l, base)
+        for x in ws.done.view_of()[0..flat] {
+            let i = x.to_u64()
+            let on = if (ws.mem[period + i].to_bits() >> (GAIN_BIT + j)) & 1 == 1 { (left - ws.mem[rounds + i].to_bits()).to_f64() } else { 0.0 }
+            let at = to + ws.ids[i].to_u64()
+            ws.mem[at] = ws.mem[at] + (turns_in(l, ws.fast, ws.mem[from + i], g) + on) * g
         }
     }
 }
@@ -146,16 +170,17 @@ const SP_PATIENCE: u64 = 500
         } else if (!even || !l.idle) && c != C_STEADY { ws.mem[row(l, side, j, 0) + slot] = v }
     }
 }
-/// The lanes in `ws.stay` move together.
-@overflow(wrap) priv fn Loop.close_ranks(l: Loop, j: u64, base: u64, mut ws: Work) {
+/// The first `n` lanes in `ws.stay` move together.
+@overflow(wrap) priv fn Loop.close_ranks(l: Loop, j: u64, base: u64, n: u64, mut ws: Work) {
     let class = l.roles[j].class
     if class == C_STEADY { return }
+    let stay = ws.stay.view_of()[0..n]
     let first: u64 = 0
-    while first < ws.stay.len() && ws.stay[first].to_u64() == first { first += 1 }
+    while first < n && stay[first].to_u64() == first { first += 1 }
     for w in 0..(if class == C_FIXED { 1u64 } else { 2u64 }) {
         let at = row(l, base, j, w)
-        let lanes = ws.mem.slice_mut(at, at + STRIDE)
-        for q in first..ws.stay.len() { lanes[q] = lanes[ws.stay[q].to_u64()] }
+        let lanes = ws.mem.slice_mut(at, at + BATCH)
+        for q in first..n { lanes[q] = lanes[stay[q].to_u64() & (BATCH - 1)] }
     }
 }
 /// Writes working lane `i` back to lane `id` of the program.
