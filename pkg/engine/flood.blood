@@ -106,7 +106,7 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     if std.tasks.Tasks.width() < 2 { return false }
     let list = flood_ranges(mut d, p.obj)
     if list.is_empty() { return false }
-    let top = Known { ctm: s.ctm, fill_ok: true, line_ok: true, fill_space: 0, line_space: 0, set: S_ALL }
+    let top = Known { ctm: s.ctm, fill_ok: true, line_ok: true, fill_space: 0, line_space: 0, round: s.cap is .Round, set: S_ALL }
     let plan = Plan { w: c.size[0].to_f64(), h: c.size[1].to_f64(), top: top, lead: true, start: top, saved: [], names: [], fonts: [] }
     let fl = d.get(p.resources, "Font")
     for i in 0..std.num.min(d.dict_len(fl), 32) {
@@ -159,8 +159,12 @@ fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s
     let hidden = c.hidden
     let webs: Vec<Grid> = []
     let ok = true
+    // Samples in one color go together, whichever stretch they come from: the item, its color and its samples so far.
+    let dots: Vec<Stamp> = []
+    let dots_at: Item = Item { op: .Skip, box: geo.IRect {} }
     for q in move parts {
         if !ok || c.stopped { continue }
+        if !(q is .Dots(_)) { c.push_dots(mut dots, dots_at) }
         match move q {
             .Text(t) => c.read_on(mut d, res, t, mut f, 0),
             .Film(g, tint) => {
@@ -170,6 +174,17 @@ fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s
                 let box = g.box().meet(f.s.clip_box)
                 c.book.sources.push(.Film(move g, tint != 0))
                 c.push(Item { op: .Image, clip: f.s.clip, rgb: ink.rgb, source: (c.book.sources.len() - 1).to_u32(), box: box })
+            },
+            .Dots(g) => {
+                let ink = if g.tint == 2 || !g.round.bits.is_empty() { f.s.line } else { f.s.fill }
+                let rgb = if g.tint == 0 { g.rgb } else { ink.rgb }
+                if see_through(f.s) || (g.tint != 0 && !(ink.pattern is .Null)) || (g.long && !(f.s.cap is .Round)) { ok = false; continue }
+                if c.hidden > 0 || (g.tint != 0 && ink.none) { continue }
+                let it = Item { op: .Image, clip: f.s.clip, rgb: rgb, box: f.s.clip_box }
+                if dots_at.clip != it.clip || dots_at.rgb != it.rgb || dots_at.box != it.box { c.push_dots(mut dots, dots_at) }
+                dots_at = it
+                if !g.all.bits.is_empty() { dots.push(std.mem.replace(mut g.all, Stamp.none())) }
+                if f.s.cap is .Round && !g.round.bits.is_empty() { dots.push(std.mem.replace(mut g.round, Stamp.none())) }
             },
             .Web(g, last) => {
                 webs.push(move g)
@@ -186,6 +201,16 @@ fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s
             },
         }
     }
+    if ok { c.push_dots(mut dots, dots_at) }
     c.hidden = hidden
     ok
+}
+
+fn Ctx.push_dots(mut c: Ctx, mut dots: Vec<Stamp>, it: Item) {
+    if dots.is_empty() { return }
+    let v = std.mem.take(mut dots)
+    let box = geo.IRect {}
+    for g in v { box = if box.is_empty() { g.box() } else { join_box(box, g.box()) } }
+    c.book.sources.push(.Stamps(move v))
+    c.push(Item { source: (c.book.sources.len() - 1).to_u32(), box: box.meet(it.box), ..it })
 }

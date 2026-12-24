@@ -14,7 +14,10 @@ const S_TEXT: u32 = 8
 const S_FILL: u32 = 16
 const S_LINE: u32 = 32
 const S_LEAD: u32 = 64
-const S_ALL: u32 = 127
+const S_CAP: u32 = 128
+const S_ALL: u32 = 255
+/// Supposed: that filling and stroking are in the same color.
+const S_SAME: u32 = 256
 
 /// The part of the graphics state that a scan follows. `set` says which fields were set since the stretch began; the others
 /// are what the scan supposed.
@@ -32,6 +35,9 @@ struct Known {
     width: f64 = 1.0,
     /// 0 solid, 1 dashed, 2 who knows.
     dash: u8 = 0,
+    /// Round caps, and whether that is sure: an ExtGState may say something else.
+    round: bool = false,
+    cap_ok: bool = true,
     font: u32 = NONE,
     size: f64 = 0.0,
     char_space: f64 = 0.0,
@@ -53,6 +59,7 @@ fn same_part(a: Known, b: Known, part: u32) -> bool {
     if (part & S_TEXT) != 0 && (a.char_space != b.char_space || a.word_space != b.word_space || a.scale != b.scale || a.rise != b.rise || a.mode != b.mode) { return false }
     if (part & S_FILL) != 0 && (a.fill_ok != b.fill_ok || a.fill_space != b.fill_space || a.fill != b.fill) { return false }
     if (part & S_LINE) != 0 && (a.line_ok != b.line_ok || a.line_space != b.line_space || a.line != b.line) { return false }
+    if (part & S_CAP) != 0 && (a.round != b.round || a.cap_ok != b.cap_ok) { return false }
     if (part & S_LEAD) != 0 && a.leading != b.leading { return false }
     true
 }
@@ -67,6 +74,7 @@ fn Known.over(k: Known, base: Known) -> Known {
     if (no & S_FILL) != 0 { r.fill = base.fill; r.fill_ok = base.fill_ok; r.fill_space = base.fill_space }
     if (no & S_LINE) != 0 { r.line = base.line; r.line_ok = base.line_ok; r.line_space = base.line_space }
     if (no & S_LEAD) != 0 { r.leading = base.leading }
+    if (no & S_CAP) != 0 { r.round = base.round; r.cap_ok = base.cap_ok }
     r.set = k.set | base.set
     r
 }
@@ -105,6 +113,19 @@ enum Part {
     Film(Grid, u8),
     /// Lengths of a long thin path. The last piece says so: the path is stroked there.
     Web(Grid, bool),
+    Dots(Dotted),
+}
+
+/// Samples of a run in one color.
+struct Dotted {
+    all: Stamp,
+    /// Strokes of a pen not known here: they only paint if its cap is round.
+    round: Stamp,
+    /// Some of those have a length, so any other cap would paint something else.
+    long: bool,
+    /// As in `Part.Film`, and the color when it is known.
+    tint: u8,
+    rgb: [f32; 3],
 }
 
 /// Slots for state operators that are only written out when something needs them.
@@ -168,6 +189,13 @@ struct Scan {
     acc: [f32; 128],
     marks: Vec<u32>,
     persist: Vec<u8> = [],
+    // The run of samples under way.
+    dots: Dotted,
+    dots_on: bool = false,
+    /// It may go on from before this stretch, or has a pen not known here.
+    dots_edge: bool = false,
+    /// Small things painted in the current color, one right after the other.
+    run_len: u64 = 0,
     film: Grid,
     film_on: bool = false,
     tint: u8 = 0,
@@ -181,13 +209,14 @@ struct Scan {
 }
 /// Text for the ordinary interpreter, from which a stretch gives up if that is most of it.
 const LEFT_MAX: u64 = 393_216
+fn Dotted.none() -> Dotted { Dotted { all: Stamp.none(), round: Stamp.none(), long: false, tint: 0, rgb: [0.0, 0.0, 0.0] } }
 /// Most bytes of films one stretch, and the whole page, may take.
 const FILM_MAX: u64 = 134_217_728
 const FILMS_MAX: u64 = 1_610_612_736
 
 fn Scan.new(plan: Plan) -> Scan {
     Scan { plan: plan.clone(),
-        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
+        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), dots: Dotted.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
 }
 
 /// Begins at the top of the page, with nothing to suppose.
@@ -220,7 +249,7 @@ fn Scan.harden(mut m: Scan) {
     while i > 0 && m.saved[i - 1].mark != GONE { i -= 1; m.saved[i].mark = GONE }
 }
 fn Scan.spill(mut m: Scan) { m.left += m.out.len(); if m.out.len() > 0 { m.parts.push(.Text(std.mem.take(mut m.out))) } }
-fn Scan.hard(mut m: Scan, s: [u8]) { m.close_film(); m.harden(); put_op(mut m.out, s) }
+fn Scan.hard(mut m: Scan, s: [u8]) { m.end_run(false); m.close_film(); m.harden(); put_op(mut m.out, s) }
 
 fn Scan.close_film(mut m: Scan) {
     if !m.film_on { return }
@@ -231,7 +260,7 @@ fn Scan.close_film(mut m: Scan) {
     m.parts.push(.Film(move g, m.tint))
 }
 @inline
-fn Scan.want_film(mut m: Scan, tint: u8) { if !m.film_on || m.tint != tint { m.open_film(tint) } }
+fn Scan.want_film(mut m: Scan, tint: u8) { if m.dots_on { m.end_run(false) }; m.run_len = 0; if !m.film_on || m.tint != tint { m.open_film(tint) } }
 @inline(never)
 fn Scan.open_film(mut m: Scan, tint: u8) {
     m.close_film()
@@ -296,7 +325,7 @@ fn Scan.run(mut m: Scan, data: [u8]) {
     if m.left + m.out.len() > LEFT_MAX && (m.left + m.out.len()) * 2 > m.read { m.bad = 40 }
     if m.bad != 0 { return }
     m.tail.push_bytes(data[from + used..data.len()])
-    if m.film.px.len() * 4 + m.web.px.len() * 4 > FILM_MAX || m.bytes > FILMS_MAX { m.bad = 2 }
+    if m.film.px.len() * 4 + m.web.px.len() * 4 + (m.dots.all.bits.len() + m.dots.round.bits.len()) * 8 > FILM_MAX || m.bytes > FILMS_MAX { m.bad = 2 }
 }
 
 /// Where to begin in `s`: just after the first operator that ends an object, or, if the start is deep inside a long path,
@@ -705,6 +734,7 @@ fn Scan.source(mut m: Scan, s: [u8], i: u64) {
 fn Scan.plain(mut m: Scan, s: [u8], i: u64) {
     if !m.kept { m.bad = 8; return }
     if m.path == 3 { m.web = Grid.none() }
+    m.end_run(false)
     m.close_film()
     m.harden()
     m.source(s, i)
@@ -740,6 +770,25 @@ fn Scan.fill_small(mut m: Scan, even_odd: bool) -> bool {
     }
     if !(x1 - x0 < 6.0 && y1 - y0 < 6.0) { return false }
     if x1 <= 0.0 || y1 <= 0.0 || x0 >= m.plan.w || y0 >= m.plan.h { return true }
+    // The second of a run in one color, or one that may follow others from before: they may overlap, so they are joined.
+    let edge = (m.s.set & S_FILL) == 0
+    if m.run_len > 0 || edge {
+        m.run_len += 1
+        m.want_dots(if m.s.fill_ok { 0 } else { 1 }, m.s.fill, edge)
+        let p = m.pts
+        if m.breaks == 1 && (n == 4 || n == 5 && p[8] == p[0] && p[9] == p[1]) && (p[0] == p[2] && p[3] == p[5] && p[4] == p[6] && p[7] == p[1] || p[1] == p[3] && p[2] == p[4] && p[5] == p[7] && p[6] == p[0]) {
+            m.dots.all.upright(x0, y0, x1, y1, m.plan.w, m.plan.h)
+        } else { m.dots.all.polygon(m.pts, n, m.breaks, even_odd, y0, y1, m.plan.w, m.plan.h) }
+        return true
+    }
+    m.fill_window(n, x0, y0, x1, y1, sx, sy, even_odd, false)
+    m.run_len = 1
+    true
+}
+
+/// Puts the exact coverage of the points of the path, inside that box, on the film. `sx` and `sy` are their sums.
+@overflow(wrap)
+fn Scan.fill_window(mut m: Scan, n: u64, x0: f64, y0: f64, x1: f64, y1: f64, sx: f64, sy: f64, even_odd: bool, stroke: bool) {
     let ox = std.f64.floor(x0)
     let oy = std.f64.floor(y0)
     for k in 0..n {
@@ -765,12 +814,12 @@ fn Scan.fill_small(mut m: Scan, even_odd: bool) -> bool {
         py = y
     }
     let big = if most > -least { most } else { -least }
-    if big == 0.0 { return true }
+    if big == 0.0 { return }
     // Anything else is walked line by line: contours inside contours, outlines that cross themselves.
     if turns > 2 || (most > big * 0.0001 && least < -big * 0.0001) || m.breaks != 1 {
         m.wind(n, (y1 - oy).to_u64() + 1, even_odd)
-        m.lay(ox, oy, x1, y1, false)
-        return true
+        m.lay(ox, oy, x1, y1, stroke)
+        return
     }
     let ax = m.q[((n - 1) * 2) & 127]
     let ay = m.q[((n - 1) * 2 + 1) & 127]
@@ -781,9 +830,101 @@ fn Scan.fill_small(mut m: Scan, even_odd: bool) -> bool {
         ax = bx
         ay = by
     }
-    m.lay(ox, oy, x1, y1, false)
+    m.lay(ox, oy, x1, y1, stroke)
+}
+
+/// Gets ready to add samples in that color.
+@inline
+fn Scan.want_dots(mut m: Scan, tint: u8, rgb: [f32; 3], edge: bool) {
+    if m.dots_on && m.dots.tint == tint && (tint != 0 || m.dots.rgb == rgb) { if edge { m.dots_edge = true }; return }
+    m.end_run(false)
+    m.dots = Dotted { all: Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()), round: Stamp.none(), long: false, tint: tint, rgb: rgb }
+    m.dots_on = true
+    m.dots_edge = edge
+}
+
+/// Finishes the run of samples. One that begins and ends in this stretch goes to the film; `last` says that it may go on after it.
+@overflow(wrap)
+fn Scan.end_run(mut m: Scan, last: bool) {
+    m.run_len = 0
+    if !m.dots_on { return }
+    m.dots_on = false
+    let g = std.mem.replace(mut m.dots, Dotted.none())
+    if last || m.dots_edge || g.tint != 0 {
+        m.close_film()
+        if g.tint != 0 || !g.round.bits.is_empty() { m.harden() }
+        m.spill()
+        m.bytes += (g.all.bits.len() + g.round.bits.len()) * 8 + (g.all.index.len() + g.round.index.len()) * 4
+        m.parts.push(.Dots(move g))
+        if m.parts.len() > 4096 { m.bad = 32 }
+        return
+    }
+    m.want_film(0)
+    let ink = ink4(g.rgb)
+    for k in 0..g.all.index.len() {
+        let t = g.all.index[k].to_u64()
+        if t == 0 { continue }
+        let to = m.film.at((k % g.all.cols) << TILE_BITS, (k / g.all.cols) << TILE_BITS)
+        for i in 0..256u64 {
+            let v = g.all.bits[(t - 1) * 256 + i]
+            if v == 0 { continue }
+            let old = std.simd.f32x4.load_slice(m.film.px, to + i * 4)
+            let dst = m.film.px.items.slice_mut(to + i * 4, to + i * 4 + 4)
+            std.simd.f32x4.store_slice(old + (ink - old) * std.simd.f32x4.splat(v.popcount().to_f32() * 0.015625), mut dst, 0)
+        }
+    }
+}
+
+/// A stroke so short that all it paints is its round cap, a disc. False when it is not that.
+@overflow(wrap)
+fn Scan.dot(mut m: Scan) -> bool {
+    let dx = m.pts[2] - m.pts[0]
+    let dy = m.pts[3] - m.pts[1]
+    if !(dx * dx + dy * dy <= POINT * POINT) { return false }
+    let r = m.s.pen() * 0.5
+    if m.s.dash != 0 || !m.s.cap_ok || !(r > 0.05 && r <= 2.5) || !m.s.line_ok && (m.s.set & S_LINE) != 0 { return false }
+    m.need |= (S_WIDTH | S_DASH) & ~m.s.set
+    let none = dx == 0.0 && dy == 0.0
+    let knows = m.first || (m.s.set & S_CAP) != 0
+    // Without round caps, a line of no length paints nothing (ISO 32000-1, 8.5.3.2).
+    if knows && !m.s.round { return none }
+    let x = (m.pts[0] + m.pts[2]) * 0.5
+    let y = (m.pts[1] + m.pts[3]) * 0.5
+    if x + r <= 0.0 || y + r <= 0.0 || x - r >= m.plan.w || y - r >= m.plan.h { return true }
+    let edge = (m.s.set & S_LINE) == 0
+    if !(m.run_len > 0 || edge || !knows) {
+        // On its own: a polygon with the area of the disc.
+        let k = r * 1.0065
+        let sx = 0.0
+        let sy = 0.0
+        for i in 0..16u64 {
+            let px = x + k * SIXTEEN[i]
+            let py = y + k * SIXTEEN[(i + 12) & 15]
+            m.pts[i * 2] = px
+            m.pts[i * 2 + 1] = py
+            sx += px
+            sy += py
+        }
+        m.fill_window(16, x - k, y - k, x + k, y + k, sx, sy, false, true)
+        m.run_len = 1
+        return true
+    }
+    m.run_len += 1
+    let tint: u8 = if m.s.line_ok { 0 } else { 2 }
+    if tint == 2 && m.plan.start.fill_ok && m.plan.start.line_ok && m.plan.start.fill == m.plan.start.line {
+        // Fills and strokes of one color are one run.
+        tint = 1
+        m.need |= S_SAME
+    }
+    m.want_dots(tint, m.s.line, edge || !knows)
+    if knows { m.dots.all.disc(x, y, r, m.plan.w, m.plan.h); return true }
+    if m.dots.round.index.is_empty() { m.dots.round = Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()) }
+    m.dots.round.disc(x, y, r, m.plan.w, m.plan.h)
+    if !none { m.dots.long = true }
     true
 }
+/// Cosines of sixteenths of a turn.
+const SIXTEEN: [f64; 16] = [1.0, 0.9238795325112867, 0.7071067811865476, 0.3826834323650898, 0.0, -0.3826834323650898, -0.7071067811865476, -0.9238795325112867, -1.0, -0.9238795325112867, -0.7071067811865476, -0.3826834323650898, 0.0, 0.3826834323650898, 0.7071067811865476, 0.9238795325112867]
 
 /// Lines per pixel that [[Scan.wind]] looks at.
 const LINES: u64 = 16
@@ -887,9 +1028,11 @@ fn Scan.lay_web(mut m: Scan, width: f32) {
 }
 
 fn Scan.stroke(mut m: Scan, s: [u8], i: u64) {
+    if m.path == 1 && !m.clipping && m.n == 2 && m.breaks == 1 && m.dot() { m.path = 0; return }
     if m.clipping || m.path != 3 { m.plain(s, i); return }
     if m.outer {
         // The driver knows the pen.
+        m.end_run(false)
         m.close_film()
         m.harden()
         m.spill()
@@ -1019,6 +1162,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
                 // The clip may change, and films begin before what is still soft.
                 m.hard(src)
             }
+            if k.fill != m.s.fill || k.line != m.s.line { m.run_len = 0 }
             m.s = k
             if m.guessing { m.calm = m.saved.clone(); m.calm.push(k) }
         },
@@ -1034,6 +1178,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
         },
         .Width | .Dash | .Cap | .Join | .Miter => {
             if v is .Width { if have >= 1 { m.s.width = std.f64.abs(num[(have - 1) & 15]); m.s.set |= S_WIDTH } }
+            if v is .Cap { if m.dots_on && !m.dots.round.bits.is_empty() { m.end_run(false) }; if have >= 1 { m.s.round = num[(have - 1) & 15] == 1.0; m.s.cap_ok = true; m.s.set |= S_CAP } }
             if v is .Dash {
                 // `[] 0 d` has one number at most.
                 m.s.dash = if have <= 1 { 0 } else { 1 }
@@ -1047,6 +1192,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
         .BeginText => {
             if m.path != 0 { m.bad = 13; return }
             if m.text { m.text_ok = false } else {
+                m.end_run(false)
                 m.text = true
                 m.text_ok = true
                 m.raw.clear()
@@ -1110,7 +1256,8 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
             m.s.width = 0.0
             m.s.dash = 2
             m.s.font = NONE
-            m.s.set |= S_WIDTH | S_DASH | S_FONT
+            m.s.set |= S_WIDTH | S_DASH | S_FONT | S_CAP
+            m.s.cap_ok = false
             if m.text { m.text_ok = false; return }
             if m.path != 0 { m.bad = 13; return }
             m.hard(src)
@@ -1156,6 +1303,7 @@ fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], from: u64, i: u64, 
             }
         }
     }
+    if !m.text { m.end_run(false) }
     // A film without colors of its own is in the color of the state when it began.
     if m.film_on && m.tint == (if stroke { 2 } else { 1 }) && !m.text { m.close_film() }
     if stroke { m.s.line = rgb; m.s.line_ok = ok; m.s.line_space = space; m.s.set |= S_LINE } else { m.s.fill = rgb; m.s.fill_ok = ok; m.s.fill_space = space; m.s.set |= S_FILL }
@@ -1371,10 +1519,14 @@ fn Scan.join(mut m: Scan, move next: Scan) {
     // The end of its head has to be the end of an operator here too: then both read the same tokens.
     m.feed([32])
     if m.bad != 0 { return }
+    m.end_run(true)
     if !blank(m.tail) || m.tail.len() > 1 || m.text || (m.path != 0) != b.mid || m.clipping { m.bad = 20; return }
     let p = m.plan.start
     if m.s.ctm != p.ctm { m.bad = 21; return }
     if !same_part(m.s, p, b.need) { m.bad = 22; return }
+    if (b.need & S_SAME) != 0 {
+        if m.s.fill_ok && m.s.line_ok && m.s.fill == m.s.line { b.need = b.need ^ S_SAME } else if (m.s.set & (S_FILL | S_LINE)) != 0 { m.bad = 27; return }
+    }
     m.close_film()
     if b.mid {
         if m.path == 1 { m.lengthen() }
@@ -1436,6 +1588,7 @@ fn Scan.finish(mut m: Scan) {
     m.feed([10])
     if m.bad != 0 { return }
     if !m.synced { m.bad = 30; return }
+    m.end_run(false)
     m.close_film()
     m.harden()
     if m.text { m.out.push_bytes(m.raw) }

@@ -1,0 +1,174 @@
+/// Runs of small things in one color that overlap: 64 samples per pixel, joined and not mixed, as in dots.blood. A stamp only
+/// has the tiles that something touched, so that every stretch of a huge content can fill its own.
+namespace engine
+
+struct Stamp {
+    cols: u64,
+    rows: u64,
+    /// For every tile of the page, 0 or one more than its place in `bits`.
+    index: Vec<u32>,
+    /// Eight rows of eight samples per pixel.
+    bits: Vec<u64>,
+    x0: u64, y0: u64, x1: u64, y1: u64,
+}
+fn Stamp.none() -> Stamp { Stamp { cols: 0, rows: 0, index: [], bits: [], x0: 0, y0: 0, x1: 0, y1: 0 } }
+fn Stamp.new(w: u64, h: u64) -> Stamp {
+    let cols = (w + TILE - 1) >> TILE_BITS
+    let rows = (h + TILE - 1) >> TILE_BITS
+    Stamp { cols: cols, rows: rows, index: Vec.filled(cols * rows, 0u32), bits: [], x0: cols, y0: rows, x1: 0, y1: 0 }
+}
+fn Stamp.box(g: Stamp) -> geo.IRect {
+    if g.bits.is_empty() { return geo.IRect {} }
+    geo.IRect { x0: (g.x0 * TILE).to_i32(), y0: (g.y0 * TILE).to_i32(), x1: (g.x1 * TILE).to_i32(), y1: (g.y1 * TILE).to_i32() }
+}
+
+@inline(never) @overflow(wrap)
+fn Stamp.open(mut g: Stamp, k: u64) -> u64 {
+    let old = g.bits.len()
+    if g.bits.cap() < old + 256 { g.bits.reserve(std.num.max(old, 4096)) }
+    for _ in 0..256u64 { g.bits.push(0) }
+    let t = (old / 256 + 1).to_u32()
+    g.index[k] = t
+    let x = k % g.cols
+    let y = k / g.cols
+    g.x0 = std.num.min(g.x0, x)
+    g.y0 = std.num.min(g.y0, y)
+    g.x1 = std.num.max(g.x1, x + 1)
+    g.y1 = std.num.max(g.y1, y + 1)
+    t.to_u64()
+}
+
+/// Sets samples `a` to `b` of sample row `y`; the caller has cut them to the page.
+@inline(always) @overflow(wrap)
+fn Stamp.span(mut g: Stamp, y: u64, a: u64, b: u64) {
+    let x = a
+    let py = y >> 3
+    let shift = ((y & 7) * 8).to_u32()
+    while x <= b {
+        let px = x >> 3
+        let last = std.num.min(b, px * 8 + 7)
+        let ones = (((1u64 << (last - x).to_u32()) << 1) - 1) << (x & 7).to_u32()
+        let k = (py >> TILE_BITS) * g.cols + (px >> TILE_BITS)
+        let t = g.index[k].to_u64()
+        if t == 0 { t = g.open(k) }
+        g.bits[(t - 1) * 256 + ((py & 15) << TILE_BITS) + (px & 15)] |= (ones & 255) << shift
+        x = last + 1
+    }
+}
+
+/// A disc; `w` and `h` are the page's size.
+@overflow(wrap)
+fn Stamp.disc(mut g: Stamp, x: f64, y: f64, r: f64, w: f64, h: f64) {
+    // In sample units; sample (i, j) sits at its center.
+    let cx = x * 8.0 - 0.5
+    let cy = y * 8.0 - 0.5
+    let k = r * 8.0
+    let rr = k * k
+    let j = std.f64.max(0.0, std.f64.ceil(cy - k))
+    let end = std.f64.min(h * 8.0 - 1.0, cy + k)
+    while j <= end {
+        let half = (rr - (j - cy) * (j - cy)).sqrt()
+        let a = std.f64.max(0.0, std.f64.ceil(cx - half))
+        let b = std.f64.min(w * 8.0 - 1.0, std.f64.floor(cx + half))
+        if a <= b { g.span(j.to_u64(), a.to_u64(), b.to_u64()) }
+        j += 1.0
+    }
+}
+
+/// An upright rectangle.
+@overflow(wrap)
+fn Stamp.upright(mut g: Stamp, x0: f64, y0: f64, x1: f64, y1: f64, w: f64, h: f64) {
+    let a = std.f64.max(0.0, std.f64.ceil(x0 * 8.0 - 0.5))
+    let b = std.f64.min(w * 8.0, std.f64.ceil(x1 * 8.0 - 0.5)) - 1.0
+    let j = std.f64.max(0.0, std.f64.ceil(y0 * 8.0 - 0.5))
+    let end = std.f64.min(h * 8.0, std.f64.ceil(y1 * 8.0 - 0.5))
+    if !(a <= b) { return }
+    while j < end { g.span(j.to_u64(), a.to_u64(), b.to_u64()); j += 1.0 }
+}
+
+/// A polygon of `n` points; `breaks` has a bit for each one that begins a contour.
+@overflow(wrap)
+fn Stamp.polygon(mut g: Stamp, pts: [f64; 128], n: u64, breaks: u64, even_odd: bool, y0: f64, y1: f64, w: f64, h: f64) {
+    let j = std.f64.max(0.0, std.f64.ceil(y0 * 8.0 - 0.5))
+    let end = std.f64.min(h * 8.0 - 1.0, y1 * 8.0 - 0.5)
+    let xs: [f64; 64] = [0.0; 64]
+    let ds: [i32; 64] = [0; 64]
+    while j <= end {
+        let y = (j + 0.5) * 0.125
+        let c: u64 = 0
+        let from: u64 = 0
+        while from < n {
+            let to = from + 1
+            while to < n && ((breaks >> to.to_u32()) & 1) == 0 { to += 1 }
+            let p = to - 1
+            for k in from..to {
+                let ay = pts[(p * 2 + 1) & 127]
+                let by = pts[(k * 2 + 1) & 127]
+                if (ay <= y) != (by <= y) && c < 64 {
+                    let ax = pts[(p * 2) & 127]
+                    let x = (ax + (y - ay) / (by - ay) * (pts[(k * 2) & 127] - ax)) * 8.0 - 0.5
+                    let q = c
+                    while q > 0 && xs[q - 1] > x { xs[q] = xs[q - 1]; ds[q] = ds[q - 1]; q -= 1 }
+                    xs[q] = x
+                    ds[q] = if by > ay { 1 } else { -1 }
+                    c += 1
+                }
+                p = k
+            }
+            from = to
+        }
+        let wind: i32 = 0
+        for k in 0..c {
+            wind += ds[k]
+            if (if even_odd { (wind & 1) == 0 } else { wind == 0 }) || k + 1 >= c { continue }
+            let a = std.f64.max(0.0, std.f64.ceil(xs[k]))
+            let b = std.f64.min(w * 8.0, std.f64.ceil(xs[k + 1])) - 1.0
+            if a <= b { g.span(j.to_u64(), a.to_u64(), b.to_u64()) }
+        }
+        j += 1.0
+    }
+}
+
+/// Samples of tile `k` in any of `parts`; false when there are none.
+@overflow(wrap)
+fn stamp_tile(parts: Vec<Stamp>, k: u64, mut out: [u64; 256]) -> bool {
+    let any = false
+    for g in parts {
+        let t = if k < g.index.len() { g.index[k].to_u64() } else { 0u64 }
+        if t == 0 { continue }
+        let v = g.bits.view_of()[(t - 1) * 256..t * 256]
+        if any { for i in 0..256u64 { out[i] |= v[i] } } else { for i in 0..256u64 { out[i] = v[i] } }
+        any = true
+    }
+    any
+}
+
+/// The pixels of `box` as premultiplied RGBA in color `rgb`.
+@overflow(wrap)
+fn stamp_rows(parts: Vec<Stamp>, rgb: [f32; 3], box: geo.IRect, mut out: Vec<f32>) {
+    out.clear()
+    out.reserve(area4(box))
+    for _ in 0..area4(box) { out.push(0.0) }
+    if parts.is_empty() || box.is_empty() || box.x0 < 0 || box.y0 < 0 { return }
+    let w = box.w().to_u64()
+    let x0 = box.x0.to_u64()
+    let y0 = box.y0.to_u64()
+    let x1 = box.x1.to_u64()
+    let y1 = box.y1.to_u64()
+    let bits: [u64; 256] = [0; 256]
+    for ty in (y0 >> TILE_BITS)..std.num.min(parts[0].rows, (y1 + TILE - 1) >> TILE_BITS) {
+        for tx in (x0 >> TILE_BITS)..std.num.min(parts[0].cols, (x1 + TILE - 1) >> TILE_BITS) {
+            if !stamp_tile(parts, ty * parts[0].cols + tx, mut bits) { continue }
+            for y in std.num.max(y0, ty << TILE_BITS)..std.num.min(y1, (ty + 1) << TILE_BITS) {
+                for x in std.num.max(x0, tx << TILE_BITS)..std.num.min(x1, (tx + 1) << TILE_BITS) {
+                    let a = bits[((y & 15) << TILE_BITS) + (x & 15)].popcount().to_f32() * 0.015625
+                    let p = ((y - y0) * w + x - x0) * 4
+                    out[p] = rgb[0] * a
+                    out[p + 1] = rgb[1] * a
+                    out[p + 2] = rgb[2] * a
+                    out[p + 3] = a
+                }
+            }
+        }
+    }
+}
