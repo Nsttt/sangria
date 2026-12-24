@@ -1,0 +1,71 @@
+/// PDF arena adapter: `sangria FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]`.
+/// Opens the file once, draws every page asked for to PREFIX_pN.ppm and prints one JSON line per step.
+namespace app
+
+const VERSION: str = "0.1.0"
+
+fn secs(a: u64, b: u64) -> f64 { (b - a).to_f64() / 1.0e9 }
+/// Fixed notation with `digits` decimals: JSON readers want plain numbers.
+fn fixed(v: f64, digits: u64) -> str {
+    let p: u64 = 1
+    for _ in 0..digits { p *= 10 }
+    let n = std.f64.clamp(v * p.to_f64() + 0.5, 0.0, 9.0e18).to_u64()
+    let f = "${n % p}"
+    while f.len() < digits { f = "0$f" }
+    "${n / p}.$f"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: sangria FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]")
+        return 2
+    }
+    std.sys.Stdio.write_out("{\"paso\":\"motor\",\"nombre\":\"Sangría\",\"version\":\"$VERSION\"}\n")?
+    let side = (std.num.parse_u64(args[1]) ?? 0).to_u32()
+    let t0 = std.perf.now_ns()
+    let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))
+    let .Ok(map) = move opened else {
+        std.sys.Stdio.write_out("{\"paso\":\"abrir\",\"error\":\"cannot read the file\"}\n")?
+        return 1
+    }
+    defer { let _ = try std.ReadMap.close(move map) }
+    let bad: u8 = 0
+    provide { std.tasks.PoolTasks } {
+        let doc = try cos.Doc.open(std.ReadMap.view_of(map))
+        match move doc {
+            .Err(e) => {
+                std.sys.Stdio.write_out("{\"paso\":\"abrir\",\"error\":\"${why(e)}\"}\n")?
+                bad = 1
+            },
+            .Ok(d) => {
+                let pages = d.page_count()
+                std.sys.Stdio.write_out("{\"paso\":\"abrir\",\"s\":${fixed(secs(t0, std.perf.now_ns()), 6)},\"paginas\":$pages}\n")?
+                for i in 3..args.len() {
+                    let n = (std.num.parse_u64(args[i]) ?? 0).to_u32()
+                    let t1 = std.perf.now_ns()
+                    let r = try engine.render(mut d, n, side)
+                    let t2 = std.perf.now_ns()
+                    match move r {
+                        .Err(_) => { bad = 1; std.sys.Stdio.write_out("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"cannot draw the page\"}\n")? },
+                        .Ok(b) => {
+                            let out = std.bytes.Bytes.with_capacity(b.rgb.len() + 32)
+                            out.push_str("P6\n${b.w} ${b.h}\n255\n")
+                            out.push_bytes(b.rgb)
+                            std.sys.Fs.write("${args[2]}_p$n.ppm", std.bytes.Bytes.into_vec(move out))?
+                            std.sys.Stdio.write_out("{\"paso\":\"pagina\",\"n\":$n,\"s\":${fixed(secs(t1, t2), 6)},\"pt\":[${fixed(b.wpt, 3)},${fixed(b.hpt, 3)}],\"px\":[${b.w},${b.h}]}\n")?
+                        },
+                    }
+                }
+            },
+        }
+    }
+    bad
+}
+
+fn why(e: cos.Error) -> str {
+    match e {
+        .NotPdf => "not a PDF", .Malformed => "damaged beyond repair", .NeedsPassword => "needs a password",
+        .TooDeep => "nested too deep", .TooBig => "too big", .NoPage => "no such page",
+    }
+}

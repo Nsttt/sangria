@@ -1,0 +1,4 @@
+Package {
+    name: "color"
+    deps: [ Dep { name: "geo" }, ]
+}

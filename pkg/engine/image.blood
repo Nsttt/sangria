@@ -1,0 +1,303 @@
+/// Image XObjects and inline images: decoding, color conversion and reduction to a texture near device resolution.
+namespace engine
+
+const MAX_PIXELS: u64 = 1_073_741_824
+
+/// 8-bit planes of a decoded image. `rgb` has 3 bytes per pixel, or 1 when `gray`.
+struct Pixels { w: u64, h: u64, gray: bool, rgb: Vec<u8>, alpha: Vec<u8> }
+
+/// Sample rows of `bpc` bits to one byte per component, with /Decode applied unless `raw` (indexed colors).
+@overflow(wrap)
+fn unpack(src: [u8], w: u64, h: u64, comps: u64, bpc: u64, decode: [f64], raw: bool, mut out: Vec<u8>) {
+    let row = (w * comps * bpc + 7) / 8
+    let n = w * comps
+    let max = ((1u64 << bpc.to_u32()) - 1).to_f64()
+    let lut: Vec<u8> = []
+    let plain = true
+    for c in 0..comps {
+        let lo = if decode.len() >= comps * 2 { decode[c * 2] } else { 0.0 }
+        let hi = if decode.len() >= comps * 2 { decode[c * 2 + 1] } else { 1.0 }
+        if lo != 0.0 || hi != 1.0 { plain = false }
+        let steps = if bpc >= 8 { 256u64 } else { 1u64 << bpc.to_u32() }
+        for v in 0..256u64 {
+            let x = std.num.min(v, steps - 1)
+            if raw { lut.push(x.to_u8()) } else {
+                let t = lo + (hi - lo) * x.to_f64() / (steps - 1).to_f64()
+                lut.push(std.f64.clamp(t * 255.0 + 0.5, 0.0, 255.0).to_u8())
+            }
+        }
+    }
+    out.clear()
+    if bpc == 8 && (plain || raw) {
+        let have = std.num.min(src.len(), n * h)
+        out.reserve(n * h)
+        out.push_bytes(src[0..have])
+        out.resize_u8(n * h, 0)
+        return
+    }
+    out.resize_u8(n * h, 0)
+    for y in 0..h {
+        let base = y * row
+        if base >= src.len() { break }
+        let line = src[base..std.num.min(src.len(), base + row)]
+        let dst = y * n
+        let c: u64 = 0
+        for i in 0..n {
+            let v: u64 = 0
+            if bpc == 8 { if i >= line.len() { break }; v = line[i].to_u64() }
+            else if bpc == 16 { if i * 2 >= line.len() { break }; v = line[i * 2].to_u64() }
+            else {
+                let bit = i * bpc
+                if bit / 8 >= line.len() { break }
+                v = (line[bit / 8].to_u64() >> (8 - bpc - bit % 8).to_u32()) & ((1u64 << bpc.to_u32()) - 1)
+            }
+            out[dst + i] = lut[c * 256 + v]
+            c += 1
+            if c == comps { c = 0 }
+        }
+    }
+}
+
+/// Averages `fx` x `fy` blocks into premultiplied float texels.
+@overflow(wrap)
+fn reduce(p: Pixels, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { std.tasks.Tasks } {
+    let tw = (p.w + fx - 1) / fx
+    let th = (p.h + fy - 1) / fy
+    out = Vec.filled(tw * th * 4, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), tw * 4) { ty, mut row =>
+        let y1 = std.num.min(p.h, (ty + 1) * fy)
+        for tx in 0..tw {
+            let x0 = tx * fx
+            let x1 = std.num.min(p.w, x0 + fx)
+            let r: u64 = 0
+            let g: u64 = 0
+            let b: u64 = 0
+            let a: u64 = 0
+            for y in ty * fy..y1 {
+                for x in x0..x1 {
+                    let i = y * p.w + x
+                    let k = if p.alpha.is_empty() { 255u64 } else { p.alpha[i].to_u64() }
+                    a += k
+                    if p.gray { let v = p.rgb[i].to_u64() * k; r += v; g += v; b += v }
+                    else { r += p.rgb[i * 3].to_u64() * k; g += p.rgb[i * 3 + 1].to_u64() * k; b += p.rgb[i * 3 + 2].to_u64() * k }
+                }
+            }
+            let q = 1.0f32 / ((y1 - ty * fy) * (x1 - x0) * 255).to_f32()
+            let t = tx * 4
+            row[t] = r.to_f32() * q / 255.0f32
+            row[t + 1] = g.to_f32() * q / 255.0f32
+            row[t + 2] = b.to_f32() * q / 255.0f32
+            row[t + 3] = a.to_f32() * q
+        }
+    }
+    (tw, th)
+}
+
+/// Decoded samples of an image dictionary's data, before color conversion.
+struct Samples { w: u64, h: u64, comps: u64, bpc: u64, data: Vec<u8>, space: Option<color.Space>, alpha: Vec<u8>, ready: bool }
+
+fn image_key(mut d: cos.Doc, o: cos.Obj, long: str, short: str) -> cos.Obj { let v = d.get(o, long); if v is .Null { d.get(o, short) } else { v } }
+fn image_int(mut d: cos.Doc, o: cos.Obj, long: str, short: str, other: i64) -> i64 {
+    let v = image_key(mut d, o, long, short)
+    (d.num(v) ?? other.to_f64()).to_i64()
+}
+
+fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask: bool) -> Option<Samples> needs { std.tasks.Tasks } {
+    let w = std.num.max(0, image_int(mut d, o, "Width", "W", 0)).to_u64()
+    let h = std.num.max(0, image_int(mut d, o, "Height", "H", 0)).to_u64()
+    let bpc = std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", if mask { 1i64 } else { 8i64 }), 1, 16).to_u64()
+    if mask { bpc = 1 }
+    if bpc != 1 && bpc != 2 && bpc != 4 && bpc != 16 { bpc = 8 }
+    let cs = image_key(mut d, o, "ColorSpace", "CS")
+    let space: Option<color.Space> = if mask || cs is .Null { .None } else { load_space(mut d, res, cs, 0) }
+    if w > 0 && h > 0 && w > MAX_PIXELS / h { return .None }
+    let out = Samples { w: w, h: h, comps: 1, bpc: bpc, data: [], space: move space, alpha: [], ready: false }
+    match src.codec {
+        .None => { out.data = std.mem.take(mut src.data) },
+        .Dct { transform } => {
+            let r = try dct.decode(src.data, transform, MAX_PIXELS)
+            let .Ok(im) = move r else { return .None }
+            out.w = im.w; out.h = im.h; out.comps = im.comps; out.bpc = 8
+            // Adobe writes CMYK upside down; /Decode [1 0 ...] normally says so too, and then both cancel out.
+            out.data = std.mem.take(mut im.data)
+        },
+        .Jpx => {
+            let r = try jpx.decode(src.data, MAX_PIXELS)
+            let .Ok(im) = move r else { return .None }
+            out.w = im.w; out.h = im.h; out.bpc = 8; out.comps = im.comps
+            if im.alpha && im.comps > 1 {
+                let n = im.w * im.h
+                let c = im.comps
+                let v = Vec.with_capacity_u8(n * (c - 1))
+                for i in 0..n { for k in 0..c - 1 { v.push(im.data[i * c + k]) }; out.alpha.push(im.data[i * c + c - 1]) }
+                out.data = move v
+                out.comps = c - 1
+            } else { out.data = std.mem.take(mut im.data) }
+            if out.space is .None {
+                out.space = .Some(if im.space is .Lab { color.Space.Lab { white: [0.9642, 1.0, 0.8249], range: [-128.0, 127.0, -128.0, 127.0] } } else if out.comps == 1 { color.Space.Gray } else if out.comps == 4 { color.Space.Cmyk } else { color.Space.Rgb })
+            }
+        },
+        .Jbig2 { globals } => {
+            let r = try jbig2.decode(src.data, globals, w, h)
+            let .Ok(v) = move r else { return .None }
+            out.data = move v
+            out.bpc = 1
+        },
+        .Fax(p) => {
+            let q = p
+            if q.rows == 0 { q.rows = h.to_i64() }
+            let _ = codec.ccitt(src.data, q, (w + 7) / 8 * h + 65536, mut out.data)
+            if q.columns.to_u64() != w && q.columns > 0 {
+                // Rows are as wide as the fax says; keep the left part.
+                let a = (q.columns.to_u64() + 7) / 8
+                let b = (w + 7) / 8
+                let v = Vec.with_capacity_u8(b * h)
+                for y in 0..h { for x in 0..b { v.push(if x < a && y * a + x < out.data.len() { out.data[y * a + x] } else { 255u8 }) } }
+                out.data = move v
+            }
+            let have = out.data.len()
+            if have < (w + 7) / 8 * h { out.data.resize_u8((w + 7) / 8 * h, if q.black_is_1 { 0 } else { 255 }) }
+        },
+    }
+    if out.w == 0 || out.h == 0 || out.w > MAX_PIXELS / out.h { return .None }
+    // A header far bigger than its data must not reserve gigabytes.
+    if out.data.len() < 65536 && out.w * out.h > 268_435_456 { return .None }
+    if out.space is .Some(s) {
+        let c = s.comps().to_u64()
+        if !(src.codec is .None) && c != out.comps && !(src.codec is .Jbig2 { .. }) && !(src.codec is .Fax(_)) {
+            out.space = .Some(if out.comps == 1 { color.Space.Gray } else if out.comps == 4 { color.Space.Cmyk } else { color.Space.Rgb })
+        } else { out.comps = c }
+    } else if !mask {
+        out.space = .Some(if out.comps == 1 { color.Space.Gray } else if out.comps == 4 { color.Space.Cmyk } else { color.Space.Rgb })
+    }
+    .Some(move out)
+}
+
+/// Full-resolution RGB (or gray) plus alpha.
+fn to_pixels(mut d: cos.Doc, o: cos.Obj, move s: Samples) -> Pixels {
+    let n = s.w * s.h
+    let dv = image_key(mut d, o, "Decode", "D")
+    let decode = d.nums(dv)
+    let p = Pixels { w: s.w, h: s.h, gray: false, rgb: [], alpha: std.mem.take(mut s.alpha) }
+    let .Some(space) = s.space else { return p }
+    let indexed = space is .Indexed { .. }
+    let bytes: Vec<u8> = []
+    unpack(s.data, s.w, s.h, s.comps, s.bpc, decode, indexed, mut bytes)
+    if indexed && decode.len() >= 2 && decode[0] > decode[1] { let m = ((1u64 << std.num.min(s.bpc, 8).to_u32()) - 1).to_u8(); for i in 0..bytes.len() { bytes[i] = m - bytes[i] } }
+    let mk = d.get(o, "Mask")
+    if mk is .Arr(_) {
+        let range = d.nums(mk)
+        if range.len() >= s.comps * 2 {
+            let raw: Vec<u8> = []
+            unpack(s.data, s.w, s.h, s.comps, s.bpc, [], true, mut raw)
+            let shift = if s.bpc == 16 { 256.0 } else { 1.0 }
+            p.alpha = Vec.filled(n, 255u8)
+            for i in 0..n {
+                let hit = true
+                for c in 0..s.comps { let v = raw[i * s.comps + c].to_f64() * shift; if v < range[c * 2] || v > range[c * 2 + 1] { hit = false; break } }
+                if hit { p.alpha[i] = 0 }
+            }
+        }
+    }
+    if space is .Gray { p.gray = true; p.rgb = move bytes }
+    else if space is .Rgb { p.rgb = move bytes }
+    else { space.rgb8(bytes, n, mut p.rgb) }
+    let want = if p.gray { n } else { n * 3 }
+    if p.rgb.len() < want { p.rgb.resize_u8(want, 0) }
+    p
+}
+
+/// One 8-bit plane (soft masks and stencils): the image's own gray values.
+fn to_plane(mut d: cos.Doc, o: cos.Obj, move s: Samples, stencil: bool) -> Vec<u8> {
+    let dv = image_key(mut d, o, "Decode", "D")
+    let decode = d.nums(dv)
+    if stencil {
+        // Sample 0 paints unless /Decode is [1 0].
+        let flip = decode.len() >= 2 && decode[0] > decode[1]
+        let v: Vec<u8> = []
+        let want = (s.w + 7) / 8 * s.h
+        if s.data.len() < want { s.data.resize_u8(want, if flip { 0 } else { 255 }) }
+        unpack(s.data, s.w, s.h, 1, 1, if flip { [0.0, 1.0] } else { [1.0, 0.0] }, false, mut v)
+        return v
+    }
+    let p = to_pixels(mut d, o, move s)
+    if p.gray { return std.mem.take(mut p.rgb) }
+    let v = Vec.with_capacity_u8(p.w * p.h)
+    for i in 0..p.w * p.h { v.push(((p.rgb[i * 3].to_u32() * 77 + p.rgb[i * 3 + 1].to_u32() * 151 + p.rgb[i * 3 + 2].to_u32() * 28) >> 8).to_u8()) }
+    v
+}
+
+/// Nearest resize of a byte plane, to line a mask up with its image.
+fn replane(v: [u8], w: u64, h: u64, tw: u64, th: u64) -> Vec<u8> {
+    let o = Vec.with_capacity_u8(tw * th)
+    for y in 0..th { let r = (y * 2 + 1) * h / (th * 2) * w; for x in 0..tw { let i = r + (x * 2 + 1) * w / (tw * 2); o.push(if i < v.len() { v[i] } else { 0u8 }) } }
+    o
+}
+fn rergb(v: [u8], c: u64, w: u64, h: u64, tw: u64, th: u64) -> Vec<u8> {
+    let o = Vec.with_capacity_u8(tw * th * c)
+    for y in 0..th { let r = (y * 2 + 1) * h / (th * 2) * w; for x in 0..tw { let i = (r + (x * 2 + 1) * w / (tw * 2)) * c; for k in 0..c { o.push(if i + k < v.len() { v[i + k] } else { 0u8 }) } } }
+    o
+}
+
+/// The texture for image `o` drawn on the unit square through `m`. Stencils take their color from `ink`.
+fn load_texture(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, m: geo.Mat, ink: [f32; 3]) -> Option<Texture> needs { std.tasks.Tasks } {
+    let sv = image_key(mut d, o, "ImageMask", "IM")
+    let stencil = sv is .Bool(true)
+    let .Some(s) = samples(mut d, res, o, move src, stencil) else { return .None }
+    let p = Pixels { w: s.w, h: s.h, gray: true, rgb: [], alpha: [] }
+    if stencil {
+        p.alpha = to_plane(mut d, o, move s, true)
+        p.rgb = Vec.filled(p.w * p.h, 255u8)
+    } else {
+        p = to_pixels(mut d, o, move s)
+        let sm = d.get(o, "SMask")
+        let mk = d.get(o, "Mask")
+        let mask = if sm is .Stream(_) { sm } else if mk is .Stream(_) { mk } else { cos.Obj.Null }
+        if mask is .Stream(_) {
+            let hard = !(sm is .Stream(_))
+            let ms = d.stream(mask, MAX_STREAM)
+            if samples(mut d, res, mask, move ms, hard) is .Some(q) {
+                let mw = q.w
+                let mh = q.h
+                let a = to_plane(mut d, mask, q.clone(), hard)
+                // An explicit mask's painted samples are the ones that show; its plane already says so.
+                let matte = numbers(mut d, mask, "Matte")
+                if mw * mh > p.w * p.h {
+                    p.rgb = rergb(p.rgb, if p.gray { 1 } else { 3 }, p.w, p.h, mw, mh)
+                    p.w = mw
+                    p.h = mh
+                    p.alpha = move a
+                } else if mw != p.w || mh != p.h { p.alpha = replane(a, mw, mh, p.w, p.h) } else { p.alpha = move a }
+                if !hard && matte.len() == 3 && !p.gray {
+                    for i in 0..p.w * p.h {
+                        let k = p.alpha[i].to_f64() / 255.0
+                        if k > 0.0 { for c in 0..3u64 { let v = matte[c] * 255.0; p.rgb[i * 3 + c] = std.f64.clamp(v + (p.rgb[i * 3 + c].to_f64() - v) / k + 0.5, 0.0, 255.0).to_u8() } }
+                    }
+                }
+            }
+        }
+    }
+    let iv = image_key(mut d, o, "Interpolate", "I")
+    .Some(texture_of(p, m, iv is .Bool(true), if stencil { .Some(ink) } else { .None }))
+}
+
+fn texture_of(p: Pixels, m: geo.Mat, interpolate: bool, ink: Option<[f32; 3]>) -> Texture needs { std.tasks.Tasks } {
+    let dw = std.f64.max(1.0, (m.a * m.a + m.b * m.b).sqrt())
+    let dh = std.f64.max(1.0, (m.c * m.c + m.d * m.d).sqrt())
+    let rx = p.w.to_f64() / dw
+    let ry = p.h.to_f64() / dh
+    // Whole-block averaging down to about four texels per pixel and axis; the taps do the exact rest.
+    let fx = std.f64.max(1.0, std.f64.floor(rx / 3.0)).to_u64()
+    let fy = std.f64.max(1.0, std.f64.floor(ry / 3.0)).to_u64()
+    let px: Vec<f32> = []
+    let (tw, th) = reduce(p, fx, fy, mut px)
+    if ink is .Some(c) {
+        let i: u64 = 0
+        while i < px.len() { let a = px[i + 3]; px[i] = a * c[0]; px[i + 1] = a * c[1]; px[i + 2] = a * c[2]; i += 4 }
+    }
+    let rest = std.f64.max(rx / fx.to_f64(), ry / fy.to_f64())
+    // Image space has y up and the first row on top.
+    let unit = geo.Mat { a: fx.to_f64() / p.w.to_f64(), d: -(fy.to_f64()) / p.h.to_f64(), f: 1.0 }
+    let inv = unit.then(m).invert() ?? geo.Mat { a: 0.0, d: 0.0 }
+    Texture { w: tw.to_u32(), h: th.to_u32(), px: move px, inv: inv, bilinear: interpolate && rest < 1.0, taps: if rest > 2.0 { 6 } else if rest > 1.0 { 4 } else { 2 } }
+}

@@ -1,0 +1,53 @@
+/// PDF objects: lexer, xref (tables, streams, hybrids, repair), object streams, encryption and the page tree.
+namespace cos
+@derive(Copy, Eq) pub enum Error { NotPdf, Malformed, NeedsPassword, TooDeep, TooBig, NoPage }
+
+/// A cheap handle. Composite values live in the `Doc` arena; names and strings are decoded there too.
+@derive(Copy, Eq)
+pub enum Obj { Null, Bool(bool), Int(i64), Real(f64), Name(u32), Str(u32), Arr(u32), Dict(u32), Stream(u32), Ref { num: u32, gen: u32 } }
+
+pub struct Doc { pub data: [u8], pub trailer: Obj }
+/// `data` starts at byte 0 of the file. Falls back to a full scan when the xref is damaged.
+pub fn Doc.open(data: [u8]) -> Doc fails { Error } { fail .Malformed }
+pub fn Doc.page_count(mut d: Doc) -> u32 { 0 }
+
+/// Page `n` (from 1) with inherited attributes resolved. Boxes are normalized.
+@derive(Copy)
+pub struct Page { pub obj: Obj, pub resources: Obj, pub media: [f64; 4], pub crop: [f64; 4], pub rotate: i32, pub user_unit: f64 }
+pub fn Doc.page(mut d: Doc, n: u32) -> Page fails { Error } { fail .NoPage }
+
+/// Follows references (bounded); a missing object is Null.
+pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj { o }
+/// Dictionary (or stream dictionary) entry, resolved; Null when absent.
+pub fn Doc.get(mut d: Doc, dict: Obj, key: str) -> Obj { .Null }
+/// The same without resolving, so a caller can use the reference as an identity.
+pub fn Doc.get_raw(mut d: Doc, dict: Obj, key: str) -> Obj { .Null }
+pub fn Doc.dict_len(d: Doc, dict: Obj) -> u64 { 0 }
+/// Entry `i`: (key, unresolved value).
+pub fn Doc.dict_at(d: Doc, dict: Obj, i: u64) -> (str, Obj) { ("", .Null) }
+pub fn Doc.arr_len(d: Doc, a: Obj) -> u64 { 0 }
+pub fn Doc.at(mut d: Doc, a: Obj, i: u64) -> Obj { .Null }
+pub fn Doc.at_raw(d: Doc, a: Obj, i: u64) -> Obj { .Null }
+pub fn Doc.num(mut d: Doc, o: Obj) -> Option<f64> { .None }
+/// Every number of an array.
+pub fn Doc.nums(mut d: Doc, a: Obj) -> Vec<f64> { [] }
+/// "" unless `o` is a name.
+pub fn Doc.name(mut d: Doc, o: Obj) -> str { "" }
+pub fn Doc.is_name(mut d: Doc, o: Obj, s: str) -> bool { false }
+/// Decrypted bytes of a string.
+pub fn Doc.string(mut d: Doc, o: Obj) -> Vec<u8> { [] }
+
+/// What is left of a filter chain at the first image codec.
+pub enum Codec { None, Dct { transform: i64 }, Jpx, Jbig2 { globals: Vec<u8> }, Fax(codec.Fax) }
+pub struct Decoded { pub data: Vec<u8>, pub codec: Codec, pub complete: bool }
+/// Decrypts and runs the filters, stopping at the first image codec. CCITT is left for the caller, which knows /Height.
+pub fn Doc.stream(mut d: Doc, s: Obj, max_out: u64) -> Decoded needs { std.tasks.Tasks } { Decoded { data: [], codec: .None, complete: false } }
+/// The stream's undecoded, undecrypted bytes in the file, and whether it is a single Flate filter without encryption.
+pub fn Doc.stream_raw(mut d: Doc, s: Obj) -> (u64, u64, bool) { (0, 0, false) }
+
+/// Parses the inline dictionary of BI ... ID or any direct object of a content stream at `at`; returns the new position.
+pub fn Doc.parse_inline(mut d: Doc, src: [u8], at: u64) -> (Obj, u64) { (.Null, at + 1) }
+/// Runs the filters of an inline image dictionary (abbreviated names allowed) over `data`.
+pub fn Doc.inline_stream(mut d: Doc, dict: Obj, data: [u8], max_out: u64) -> Decoded needs { std.tasks.Tasks } { Decoded { data: data.to_vec(), codec: .None, complete: true } }
+/// Is this optional content group or membership visible in the default configuration?
+pub fn Doc.oc_visible(mut d: Doc, oc: Obj) -> bool { true }

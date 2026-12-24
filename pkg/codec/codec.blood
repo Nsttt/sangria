@@ -1,0 +1,24 @@
+/// Byte filters: Flate, LZW, ASCII85, ASCIIHex, RunLength, predictors and CCITT fax.
+/// Decoders are lenient: damaged or truncated input keeps the bytes decoded so far and returns `false`.
+namespace codec
+
+/// zlib or raw DEFLATE (a bad zlib header falls back to raw). Appends to `out`, never past `max_out` new bytes.
+pub fn inflate(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool {
+    let o = std.compress.deflate.Options { max_out: max_out, max_blocks: std.u64.MAX }
+    let r = try std.compress.deflate.inflate_zlib_into(input, o, mut out)
+    r is .Ok(_)
+}
+/// Same result as [[inflate]], using every worker on large streams.
+pub fn inflate_par(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool needs { std.tasks.Tasks } { inflate(input, max_out, mut out) }
+/// `early` is /EarlyChange (1 by default).
+pub fn lzw(input: [u8], early: bool, max_out: u64, mut out: Vec<u8>) -> bool { false }
+pub fn ascii85(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool { false }
+pub fn ascii_hex(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool { false }
+pub fn run_length(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool { false }
+/// Undoes a TIFF (2) or PNG (10..15) predictor in place; a short last row is kept.
+pub fn unpredict(mut data: Vec<u8>, predictor: i64, colors: i64, bpc: i64, columns: i64) -> bool { true }
+
+@derive(Copy)
+pub struct Fax { pub k: i64 = 0, pub columns: i64 = 1728, pub rows: i64 = 0, pub end_of_line: bool = false, pub byte_align: bool = false, pub end_of_block: bool = true, pub black_is_1: bool = false }
+/// CCITTFaxDecode: packed 1-bit rows in PDF polarity (0 = black unless `black_is_1`).
+pub fn ccitt(input: [u8], p: Fax, max_out: u64, mut out: Vec<u8>) -> bool { false }

@@ -1,0 +1,197 @@
+/// Functions, color spaces and shadings read out of the document into the pure types of `color`.
+namespace engine
+
+const MAX_STREAM: u64 = 1_073_741_824
+
+fn numbers(mut d: cos.Doc, dict: cos.Obj, key: str) -> Vec<f64> { let o = d.get(dict, key); d.nums(o) }
+fn number_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: f64) -> f64 { let o = d.get(dict, key); d.num(o) ?? other }
+fn int_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: i64) -> i64 { number_of(mut d, dict, key, other.to_f64()).to_i64() }
+fn is_dict(o: cos.Obj) -> bool { o is .Dict(_) || o is .Stream(_) }
+fn flag_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: bool) -> bool { if d.get(dict, key) is .Bool(b) { b } else { other } }
+
+pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<color.Func> needs { std.tasks.Tasks } {
+    if depth > 12 { return .None }
+    let f = d.resolve(o)
+    if f is .Arr(_) {
+        let v: Vec<color.Func> = []
+        for i in 0..std.num.min(d.arr_len(f), 64) {
+            let e = d.at(f, i)
+            let .Some(g) = load_func(mut d, e, inputs, depth + 1) else { return .None }
+            v.push(move g)
+        }
+        return .Some(.Many(move v))
+    }
+    if f is .Name(_) { return .Some(.Identity) }
+    if !is_dict(f) { return .None }
+    let domain = numbers(mut d, f, "Domain")
+    let range = numbers(mut d, f, "Range")
+    if domain.len() < 2 { domain = [0.0, 1.0] }
+    let kind = int_of(mut d, f, "FunctionType", -1)
+    if kind == 0 {
+        let size = [std.f64.clamp(v, 1.0, 1.0e6).to_u32() for v in numbers(mut d, f, "Size")]
+        let s = d.stream(f, MAX_STREAM)
+        if size.len() * 2 != domain.len() || range.len() < 2 { return .None }
+        let encode = numbers(mut d, f, "Encode")
+        if encode.len() < domain.len() { encode = []; for z in size { encode.push(0.0); encode.push(z.to_f64() - 1.0) } }
+        let decode = numbers(mut d, f, "Decode")
+        if decode.len() < range.len() { decode = range.clone() }
+        return .Some(.Sampled { domain: move domain, range: move range, size: move size, bps: int_of(mut d, f, "BitsPerSample", 8).to_u32(), encode: move encode, decode: move decode, data: std.mem.take(mut s.data) })
+    }
+    if kind == 2 {
+        let c0 = numbers(mut d, f, "C0")
+        let c1 = numbers(mut d, f, "C1")
+        if c0.is_empty() { c0 = [0.0] }
+        if c1.is_empty() { c1 = [1.0] }
+        return .Some(.Expo { domain: move domain, range: move range, c0: move c0, c1: move c1, n: number_of(mut d, f, "N", 1.0) })
+    }
+    if kind == 3 {
+        let list = d.get(f, "Functions")
+        let v: Vec<color.Func> = []
+        for i in 0..std.num.min(d.arr_len(list), 4096) {
+            let e = d.at(list, i)
+            let .Some(g) = load_func(mut d, e, inputs, depth + 1) else { return .None }
+            v.push(move g)
+        }
+        let bounds = numbers(mut d, f, "Bounds")
+        let encode = numbers(mut d, f, "Encode")
+        if v.is_empty() || bounds.len() + 1 < v.len() { return .None }
+        while encode.len() < v.len() * 2 { encode.push(0.0); encode.push(1.0) }
+        return .Some(.Stitch { domain: move domain, range: move range, funcs: move v, bounds: move bounds, encode: move encode })
+    }
+    if kind == 4 {
+        let s = d.stream(f, MAX_STREAM)
+        let r = try color.Program.compile(s.data, (domain.len() / 2).to_u32(), (range.len() / 2).to_u32())
+        if move r is .Ok(p) { return .Some(.Calc { domain: move domain, range: move range, prog: move p }) }
+    }
+    .None
+}
+
+pub fn load_space(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, depth: u32) -> Option<color.Space> needs { std.tasks.Tasks } {
+    if depth > 8 { return .None }
+    let c = d.resolve(o)
+    if c is .Name(_) {
+        let n = d.name(c)
+        if n == "DeviceGray" || n == "G" || n == "CalGray" { return .Some(.Gray) }
+        if n == "DeviceRGB" || n == "RGB" || n == "CalRGB" { return .Some(.Rgb) }
+        if n == "DeviceCMYK" || n == "CMYK" || n == "CalCMYK" { return .Some(.Cmyk) }
+        if n == "Pattern" { return .Some(.Pattern(.None)) }
+        let list = d.get(res, "ColorSpace")
+        let e = d.get(list, n)
+        if e is .Null { return .None }
+        return load_space(mut d, res, e, depth + 1)
+    }
+    if !(c is .Arr(_)) { return .None }
+    let head = d.at(c, 0)
+    let n = d.name(head)
+    let one = d.at(c, 1)
+    if n == "CalGray" { return .Some(.CalGray(number_of(mut d, one, "Gamma", 1.0))) }
+    if n == "CalRGB" {
+        let gamma = numbers(mut d, one, "Gamma")
+        let matrix = numbers(mut d, one, "Matrix")
+        if gamma.len() < 3 { gamma = [1.0, 1.0, 1.0] }
+        if matrix.len() < 9 { matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+        return .Some(.CalRgb { gamma: move gamma, matrix: move matrix, white: numbers(mut d, one, "WhitePoint") })
+    }
+    if n == "Lab" {
+        let range = numbers(mut d, one, "Range")
+        if range.len() < 4 { range = [-100.0, 100.0, -100.0, 100.0] }
+        return .Some(.Lab { white: numbers(mut d, one, "WhitePoint"), range: move range })
+    }
+    if n == "ICCBased" {
+        let k = int_of(mut d, one, "N", 0)
+        let alt: color.Space = if k == 1 { .Gray } else if k == 4 { .Cmyk } else { .Rgb }
+        let a = d.get(one, "Alternate")
+        if !(a is .Null) {
+            if load_space(mut d, res, a, depth + 1) is .Some(s) { if k == 0 || s.comps().to_i64() == k { if !(s is .Pattern(_)) { alt = s.clone() } } }
+        }
+        let s = d.stream(one, 67_108_864)
+        return .Some(.Icc { n: alt.comps(), alt: Box.new(move alt), profile: std.mem.take(mut s.data) })
+    }
+    if n == "Indexed" || n == "I" {
+        let .Some(base) = load_space(mut d, res, one, depth + 1) else { return .None }
+        if base is .Pattern(_) || base is .Indexed { .. } { return .None }
+        let hi = d.at(c, 2)
+        let t = d.at(c, 3)
+        let table: Vec<u8> = []
+        if t is .Str(_) { table = d.string(t) } else if t is .Stream(_) { let s = d.stream(t, 1_048_576); table = std.mem.take(mut s.data) }
+        return .Some(.Indexed { base: Box.new(move base), hival: std.f64.clamp(d.num(hi) ?? 255.0, 0.0, 255.0).to_u32(), table: move table })
+    }
+    if n == "Separation" || n == "DeviceN" {
+        let count: u32 = 1
+        let none = d.name(one) == "None"
+        if one is .Arr(_) {
+            count = std.num.min(d.arr_len(one), 32).to_u32()
+            none = count > 0
+            for i in 0..count.to_u64() { let e = d.at(one, i); if d.name(e) != "None" { none = false } }
+        }
+        let a = d.at(c, 2)
+        let .Some(alt) = load_space(mut d, res, a, depth + 1) else { return .None }
+        let g = d.at(c, 3)
+        let .Some(f) = load_func(mut d, g, count, 0) else { return .None }
+        return .Some(.Tint { n: count, alt: Box.new(move alt), func: Box.new(move f), none: none })
+    }
+    if n == "Pattern" {
+        if d.arr_len(c) > 1 { if load_space(mut d, res, one, depth + 1) is .Some(b) { return .Some(.Pattern(.Some(Box.new(b.clone())))) } }
+        return .Some(.Pattern(.None))
+    }
+    load_space(mut d, res, head, depth + 1)
+}
+
+fn four(v: Vec<f64>, other: [f64; 4]) -> [f64; 4] { if v.len() >= 4 { [v[0], v[1], v[2], v[3]] } else { other } }
+
+/// `tol` is the patch flattening tolerance in shading units.
+pub fn load_shading(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, tol: f64) -> Option<color.Shading> needs { std.tasks.Tasks } {
+    let s = d.resolve(o)
+    if !is_dict(s) { return .None }
+    let kind = int_of(mut d, s, "ShadingType", 0)
+    let cs = d.get(s, "ColorSpace")
+    let .Some(space) = load_space(mut d, res, cs, 0) else { return .None }
+    if space is .Pattern(_) { return .None }
+    let fo = d.get(s, "Function")
+    let func: color.Func = .Identity
+    if !(fo is .Null) {
+        let .Some(f) = load_func(mut d, fo, if kind == 1 { 2u32 } else { 1u32 }, 0) else { return .None }
+        func = move f
+    }
+    let bg = numbers(mut d, s, "Background")
+    let bb = numbers(mut d, s, "BBox")
+    let ext = d.get(s, "Extend")
+    let e0 = d.at(ext, 0) is .Bool(true)
+    let e1 = d.at(ext, 1) is .Bool(true)
+    let c = numbers(mut d, s, "Coords")
+    let dom = numbers(mut d, s, "Domain")
+    let geometry: color.Geometry = .Axial { p: [0.0, 0.0, 0.0, 0.0], t0: 0.0, t1: 1.0, extend0: false, extend1: false }
+    let t0 = if dom.len() > 1 { dom[0] } else { 0.0 }
+    let t1 = if dom.len() > 1 { dom[1] } else { 1.0 }
+    if kind == 1 {
+        geometry = .Plane { domain: four(dom, [0.0, 1.0, 0.0, 1.0]), m: matrix_of(mut d, s, "Matrix") }
+    } else if kind == 2 {
+        if c.len() < 4 { return .None }
+        geometry = .Axial { p: [c[0], c[1], c[2], c[3]], t0: t0, t1: t1, extend0: e0, extend1: e1 }
+    } else if kind == 3 {
+        if c.len() < 6 { return .None }
+        geometry = .Radial { p: [c[0], c[1], c[2], c[3], c[4], c[5]], t0: t0, t1: t1, extend0: e0, extend1: e1 }
+    } else if kind >= 4 && kind <= 7 {
+        let st = d.stream(s, MAX_STREAM)
+        let decode = numbers(mut d, s, "Decode")
+        if decode.len() < 6 { return .None }
+        let info = color.MeshInfo {
+            kind: kind.to_u32(), bits_coord: int_of(mut d, s, "BitsPerCoordinate", 8).to_u32(), bits_comp: int_of(mut d, s, "BitsPerComponent", 8).to_u32(),
+            bits_flag: int_of(mut d, s, "BitsPerFlag", 8).to_u32(), cols: std.num.max(0, int_of(mut d, s, "VerticesPerRow", 0)).to_u32(),
+            comps: if func is .Identity { space.comps() } else { 1u32 },
+        }
+        geometry = .Mesh(color.Mesh.parse(st.data, info, decode, tol))
+    } else { return .None }
+    let background: Option<[f32; 3]> = if bg.len() >= space.comps().to_u64() && bg.len() > 0 { .Some(space.rgb(bg)) } else { .None }
+    let bbox: Option<geo.Rect> = if bb.len() >= 4 { .Some(rect_of(bb)) } else { .None }
+    .Some(color.Shading { geometry: move geometry, space: move space, func: move func, background: background, bbox: bbox })
+}
+
+pub fn rect_of(v: [f64]) -> geo.Rect {
+    geo.Rect { x0: std.f64.min(v[0], v[2]), y0: std.f64.min(v[1], v[3]), x1: std.f64.max(v[0], v[2]), y1: std.f64.max(v[1], v[3]) }
+}
+pub fn matrix_of(mut d: cos.Doc, dict: cos.Obj, key: str) -> geo.Mat {
+    let v = numbers(mut d, dict, key)
+    if v.len() < 6 { return geo.Mat.identity() }
+    geo.Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+}

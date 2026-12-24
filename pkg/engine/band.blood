@@ -1,0 +1,304 @@
+/// Replays a scene into one horizontal band. Everything here is per worker; the `Book` is only read.
+namespace engine
+
+struct ClipEntry { id: u32, mask: rast.Mask }
+
+struct Layer {
+    box: geo.IRect,
+    px: Vec<f32>,
+    /// Non-isolated groups with blend modes: the backdrop they started from and the group on its own.
+    base: Vec<f32>,
+    alone: Vec<f32>,
+    knockout: bool,
+}
+fn Layer.clear(box: geo.IRect) -> Layer {
+    Layer { box: box, px: Vec.filled(area4(box), 0.0f32), base: [], alone: [], knockout: false }
+}
+fn area4(b: geo.IRect) -> u64 { b.w().to_u64() * b.h().to_u64() * 4 }
+
+pub struct Worker {
+    scratch: rast.Scratch,
+    mask: rast.Mask,
+    rows: Vec<f32>,
+    smasks: Vec<ClipEntry>,
+}
+pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast.Mask.new(), rows: [], smasks: [] } }
+
+@inline fn row_at(b: geo.IRect, x: i32, y: i32) -> u64 { (y - b.y0).to_u64() * b.w().to_u64() + (x - b.x0).to_u64() }
+
+/// Brings the mask of clip `c` to the top of `stack`; false when nothing of it falls in `box`.
+fn clip_mask(book: Book, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEntry>, mut s: rast.Scratch) -> bool {
+    let todo: Vec<u32> = []
+    let k = c
+    while k != NONE {
+        while stack.len() > 0 && stack[stack.len() - 1].id != k && book.clips[stack[stack.len() - 1].id.to_u64()].depth >= book.clips[k.to_u64()].depth {
+            stack.truncate(stack.len() - 1)
+        }
+        if stack.len() > 0 && stack[stack.len() - 1].id == k { break }
+        if book.clips[k.to_u64()].masked { todo.push(k) }
+        k = book.clips[k.to_u64()].parent
+    }
+    let i = todo.len()
+    while i > 0 {
+        i -= 1
+        let id = todo[i]
+        let n = book.clips[id.to_u64()]
+        let m = rast.Mask.new()
+        rast.fill(book.edges[n.shape.to_u64()], if n.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box.meet(n.box), true, mut s, mut m)
+        let top = stack.len()
+        if top > 0 {
+            let p = book.clips[stack[top - 1].id.to_u64()]
+            m.intersect(stack[top - 1].mask)
+            if p.heir == id && p.need < now { stack.truncate(top - 1) }
+        }
+        stack.push(ClipEntry { id: id, mask: move m })
+    }
+    if stack.is_empty() { return true }
+    !stack[stack.len() - 1].mask.box.is_empty()
+}
+
+/// Straight sampling of a texture for the pixels of `box`.
+@overflow(wrap)
+fn sample(t: Texture, box: geo.IRect, mut out: Vec<f32>) {
+    out.clear()
+    out.reserve(area4(box))
+    let n = std.num.clamp(t.taps, 1, 8).to_u64()
+    let inv = 1.0 / (n * n).to_f64()
+    let step = 1.0 / n.to_f64()
+    let w = t.w.to_i64()
+    let h = t.h.to_i64()
+    for y in box.y0..box.y1 {
+        for x in box.x0..box.x1 {
+            let acc = std.simd.f32x4.splat(0.0)
+            for j in 0..n {
+                for i in 0..n {
+                    let (u, v) = t.inv.apply(x.to_f64() + (i.to_f64() + 0.5) * step, y.to_f64() + (j.to_f64() + 0.5) * step)
+                    if t.bilinear {
+                        let fu = std.f64.floor(u - 0.5)
+                        let fv = std.f64.floor(v - 0.5)
+                        let au = (u - 0.5 - fu).to_f32()
+                        let av = (v - 0.5 - fv).to_f32()
+                        let iu = fu.to_i64()
+                        let iv = fv.to_i64()
+                        let a = texel(t, iu, iv, w, h)
+                        let b = texel(t, iu + 1, iv, w, h)
+                        let c = texel(t, iu, iv + 1, w, h)
+                        let d = texel(t, iu + 1, iv + 1, w, h)
+                        let ku = std.simd.f32x4.splat(au)
+                        let top = a + (b - a) * ku
+                        let low = c + (d - c) * ku
+                        acc = acc + top + (low - top) * std.simd.f32x4.splat(av)
+                    } else {
+                        acc = acc + texel(t, std.f64.floor(u).to_i64(), std.f64.floor(v).to_i64(), w, h)
+                    }
+                }
+            }
+            let c = std.simd.f32x4.to_array(acc * std.simd.f32x4.splat(inv.to_f32()))
+            out.push(c[0]); out.push(c[1]); out.push(c[2]); out.push(c[3])
+        }
+    }
+}
+@inline
+fn texel(t: Texture, u: i64, v: i64, w: i64, h: i64) -> simd<f32, 4> {
+    let x = u
+    let y = v
+    if t.wrap {
+        x = x % w; if x < 0 { x += w }
+        y = y % h; if y < 0 { y += h }
+    } else {
+        x = if x < 0 { 0i64 } else if x >= w { w - 1 } else { x }
+        y = if y < 0 { 0i64 } else if y >= h { h - 1 } else { y }
+    }
+    std.simd.f32x4.load_slice(t.px, (y * w + x).to_u64() * 4)
+}
+
+/// Composites the coverage in `m` (already clipped) with the item's paint.
+fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32>) {
+    let b = m.box
+    if b.is_empty() { return }
+    let w = b.w().to_u64()
+    if it.source != NONE {
+        match book.sources[it.source.to_u64()] {
+            .Texture(t) => sample(t, b, mut rows),
+            .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
+        }
+        if rows.len() < area4(b) { return }
+    } else if layer.knockout {
+        rows.clear()
+        for _ in 0..area4(b) / 4 { rows.push(it.rgb[0]); rows.push(it.rgb[1]); rows.push(it.rgb[2]); rows.push(1.0) }
+    }
+    for y in b.y0..b.y1 {
+        let r = (y - b.y0).to_u64() * w
+        let cov = m.data.view_of()[r..r + w]
+        let at = row_at(layer.box, b.x0, y) * 4
+        if layer.knockout {
+            row_knock(mut layer.px.items.slice_mut(at, at + w * 4), rows.view_of()[r * 4..(r + w) * 4], cov, it.alpha)
+        } else if it.source == NONE {
+            row_solid(mut layer.px.items.slice_mut(at, at + w * 4), cov, it.rgb, it.alpha, it.blend)
+            if !layer.alone.is_empty() { row_solid(mut layer.alone.items.slice_mut(at, at + w * 4), cov, it.rgb, it.alpha, .Normal) }
+        } else {
+            let src = rows.view_of()[r * 4..(r + w) * 4]
+            row_source(mut layer.px.items.slice_mut(at, at + w * 4), src, cov, it.alpha, it.blend)
+            if !layer.alone.is_empty() { row_source(mut layer.alone.items.slice_mut(at, at + w * 4), src, cov, it.alpha, .Normal) }
+        }
+    }
+}
+
+/// Coverage of soft mask `id` over `box`, from the worker's cache.
+fn soft_mask(book: Book, id: u32, box: geo.IRect, mut w: Worker) -> u64 {
+    for i in 0..w.smasks.len() { if w.smasks[i].id == id { return i } }
+    let sm = book.smasks[id.to_u64()]
+    let inner = box.meet(sm.box)
+    let out: Vec<u8> = Vec.filled(area4(box) / 4, outside(sm))
+    if !inner.is_empty() {
+        let layer = Layer.clear(inner)
+        if sm.luminosity {
+            let i: u64 = 0
+            while i < layer.px.len() {
+                layer.px[i] = sm.backdrop[0]; layer.px[i + 1] = sm.backdrop[1]; layer.px[i + 2] = sm.backdrop[2]; layer.px[i + 3] = 1.0
+                i += 4
+            }
+        }
+        replay(book, sm.scene, mut layer, mut w)
+        for y in inner.y0..inner.y1 {
+            let s = row_at(inner, inner.x0, y) * 4
+            let d = row_at(box, inner.x0, y)
+            for x in 0..inner.w().to_u64() {
+                let p = s + x * 4
+                let v = if sm.luminosity { lum(layer.px[p], layer.px[p + 1], layer.px[p + 2]) } else { layer.px[p + 3] }
+                let q = std.f32.clamp(v * 255.0f32 + 0.5f32, 0.0, 255.0).to_u8()
+                out[d + x] = if sm.transfer.len() == 256 { sm.transfer[q.to_u64()] } else { q }
+            }
+        }
+    }
+    let m = rast.Mask { box: box, data: move out }
+    if sm.parent != NONE {
+        let k = soft_mask(book, sm.parent, box, mut w)
+        m.intersect(w.smasks[k].mask)
+    }
+    w.smasks.push(ClipEntry { id: id, mask: move m })
+    w.smasks.len() - 1
+}
+fn outside(sm: SoftMask) -> u8 {
+    let v = if sm.luminosity { std.f32.clamp(lum(sm.backdrop[0], sm.backdrop[1], sm.backdrop[2]) * 255.0f32 + 0.5f32, 0.0, 255.0).to_u8() } else { 0u8 }
+    if sm.transfer.len() == 256 { sm.transfer[v.to_u64()] } else { v }
+}
+
+/// `m` limited to the clip on top of `stack` and to soft mask `sm`.
+fn limit(book: Book, it: Item, stack: Vec<ClipEntry>, band: geo.IRect, mut m: rast.Mask, mut w: Worker) {
+    if it.clip != NONE && stack.len() > 0 { m.intersect(stack[stack.len() - 1].mask) }
+    if it.smask != NONE {
+        let k = soft_mask(book, it.smask, band, mut w)
+        m.intersect(w.smasks[k].mask)
+    }
+}
+fn solid_mask(box: geo.IRect, mut m: rast.Mask) {
+    m.box = box
+    m.data.clear()
+    m.data.resize_u8(area4(box) / 4, 255)
+}
+
+pub fn replay(book: Book, scene: u32, mut root: Layer, mut w: Worker) {
+    let stack: Vec<ClipEntry> = []
+    let layers: Vec<Layer> = []
+    let band = root.box
+    layers.push(std.mem.replace(mut root, Layer { box: band, px: [], base: [], alone: [], knockout: false }))
+    // Soft masks are cached for one band box; a nested scene has its own.
+    let saved = std.mem.take(mut w.smasks)
+    let n = book.scenes[scene.to_u64()].items.len()
+    let i: u64 = 0
+    while i < n {
+        let it = book.scenes[scene.to_u64()].items[i]
+        let top = layers.len() - 1
+        let box = it.box.meet(layers[top].box)
+        match it.op {
+            .Skip => {},
+            .Fill | .Shade | .Image => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+                let m = std.mem.replace(mut w.mask, rast.Mask.new())
+                if it.shape != NONE {
+                    rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
+                } else { solid_mask(box, mut m) }
+                limit(book, it, stack, band, mut m, mut w)
+                let rows = std.mem.take(mut w.rows)
+                paint(book, it, m, mut layers[top], mut rows)
+                w.rows = move rows
+                w.mask = move m
+            },
+            .Push => {
+                if box.is_empty() { i = it.mate.to_u64() + 1; continue }
+                let l = Layer.clear(box)
+                l.knockout = it.knockout
+                if !it.isolated {
+                    for y in box.y0..box.y1 {
+                        let s = row_at(layers[top].box, box.x0, y) * 4
+                        let d = row_at(box, box.x0, y) * 4
+                        for x in 0..box.w().to_u64() * 4 { l.px[d + x] = layers[top].px[s + x] }
+                    }
+                    l.base = l.px.clone()
+                    l.alone = Vec.filled(l.px.len(), 0.0f32)
+                }
+                layers.push(move l)
+            },
+            .Pop => if top > 0 {
+                let l = layers.pop() catch { std.NotFound { .. } => { break } }
+                let push = book.scenes[scene.to_u64()].items[it.mate.to_u64()]
+                if !l.alone.is_empty() {
+                    let k: u64 = 0
+                    while k < l.px.len() {
+                        let a = l.alone[k + 3]
+                        for c in 0..3u64 { l.px[k + c] = std.f32.max(0.0, l.px[k + c] - (1.0f32 - a) * l.base[k + c]) }
+                        l.px[k + 3] = a
+                        k += 4
+                    }
+                }
+                if push.clip == NONE || clip_mask(book, push.clip, i.to_i64(), band, mut stack, mut w.scratch) {
+                    let m = std.mem.replace(mut w.mask, rast.Mask.new())
+                    solid_mask(l.box, mut m)
+                    limit(book, push, stack, band, mut m, mut w)
+                    let b = m.box
+                    let wd = b.w().to_u64()
+                    for y in b.y0..b.y1 {
+                        let r = (y - b.y0).to_u64() * wd
+                        let cov = m.data.view_of()[r..r + wd]
+                        let s = row_at(l.box, b.x0, y) * 4
+                        let d = row_at(layers[top - 1].box, b.x0, y) * 4
+                        let src = l.px.view_of()[s..s + wd * 4]
+                        if layers[top - 1].knockout { row_knock(mut layers[top - 1].px.items.slice_mut(d, d + wd * 4), src, cov, push.alpha) }
+                        else { row_source(mut layers[top - 1].px.items.slice_mut(d, d + wd * 4), src, cov, push.alpha, push.blend) }
+                        if !layers[top - 1].alone.is_empty() { row_source(mut layers[top - 1].alone.items.slice_mut(d, d + wd * 4), src, cov, push.alpha, .Normal) }
+                    }
+                    w.mask = move m
+                }
+            },
+        }
+        i += 1
+    }
+    w.smasks = move saved
+    layers.truncate(1)
+    if layers.try_pop() is .Some(l) { root = move l }
+}
+
+/// Rows per band: small enough for the tile to stay in L2.
+const BAND: u64 = 16
+
+/// Whole page over white, as RGB bytes.
+pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 3)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w.to_u64() * 3 * BAND) { k, mut rows =>
+        let y0 = (k * BAND).to_i32()
+        let box = geo.IRect { x0: 0, y0: y0, x1: w.to_i32(), y1: y0 + (rows.len() / (w.to_u64() * 3)).to_i32() }
+        let layer = Layer { box: box, px: Vec.filled(area4(box), 1.0f32), base: [], alone: [], knockout: false }
+        let wk = Worker.new()
+        replay(book, scene, mut layer, mut wk)
+        row_rgb8(layer.px, mut rows)
+    }
+    out
+}
+
+/// A scene on a transparent background, as premultiplied floats (pattern cells and form tiles).
+pub fn rasterize_rgba(book: Book, scene: u32, w: u32, h: u32) -> Vec<f32> {
+    let layer = Layer.clear(geo.IRect { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() })
+    let wk = Worker.new()
+    replay(book, scene, mut layer, mut wk)
+    std.mem.take(mut layer.px)
+}

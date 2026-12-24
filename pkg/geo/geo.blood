@@ -1,0 +1,103 @@
+/// Affine matrices, paths and rectangles shared by every Sangria package.
+namespace geo
+
+/// PDF matrix [a b c d e f]: x' = a*x + c*y + e, y' = b*x + d*y + f.
+@derive(Copy, Eq)
+pub struct Mat { pub a: f64 = 1.0, pub b: f64 = 0.0, pub c: f64 = 0.0, pub d: f64 = 1.0, pub e: f64 = 0.0, pub f: f64 = 0.0 }
+
+pub fn Mat.identity() -> Mat { Mat {} }
+pub fn Mat.translate(x: f64, y: f64) -> Mat { Mat { e: x, f: y } }
+pub fn Mat.scale(x: f64, y: f64) -> Mat { Mat { a: x, d: y } }
+
+/// Applies `m` first and then `n` (PDF's `m x n`).
+@inline pub fn Mat.then(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e, f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+@inline pub fn Mat.apply(m: Mat, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+/// Linear part only.
+@inline pub fn Mat.vec(m: Mat, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y, m.b * x + m.d * y) }
+@inline pub fn Mat.det(m: Mat) -> f64 { m.a * m.d - m.b * m.c }
+pub fn Mat.invert(m: Mat) -> Option<Mat> {
+    let k = m.det()
+    if !std.f64.is_finite(k) || k == 0.0 { return .None }
+    let i = 1.0 / k
+    if !std.f64.is_finite(i) { return .None }
+    .Some(Mat {
+        a: m.d * i, b: -m.b * i, c: -m.c * i, d: m.a * i,
+        e: (m.c * m.f - m.d * m.e) * i, f: (m.b * m.e - m.a * m.f) * i,
+    })
+}
+/// Geometric mean of the scale factors.
+pub fn Mat.mean_scale(m: Mat) -> f64 { std.f64.abs(m.det()).sqrt() }
+
+@derive(Copy, Eq)
+pub struct Rect { pub x0: f64 = 0.0, pub y0: f64 = 0.0, pub x1: f64 = 0.0, pub y1: f64 = 0.0 }
+
+/// Bounding box of a rectangle after `m`.
+pub fn Rect.transform(r: Rect, m: Mat) -> Rect {
+    let (ax, ay) = m.apply(r.x0, r.y0)
+    let (bx, by) = m.apply(r.x1, r.y0)
+    let (cx, cy) = m.apply(r.x1, r.y1)
+    let (dx, dy) = m.apply(r.x0, r.y1)
+    Rect {
+        x0: std.f64.min(std.f64.min(ax, bx), std.f64.min(cx, dx)), y0: std.f64.min(std.f64.min(ay, by), std.f64.min(cy, dy)),
+        x1: std.f64.max(std.f64.max(ax, bx), std.f64.max(cx, dx)), y1: std.f64.max(std.f64.max(ay, by), std.f64.max(cy, dy)),
+    }
+}
+
+/// Half-open pixel rectangle.
+@derive(Copy, Eq)
+pub struct IRect { pub x0: i32 = 0, pub y0: i32 = 0, pub x1: i32 = 0, pub y1: i32 = 0 }
+@inline pub fn IRect.is_empty(r: IRect) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+@inline pub fn IRect.w(r: IRect) -> i32 { if r.x1 > r.x0 { r.x1 - r.x0 } else { 0 } }
+@inline pub fn IRect.h(r: IRect) -> i32 { if r.y1 > r.y0 { r.y1 - r.y0 } else { 0 } }
+@inline pub fn IRect.meet(r: IRect, s: IRect) -> IRect {
+    IRect {
+        x0: if r.x0 > s.x0 { r.x0 } else { s.x0 }, y0: if r.y0 > s.y0 { r.y0 } else { s.y0 },
+        x1: if r.x1 < s.x1 { r.x1 } else { s.x1 }, y1: if r.y1 < s.y1 { r.y1 } else { s.y1 },
+    }
+}
+
+/// Smallest pixel rectangle covering `r`, clamped to +-1e9 (NaN gives an empty one).
+pub fn Rect.cover(r: Rect) -> IRect {
+    if std.f64.is_nan(r.x0 + r.x1 + r.y0 + r.y1) { return IRect {} }
+    IRect { x0: std.f64.floor(clamp9(r.x0)).to_i32(), y0: std.f64.floor(clamp9(r.y0)).to_i32(), x1: std.f64.ceil(clamp9(r.x1)).to_i32(), y1: std.f64.ceil(clamp9(r.y1)).to_i32() }
+}
+priv fn clamp9(v: f64) -> f64 { std.f64.clamp(v, -1.0e9, 1.0e9) }
+
+pub const MOVE: u8 = 0
+pub const LINE: u8 = 1
+pub const CUBIC: u8 = 2
+pub const CLOSE: u8 = 3
+
+/// `ops` holds one verb per segment; `pts` its coordinates as x, y pairs (MOVE and LINE 1 point, CUBIC 3, CLOSE 0).
+pub struct Path { pub ops: Vec<u8>, pub pts: Vec<f64> }
+pub fn Path.new() -> Path { Path { ops: [], pts: [] } }
+@inline pub fn Path.move_to(mut p: Path, x: f64, y: f64) { p.ops.push(MOVE); p.pts.push(x); p.pts.push(y) }
+@inline pub fn Path.line_to(mut p: Path, x: f64, y: f64) { p.ops.push(LINE); p.pts.push(x); p.pts.push(y) }
+@inline pub fn Path.cubic_to(mut p: Path, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    p.ops.push(CUBIC); p.pts.push(x1); p.pts.push(y1); p.pts.push(x2); p.pts.push(y2); p.pts.push(x3); p.pts.push(y3)
+}
+@inline pub fn Path.close(mut p: Path) { p.ops.push(CLOSE) }
+pub fn Path.rect(mut p: Path, x: f64, y: f64, w: f64, h: f64) {
+    p.move_to(x, y); p.line_to(x + w, y); p.line_to(x + w, y + h); p.line_to(x, y + h); p.close()
+}
+pub fn Path.clear(mut p: Path) { p.ops.clear(); p.pts.clear() }
+pub fn Path.is_empty(p: Path) -> bool { p.ops.is_empty() }
+/// Control-point bounds after `m`; `.None` for an empty path.
+pub fn Path.bounds(p: Path, m: Mat) -> Option<Rect> {
+    if p.pts.len() < 2 { return .None }
+    let (x, y) = m.apply(p.pts[0], p.pts[1])
+    let r = Rect { x0: x, y0: y, x1: x, y1: y }
+    let i: u64 = 2
+    while i + 1 < p.pts.len() {
+        let (u, v) = m.apply(p.pts[i], p.pts[i + 1])
+        r.x0 = std.f64.min(r.x0, u); r.x1 = std.f64.max(r.x1, u); r.y0 = std.f64.min(r.y0, v); r.y1 = std.f64.max(r.y1, v)
+        i += 2
+    }
+    .Some(r)
+}

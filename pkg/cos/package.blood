@@ -1,0 +1,4 @@
+Package {
+    name: "cos"
+    deps: [ Dep { name: "codec" }, ]
+}

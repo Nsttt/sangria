@@ -1,0 +1,4 @@
+Package {
+    name: "engine"
+    deps: [ Dep { name: "geo" }, Dep { name: "codec" }, Dep { name: "jbig2" }, Dep { name: "jpx" }, Dep { name: "dct" }, Dep { name: "font" }, Dep { name: "cos" }, Dep { name: "rast" }, Dep { name: "color" }, ]
+}

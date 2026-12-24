@@ -1,0 +1,115 @@
+/// Display list: flat items over shared pools, so every band can replay it without touching the document.
+namespace engine
+
+pub const NONE: u32 = 4294967295
+
+@derive(Copy, Eq)
+pub enum Op { Fill, Shade, Image, Push, Pop, Skip }
+
+@derive(Copy, Eq)
+pub enum Blend { Normal, Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, Hard, Soft, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
+
+/// One drawing step. `shape` indexes `edges` (Fill), `source` the paint: NONE is the solid `rgb`, otherwise `sources`.
+@derive(Copy)
+pub struct Item {
+    pub op: Op,
+    pub blend: Blend = .Normal,
+    pub even_odd: bool = false,
+    pub isolated: bool = false,
+    pub knockout: bool = false,
+    pub smooth: bool = true,
+    pub shape: u32 = NONE,
+    pub clip: u32 = NONE,
+    pub source: u32 = NONE,
+    pub smask: u32 = NONE,
+    /// Index of the matching Pop for a Push.
+    pub mate: u32 = 0,
+    pub alpha: f32 = 1.0,
+    pub rgb: [f32; 3] = [0.0, 0.0, 0.0],
+    pub box: geo.IRect,
+}
+
+/// Clip node: the intersection of its own shape with every ancestor.
+@derive(Copy)
+pub struct Clip {
+    pub parent: u32,
+    pub shape: u32,
+    pub even_odd: bool,
+    pub depth: u32,
+    /// Meet of the pixel boxes of the whole chain.
+    pub box: geo.IRect,
+    /// False when `box` says everything (pixel-aligned rectangles).
+    pub masked: bool,
+    /// In-place reuse: the only child that may consume this node's mask, once items pass `need`.
+    pub heir: u32 = NONE,
+    pub need: i64 = -1,
+    pub last: i64 = -1,
+}
+
+/// Raster source: RGBA float texels, premultiplied. `inv` maps device pixels to texels.
+pub struct Texture {
+    pub w: u32, pub h: u32,
+    pub px: Vec<f32>,
+    pub inv: geo.Mat,
+    pub wrap: bool = false,
+    pub bilinear: bool = false,
+    /// Samples per side and pixel, for reductions.
+    pub taps: u32 = 1,
+}
+
+pub struct ShadeUse { pub shading: color.Shading, pub inv: geo.Mat, pub fwd: geo.Mat }
+
+pub enum Source { Texture(Texture), Shade(ShadeUse) }
+
+pub struct SoftMask {
+    pub scene: u32,
+    pub luminosity: bool,
+    pub backdrop: [f32; 3],
+    /// Transfer function in 256 steps, or empty.
+    pub transfer: Vec<u8>,
+    pub box: geo.IRect,
+    pub parent: u32 = NONE,
+}
+
+pub struct Scene { pub items: Vec<Item> }
+
+pub struct Book {
+    pub scenes: Vec<Scene>,
+    pub edges: Vec<rast.Edges>,
+    pub clips: Vec<Clip>,
+    pub sources: Vec<Source>,
+    pub smasks: Vec<SoftMask>,
+}
+pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [] } }
+
+/// Works out which clip masks can be updated in place: walking a chain of clips then costs one mask, not one per node.
+pub fn Book.plan_clips(mut b: Book, scene: u64) {
+    let i: i64 = 0
+    for it in b.scenes[scene].items {
+        if it.clip != NONE {
+            let k = it.clip.to_u64()
+            b.clips[k].last = i
+            b.clips[k].need = i
+        }
+        i += 1
+    }
+    let k = b.clips.len()
+    while k > 0 {
+        k -= 1
+        let c = b.clips[k]
+        if c.parent != NONE && c.last >= 0 {
+            let p = b.clips[c.parent.to_u64()]
+            if p.heir == NONE {
+                p.heir = k.to_u32()
+            } else {
+                let h = b.clips[p.heir.to_u64()].last
+                if c.last > h {
+                    if h > p.need { p.need = h }
+                    p.heir = k.to_u32()
+                } else if c.last > p.need { p.need = c.last }
+            }
+            if c.last > p.last { p.last = c.last }
+            b.clips[c.parent.to_u64()] = p
+        }
+    }
+}

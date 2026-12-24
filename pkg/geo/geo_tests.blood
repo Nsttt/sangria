@@ -1,0 +1,14 @@
+namespace geo
+test "then applies the left matrix first and invert undoes it" {
+    let m = Mat.scale(2.0, 3.0).then(Mat.translate(10.0, 20.0))
+    let (x, y) = m.apply(1.0, 1.0)
+    assert x == 12.0 && y == 23.0
+    let .Some(i) = m.invert() else { assert false; return }
+    let (u, v) = i.apply(x, y)
+    assert u == 1.0 && v == 1.0
+    assert Mat { a: 0.0, d: 0.0 }.invert() is .None
+}
+test "cover rounds outwards" {
+    let r = Rect { x0: 0.5, y0: -0.5, x1: 1.5, y1: 2.0 }.cover()
+    assert r == IRect { x0: 0, y0: -1, x1: 2, y1: 2 }
+}

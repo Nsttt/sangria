@@ -1,0 +1,41 @@
+/// Color spaces, PDF functions (types 0, 2, 3 and 4) and their fast evaluators.
+namespace color
+@derive(Copy, Eq) pub enum Error { Malformed, Unsupported }
+
+/// Function types 0, 2, 3 and 4, already read out of the file.
+pub enum Func {
+    Sampled { domain: Vec<f64>, range: Vec<f64>, size: Vec<u32>, bps: u32, encode: Vec<f64>, decode: Vec<f64>, data: Vec<u8> },
+    Expo { domain: Vec<f64>, range: Vec<f64>, c0: Vec<f64>, c1: Vec<f64>, n: f64 },
+    Stitch { domain: Vec<f64>, range: Vec<f64>, funcs: Vec<Func>, bounds: Vec<f64>, encode: Vec<f64> },
+    Calc { domain: Vec<f64>, range: Vec<f64>, prog: Program },
+    /// An array of one-output functions.
+    Many { funcs: Vec<Func> },
+    Identity,
+}
+/// A compiled PostScript calculator function.
+pub struct Program { pub code: Vec<u64>, pub regs: u32, pub outputs: u32 }
+pub fn Program.compile(src: [u8], inputs: u32, outputs: u32) -> Program fails { Error } { fail .Unsupported }
+/// Evaluates one point; `out` receives the outputs (cleared first).
+pub fn Func.eval(f: Func, input: [f64], mut out: Vec<f64>) {}
+/// Evaluates `n` points. `xs` holds input 0 of every point, then input 1 of every point, ...; `out` is laid out the same way.
+pub fn Func.eval_many(f: Func, xs: [f32], n: u64, mut out: Vec<f32>) {}
+
+pub enum Space {
+    Gray, Rgb, Cmyk,
+    CalGray { gamma: f64 }, CalRgb { gamma: Vec<f64>, matrix: Vec<f64>, white: Vec<f64> }, Lab { white: Vec<f64>, range: Vec<f64> },
+    /// ICC profiles are drawn through their N-component device space unless `profile` says otherwise.
+    Icc { n: u32, alt: Box<Space>, profile: Vec<u8> },
+    Indexed { base: Box<Space>, hival: u32, table: Vec<u8> },
+    /// Separation and DeviceN. `none` = every colorant is /None (paints nothing).
+    Tint { n: u32, alt: Box<Space>, func: Box<Func>, none: bool },
+    Pattern { base: Option<Box<Space>> },
+}
+pub fn Space.comps(s: Space) -> u32 { 1 }
+/// Initial color of the space.
+pub fn Space.initial(s: Space) -> Vec<f64> { [0.0] }
+/// Default /Decode array for images.
+pub fn Space.decode(s: Space, bpc: u32) -> Vec<f64> { [0.0, 1.0] }
+/// sRGB in 0..1.
+pub fn Space.rgb(s: Space, c: [f64]) -> [f32; 3] { [0.0, 0.0, 0.0] }
+/// Converts `n` pixels of 8-bit interleaved samples (after /Decode, scaled to 0..255) to RGB bytes.
+pub fn Space.rgb8(s: Space, src: [u8], n: u64, mut out: Vec<u8>) {}

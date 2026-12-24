@@ -1,0 +1,49 @@
+/// Font programs (TrueType, CFF, Type 1, OpenType), encodings, CMaps and built-in substitutes.
+/// Outlines come back in glyph space scaled to 1 unit per em, y up.
+namespace font
+@derive(Copy, Eq) pub enum Error { Malformed, Unsupported }
+@derive(Copy, Eq) pub enum Kind { TrueType, Cff, Type1 }
+
+/// A parsed font program. Owns its bytes.
+pub struct Face { pub kind: Kind, pub data: Vec<u8>, pub glyphs: u32, pub cid_keyed: bool, pub symbolic_cmap: bool }
+
+/// Sniffs the format itself; the PDF key it came from (FontFile/2/3) is not trusted.
+pub fn Face.parse(move data: Vec<u8>) -> Face fails { Error } { fail .Unsupported }
+/// Appends glyph `gid` (composites resolved, bounded). Unknown or damaged glyphs append nothing.
+pub fn Face.outline(f: Face, gid: u32, mut out: geo.Path) {}
+/// Advance in ems from the program itself, if it has one.
+pub fn Face.advance(f: Face, gid: u32) -> Option<f64> { .None }
+/// Glyph by PostScript name (post table, CFF charset, Type 1 CharStrings).
+pub fn Face.gid_by_name(f: Face, name: str) -> Option<u32> { .None }
+/// Glyph by Unicode through the best Unicode cmap (or glyph names for CFF and Type 1).
+pub fn Face.gid_by_unicode(f: Face, u: u32) -> Option<u32> { .None }
+/// Glyph for a one-byte code by the font's own rules: (3,0) with 0xF000 offsets, (1,0), or the built-in encoding.
+pub fn Face.gid_by_code(f: Face, code: u32) -> Option<u32> { .None }
+/// CID-keyed CFF: CID to glyph through the charset. Other faces answer `cid`.
+pub fn Face.gid_by_cid(f: Face, cid: u32) -> u32 { cid }
+
+@derive(Copy, Eq) pub enum Encoding { Standard, WinAnsi, MacRoman, MacExpert, Symbol, ZapfDingbats, PdfDoc }
+/// Glyph name for `code`, or "" when the encoding leaves it empty.
+pub fn encoding_name(e: Encoding, code: u8) -> str { "" }
+/// Unicode for a glyph name (AGL, uniXXXX, uXXXXX, suffixes after '.').
+pub fn name_to_unicode(name: str) -> Option<u32> { .None }
+
+/// Substitute for a font that is not embedded, chosen by /BaseFont and descriptor flags.
+pub struct Substitute { pub face: Face, pub encoding: Encoding, pub fake_bold: bool, pub fake_italic: bool }
+/// `flags` is /Flags (0 when absent). Always answers something drawable.
+pub fn substitute(base_font: str, flags: i64) -> Substitute fails { Error } { fail .Unsupported }
+/// Width (1/1000 em) of a standard-14 glyph by name, or `.None` when `base_font` is not one of them.
+pub fn standard_width(base_font: str, glyph: str) -> Option<f64> { .None }
+
+/// Code to CID map of a Type0 font.
+pub struct CMap { pub vertical: bool, pub ranges: Vec<CMapRange>, pub spaces: Vec<CodeSpace> }
+@derive(Copy) pub struct CMapRange { pub bytes: u8, pub lo: u32, pub hi: u32, pub cid: u32 }
+@derive(Copy) pub struct CodeSpace { pub bytes: u8, pub lo: u32, pub hi: u32 }
+/// Predefined CMap by name (Identity-H/V and the ones in ISO 32000 table 118 that we carry).
+pub fn CMap.named(name: str) -> Option<CMap> { .None }
+/// Embedded CMap stream; `usecmap` resolves through [[CMap.named]] or `base`.
+pub fn CMap.parse(data: [u8], base: Option<CMap>) -> CMap { CMap { vertical: false, ranges: [], spaces: [] } }
+/// Next code at `at`: (code, bytes used >= 1, CID).
+pub fn CMap.next(m: CMap, s: [u8], at: u64) -> (u32, u64, u32) { (0, 1, 0) }
+/// Unicode for a CID of an Adobe collection ("Japan1", "GB1", "CNS1", "Korea1").
+pub fn cid_to_unicode(ordering: str, cid: u32) -> Option<u32> { .None }

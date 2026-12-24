@@ -1,0 +1,22 @@
+namespace color
+
+/// Decoded triangles of shading types 4 to 7: x, y per vertex and `comps` color values per vertex, three vertices per triangle.
+/// Lattices keep `cols` > 0 and share vertices instead (row-major), so huge ones need no expansion.
+pub struct Mesh { pub xy: Vec<f32>, pub c: Vec<f32>, pub comps: u32, pub cols: u32, pub box: geo.Rect }
+@derive(Copy)
+pub struct MeshInfo { pub kind: u32, pub bits_coord: u32, pub bits_comp: u32, pub bits_flag: u32, pub cols: u32, pub comps: u32 }
+/// Reads a type 4, 5, 6 or 7 stream; patches are subdivided to `tol` in shading units. Keeps what decoded before any damage.
+pub fn Mesh.parse(data: [u8], i: MeshInfo, decode: [f64], tol: f64) -> Mesh { Mesh { xy: [], c: [], comps: i.comps, cols: 0, box: geo.Rect {} } }
+
+pub enum Geometry {
+    /// Type 1: `m` maps the domain to shading space.
+    Plane { domain: [f64; 4], m: geo.Mat },
+    Axial { p: [f64; 4], t0: f64, t1: f64, extend0: bool, extend1: bool },
+    Radial { p: [f64; 6], t0: f64, t1: f64, extend0: bool, extend1: bool },
+    Mesh(Mesh),
+}
+/// `func` is Identity when colors come straight from the geometry.
+pub struct Shading { pub geometry: Geometry, pub space: Space, pub func: Func, pub background: Option<[f32; 3]>, pub bbox: Option<geo.Rect> }
+/// Colors for every pixel center of `box`: `out` becomes 4 floats per pixel (r, g, b, a premultiplied, a = 0 where nothing is painted).
+/// `inv` maps device pixels to shading space and `fwd` is its inverse. Called at once by many workers on different bands.
+pub fn Shading.paint(s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRect, mut out: Vec<f32>) {}

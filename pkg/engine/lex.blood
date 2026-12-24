@@ -1,0 +1,232 @@
+/// Content-stream tokenizer. Operators come out as a compact enum, numbers as f64, everything else by reference.
+namespace engine
+
+@derive(Copy, Eq)
+pub enum Verb { Unknown, CloseFillStroke, FillStroke, CloseEoFillStroke, EoFillStroke, BeginProps, Inline, BeginMark, BeginText, Nop, Curve, Concat, StrokeSpace, FillSpace, Dash, Glyph0, Glyph1, Do, EndMark, EndText, Fill, EoFill, StrokeGray, FillGray, State, Close, Join, Cap, StrokeCmyk, FillCmyk, Line, Move, Miter, EndPath, Save, Restore, Rect, StrokeRgb, FillRgb, CloseStroke, Stroke, StrokeColor, FillColor, Shade, NextLine, CharSpace, TextMove, TextMoveLead, Font, ShowText, ShowArray, Leading, TextMatrix, TextMode, Rise, WordSpace, Scale, CurveV, Width, Clip, EoClip, CurveY, QuoteText, QuoteSpaced }
+
+/// The operator's bytes packed little-endian; more than three bytes is never an operator.
+fn verb(k: u32) -> Verb {
+    match k {
+        98 => .CloseFillStroke, // b
+        66 => .FillStroke, // B
+        10850 => .CloseEoFillStroke, // b*
+        10818 => .EoFillStroke, // B*
+        4408386 => .BeginProps, // BDC
+        18754 => .Inline, // BI
+        4410690 => .BeginMark, // BMC
+        21570 => .BeginText, // BT
+        22594 => .Nop, // BX
+        99 => .Curve, // c
+        28003 => .Concat, // cm
+        21315 => .StrokeSpace, // CS
+        29539 => .FillSpace, // cs
+        100 => .Dash, // d
+        12388 => .Glyph0, // d0
+        12644 => .Glyph1, // d1
+        28484 => .Do, // Do
+        20548 => .Nop, // DP
+        4410693 => .EndMark, // EMC
+        21573 => .EndText, // ET
+        22597 => .Nop, // EX
+        102 => .Fill, // f
+        70 => .Fill, // F
+        10854 => .EoFill, // f*
+        71 => .StrokeGray, // G
+        103 => .FillGray, // g
+        29543 => .State, // gs
+        104 => .Close, // h
+        105 => .Nop, // i
+        106 => .Join, // j
+        74 => .Cap, // J
+        75 => .StrokeCmyk, // K
+        107 => .FillCmyk, // k
+        108 => .Line, // l
+        109 => .Move, // m
+        77 => .Miter, // M
+        20557 => .Nop, // MP
+        110 => .EndPath, // n
+        113 => .Save, // q
+        81 => .Restore, // Q
+        25970 => .Rect, // re
+        18258 => .StrokeRgb, // RG
+        26482 => .FillRgb, // rg
+        26994 => .Nop, // ri
+        115 => .CloseStroke, // s
+        83 => .Stroke, // S
+        17235 => .StrokeColor, // SC
+        25459 => .FillColor, // sc
+        5129043 => .StrokeColor, // SCN
+        7234419 => .FillColor, // scn
+        26739 => .Shade, // sh
+        10836 => .NextLine, // T*
+        25428 => .CharSpace, // Tc
+        25684 => .TextMove, // Td
+        17492 => .TextMoveLead, // TD
+        26196 => .Font, // Tf
+        27220 => .ShowText, // Tj
+        19028 => .ShowArray, // TJ
+        19540 => .Leading, // TL
+        27988 => .TextMatrix, // Tm
+        29268 => .TextMode, // Tr
+        29524 => .Rise, // Ts
+        30548 => .WordSpace, // Tw
+        31316 => .Scale, // Tz
+        118 => .CurveV, // v
+        119 => .Width, // w
+        87 => .Clip, // W
+        10839 => .EoClip, // W*
+        121 => .CurveY, // y
+        39 => .QuoteText, // '
+        34 => .QuoteSpaced, // "
+        _ => .Unknown,
+    }
+}
+
+@derive(Copy)
+pub enum Tok { End, Num(f64), Name { a: u64, b: u64 }, Str { a: u64, b: u64 }, Verb(Verb), Open, Shut, Obj(cos.Obj) }
+
+/// 1 = white space, 2 = delimiter, 4 = digit, sign or point.
+const CLASS: [u8; 256] = build_class()
+fn build_class() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for c in [0u64, 9, 10, 12, 13, 32] { t[c] = 1 }
+    for c in [40u64, 41, 60, 62, 91, 93, 123, 125, 47, 37] { t[c] = 2 }
+    for c in 48u64..58 { t[c] = 4 }
+    t[43] = 4
+    t[45] = 4
+    t[46] = 4
+    t
+}
+const TENTH: [f64; 20] = [1.0, 1.0e-1, 1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8, 1.0e-9, 1.0e-10, 1.0e-11, 1.0e-12, 1.0e-13, 1.0e-14, 1.0e-15, 1.0e-16, 1.0e-17, 1.0e-18, 1.0e-19]
+
+/// Reads a number at `at`, tolerating `--5`, `5-3` and `.`.
+@overflow(wrap)
+fn number(s: [u8], mut at: u64) -> f64 {
+    let n = s.len()
+    let i = at
+    let neg = false
+    while i < n && (s[i] == '-' || s[i] == '+') { if s[i] == '-' { neg = true }; i += 1 }
+    let v: u64 = 0
+    let digits: u64 = 0
+    let extra: u64 = 0
+    while i < n {
+        let c = s[i] - '0'
+        if c > 9 { break }
+        if digits < 18 { v = v * 10 + c.to_u64(); if v > 0 { digits += 1 } } else { extra += 1 }
+        i += 1
+    }
+    let r = 0.0
+    if i < n && s[i] == '.' {
+        i += 1
+        let k: u64 = 0
+        while i < n {
+            let c = s[i] - '0'
+            if c > 9 { break }
+            if digits < 18 && k < 19 { v = v * 10 + c.to_u64(); k += 1; if v > 0 { digits += 1 } }
+            i += 1
+        }
+        r = if extra > 0 { v.to_f64() } else if k < 19 { v.to_f64() / POW10[k] } else { v.to_f64() * TENTH[k] }
+    } else { r = v.to_f64() }
+    while extra > 0 && r < 1.0e30 { r *= 10.0; extra -= 1 }
+    // Whatever numeric garbage follows (`1.2.3`, `5-3`) belongs to this token.
+    while i < n && CLASS[s[i].to_u64()] == 4 { i += 1 }
+    at = i
+    if neg { -r } else { r }
+}
+const POW10: [f64; 20] = [1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19]
+
+fn hex(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i32() + 10 } else { -1 }
+}
+
+/// Next token of `s` at `at`. Strings are unescaped onto `text`.
+@overflow(wrap)
+pub fn next(mut d: cos.Doc, s: [u8], mut at: u64, mut text: Vec<u8>) -> Tok {
+    let n = s.len()
+    let i = at
+    loop {
+        while i < n && CLASS[s[i].to_u64()] == 1 { i += 1 }
+        if i >= n { at = n; return .End }
+        if s[i] != '%' { break }
+        while i < n && s[i] != 10 && s[i] != 13 { i += 1 }
+    }
+    let c = s[i]
+    let k = CLASS[c.to_u64()]
+    if k == 4 {
+        let v = number(s, mut i)
+        at = i
+        return .Num(v)
+    }
+    if k == 0 {
+        let w: u32 = 0
+        let m: u64 = 0
+        while i < n && (CLASS[s[i].to_u64()] & 3) == 0 {
+            if m < 4 { w = w | (s[i].to_u32() << (8 * m.to_u32())) }
+            m += 1
+            i += 1
+        }
+        at = i
+        return .Verb(if m <= 3 { verb(w) } else { .Unknown })
+    }
+    if c == '/' {
+        let a = i + 1
+        i = a
+        while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
+        at = i
+        return .Name { a: a, b: i }
+    }
+    if c == '[' { at = i + 1; return .Open }
+    if c == ']' { at = i + 1; return .Shut }
+    if c == '(' {
+        let a = text.len()
+        let depth: u64 = 1
+        i += 1
+        while i < n {
+            let b = s[i]
+            i += 1
+            if b == '(' { depth += 1 } else if b == ')' { depth -= 1; if depth == 0 { break } }
+            else if b == 13 { if i < n && s[i] == 10 { i += 1 }; text.push(10); continue }
+            else if b == 92 && i < n {
+                let e = s[i]
+                i += 1
+                if e >= '0' && e <= '7' {
+                    let v = (e - '0').to_u32()
+                    let q: u64 = 0
+                    while q < 2 && i < n && s[i] >= '0' && s[i] <= '7' { v = v * 8 + (s[i] - '0').to_u32(); i += 1; q += 1 }
+                    text.push((v & 255).to_u8())
+                    continue
+                }
+                if e == 13 { if i < n && s[i] == 10 { i += 1 }; continue }
+                if e == 10 { continue }
+                text.push(if e == 'n' { 10u8 } else if e == 'r' { 13u8 } else if e == 't' { 9u8 } else if e == 'b' { 8u8 } else if e == 'f' { 12u8 } else { e })
+                continue
+            }
+            text.push(b)
+        }
+        at = i
+        return .Str { a: a, b: text.len() }
+    }
+    if c == '<' && !(i + 1 < n && s[i + 1] == '<') {
+        let a = text.len()
+        let hi: i32 = -1
+        i += 1
+        while i < n {
+            let b = s[i]
+            i += 1
+            if b == '>' { break }
+            let h = hex(b)
+            if h < 0 { continue }
+            if hi < 0 { hi = h } else { text.push((hi * 16 + h).to_u8()); hi = -1 }
+        }
+        if hi >= 0 { text.push((hi * 16).to_u8()) }
+        at = i
+        return .Str { a: a, b: text.len() }
+    }
+    if c == '<' {
+        let (o, e) = d.parse_inline(s, i)
+        at = if e > i { e } else { i + 2 }
+        return .Obj(o)
+    }
+    at = i + 1
+    .Verb(.Unknown)
+}

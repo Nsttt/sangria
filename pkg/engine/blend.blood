@@ -1,0 +1,170 @@
+/// Compositing kernels over premultiplied f32 RGBA rows.
+namespace engine
+
+@inline @overflow(wrap)
+fn lum(r: f32, g: f32, b: f32) -> f32 { 0.3f32 * r + 0.59f32 * g + 0.11f32 * b }
+@inline fn min3(a: f32, b: f32, c: f32) -> f32 { std.f32.min(a, std.f32.min(b, c)) }
+@inline fn max3(a: f32, b: f32, c: f32) -> f32 { std.f32.max(a, std.f32.max(b, c)) }
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c[0], c[1], c[2])
+    let r = c[0] + d
+    let g = c[1] + d
+    let b = c[2] + d
+    let n = min3(r, g, b)
+    let x = max3(r, g, b)
+    if n < 0.0 && l - n > 0.0 {
+        let k = l / (l - n)
+        r = l + (r - l) * k; g = l + (g - l) * k; b = l + (b - l) * k
+    }
+    if x > 1.0 && x - l > 0.0 {
+        let k = (1.0f32 - l) / (x - l)
+        r = l + (r - l) * k; g = l + (g - l) * k; b = l + (b - l) * k
+    }
+    [r, g, b]
+}
+fn sat(c: [f32; 3]) -> f32 { max3(c[0], c[1], c[2]) - min3(c[0], c[1], c[2]) }
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let n = min3(c[0], c[1], c[2])
+    let w = max3(c[0], c[1], c[2]) - n
+    if w <= 0.0 { return [0.0, 0.0, 0.0] }
+    let k = s / w
+    [(c[0] - n) * k, (c[1] - n) * k, (c[2] - n) * k]
+}
+
+fn blend1(m: Blend, b: f32, s: f32) -> f32 {
+    match m {
+        .Multiply => b * s,
+        .Screen => b + s - b * s,
+        .Overlay => blend1(.Hard, s, b),
+        .Darken => std.f32.min(b, s),
+        .Lighten => std.f32.max(b, s),
+        .Dodge => if b <= 0.0 { 0.0f32 } else if s >= 1.0 { 1.0f32 } else { std.f32.min(1.0, b / (1.0f32 - s)) },
+        .Burn => if b >= 1.0 { 1.0f32 } else if s <= 0.0 { 0.0f32 } else { 1.0f32 - std.f32.min(1.0, (1.0f32 - b) / s) },
+        .Hard => if s <= 0.5 { 2.0f32 * s * b } else { let t = 2.0f32 * s - 1.0f32; b + t - b * t },
+        .Soft => if s <= 0.5 { b - (1.0f32 - 2.0f32 * s) * b * (1.0f32 - b) } else {
+            let d = if b <= 0.25 { ((16.0f32 * b - 12.0f32) * b + 4.0f32) * b } else { b.sqrt() }
+            b + (2.0f32 * s - 1.0f32) * (d - b)
+        },
+        .Difference => std.f32.abs(b - s),
+        .Exclusion => b + s - 2.0f32 * b * s,
+        _ => s,
+    }
+}
+
+/// B(cb, cs) for one pixel of straight colors.
+fn blend_px(m: Blend, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
+    match m {
+        .Normal => s,
+        .Hue => set_lum(set_sat(s, sat(b)), lum(b[0], b[1], b[2])),
+        .Saturation => set_lum(set_sat(b, sat(s)), lum(b[0], b[1], b[2])),
+        .Color => set_lum(s, lum(b[0], b[1], b[2])),
+        .Luminosity => set_lum(b, lum(s[0], s[1], s[2])),
+        _ => [blend1(m, b[0], s[0]), blend1(m, b[1], s[1]), blend1(m, b[2], s[2])],
+    }
+}
+
+/// Paints one pixel at float offset `at` with straight color `s` and alpha `a`.
+fn put(mut px: [f32], at: u64, m: Blend, s: [f32; 3], a: f32) {
+    let ab = px[at + 3]
+    let k = 1.0f32 - a
+    if m is .Normal || ab <= 0.0 {
+        px[at] = px[at] * k + s[0] * a
+        px[at + 1] = px[at + 1] * k + s[1] * a
+        px[at + 2] = px[at + 2] * k + s[2] * a
+        px[at + 3] = ab * k + a
+        return
+    }
+    let i = 1.0f32 / ab
+    let b = [std.f32.min(1.0, px[at] * i), std.f32.min(1.0, px[at + 1] * i), std.f32.min(1.0, px[at + 2] * i)]
+    let c = blend_px(m, b, s)
+    let n = 1.0f32 - ab
+    px[at] = px[at] * k + a * (n * s[0] + ab * c[0])
+    px[at + 1] = px[at + 1] * k + a * (n * s[1] + ab * c[1])
+    px[at + 2] = px[at + 2] * k + a * (n * s[2] + ab * c[2])
+    px[at + 3] = ab * k + a
+}
+
+/// Solid color under a coverage row. `dst` has 4 floats per pixel and exactly `cov.len()` pixels.
+@overflow(wrap)
+pub fn row_solid(mut dst: [f32], cov: [u8], rgb: [f32; 3], alpha: f32, m: Blend) {
+    let n = cov.len()
+    if dst.len() < n * 4 { return }
+    if m is .Normal {
+        let src = std.simd.f32x4.from_array([rgb[0], rgb[1], rgb[2], 1.0])
+        let k = alpha / 255.0f32
+        let i: u64 = 0
+        while i < n {
+            // Runs of 16 equal bytes are by far the most common case: all outside or all inside.
+            if i + 16 <= n {
+                let v = std.simd.u8x16.load_slice(cov, i)
+                if std.simd.boolx16.all(v == std.simd.u8x16.splat(0)) { i += 16; continue }
+                if alpha >= 1.0 && std.simd.boolx16.all(v == std.simd.u8x16.splat(255)) {
+                    let e = i + 16
+                    while i < e { std.simd.f32x4.store_slice(src, mut dst, i * 4); i += 1 }
+                    continue
+                }
+            }
+            let c = cov[i]
+            if c != 0 {
+                let a = std.simd.f32x4.splat(c.to_f32() * k)
+                let d = std.simd.f32x4.load_slice(dst, i * 4)
+                std.simd.f32x4.store_slice(d + (src - d) * a, mut dst, i * 4)
+            }
+            i += 1
+        }
+        return
+    }
+    for i in 0..n {
+        if cov[i] != 0 { put(mut dst, i * 4, m, rgb, alpha * cov[i].to_f32() / 255.0f32) }
+    }
+}
+
+/// Premultiplied RGBA source row under coverage. `cov` empty means fully covered.
+@overflow(wrap)
+pub fn row_source(mut dst: [f32], src: [f32], cov: [u8], alpha: f32, m: Blend) {
+    let n = std.num.min(dst.len(), src.len()) / 4
+    let full = cov.is_empty()
+    if !full && cov.len() < n { return }
+    let k = alpha / 255.0f32
+    let one = std.simd.f32x4.splat(1.0)
+    for i in 0..n {
+        let c = if full { alpha } else { cov[i].to_f32() * k }
+        let sa = src[i * 4 + 3] * c
+        if sa <= 0.0 { continue }
+        if m is .Normal {
+            let s = std.simd.f32x4.load_slice(src, i * 4) * std.simd.f32x4.splat(c)
+            let d = std.simd.f32x4.load_slice(dst, i * 4)
+            std.simd.f32x4.store_slice(s + d * (one - std.simd.f32x4.splat(sa)), mut dst, i * 4)
+        } else {
+            let q = 1.0f32 / src[i * 4 + 3]
+            put(mut dst, i * 4, m, [std.f32.min(1.0, src[i * 4] * q), std.f32.min(1.0, src[i * 4 + 1] * q), std.f32.min(1.0, src[i * 4 + 2] * q)], sa)
+        }
+    }
+}
+
+/// Knockout row: the source replaces what the group painted before, in proportion to its shape.
+@overflow(wrap)
+pub fn row_knock(mut dst: [f32], src: [f32], cov: [u8], alpha: f32) {
+    let n = std.num.min(std.num.min(dst.len(), src.len()) / 4, cov.len())
+    for i in 0..n {
+        let c = cov[i].to_f32() / 255.0f32
+        if c > 0.0 {
+            let s = std.simd.f32x4.load_slice(src, i * 4) * std.simd.f32x4.splat(alpha)
+            let d = std.simd.f32x4.load_slice(dst, i * 4)
+            std.simd.f32x4.store_slice(d + (s - d) * std.simd.f32x4.splat(c), mut dst, i * 4)
+        }
+    }
+}
+
+/// Float RGBA (over white) to RGB bytes, rounding to nearest.
+@overflow(wrap)
+pub fn row_rgb8(src: [f32], mut dst: [u8]) {
+    let n = std.num.min(src.len() / 4, dst.len() / 3)
+    for i in 0..n {
+        for c in 0..3u64 {
+            let v = src[i * 4 + c] * 255.0f32 + 0.5f32
+            dst[i * 3 + c] = std.f32.clamp(v, 0.0, 255.0).to_u8()
+        }
+    }
+}

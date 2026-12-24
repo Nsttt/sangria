@@ -1,0 +1,5 @@
+/// JBIG2Decode (ISO 14492) for embedded PDF streams.
+namespace jbig2
+@derive(Copy, Eq) pub enum Error { Malformed, TooBig }
+/// Packed 1-bit rows (w+7)/8 wide, PDF polarity: 0 = black, 1 = white. `w` and `h` come from the image dictionary.
+pub fn decode(data: [u8], globals: [u8], w: u64, h: u64) -> Vec<u8> fails { Error } { fail .Malformed }

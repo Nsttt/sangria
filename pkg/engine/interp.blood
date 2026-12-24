@@ -1,0 +1,762 @@
+/// The content-stream interpreter: PDF operators in, display-list items out.
+namespace engine
+
+const MAX_DEPTH: u32 = 24
+const MAX_ITEMS: u64 = 24_000_000
+const MAX_STATES: u64 = 65_536
+/// Interpretation stops here and the page shows what it has: better late than never.
+const MAX_NS: u64 = 40_000_000_000
+
+@derive(Copy)
+struct Ink { space: u32 = 0, rgb: [f32; 3] = [0.0, 0.0, 0.0], pattern: cos.Obj = .Null, none: bool = false }
+
+struct State {
+    ctm: geo.Mat,
+    clip: u32 = NONE,
+    clip_box: geo.IRect,
+    fill: Ink = Ink {},
+    line: Ink = Ink {},
+    fill_alpha: f32 = 1.0,
+    line_alpha: f32 = 1.0,
+    blend: Blend = .Normal,
+    smask: u32 = NONE,
+    width: f64 = 1.0,
+    cap: rast.Cap = .Butt,
+    join: rast.Join = .Miter,
+    miter: f64 = 10.0,
+    dash: Vec<f64> = [],
+    phase: f64 = 0.0,
+    font: u32 = NONE,
+    size: f64 = 0.0,
+    char_space: f64 = 0.0,
+    word_space: f64 = 0.0,
+    scale: f64 = 1.0,
+    leading: f64 = 0.0,
+    rise: f64 = 0.0,
+    mode: i64 = 0,
+}
+
+/// Everything that lives as long as the page.
+pub struct Ctx {
+    book: Book,
+    items: Vec<Item>,
+    spaces: Vec<color.Space>,
+    space_ids: Map<u64, u32>,
+    fonts: Vec<Font>,
+    font_ids: Map<u64, u32>,
+    cells: Map<u64, u32>,
+    /// Matrix patterns are relative to: the one of the page, form or cell being run.
+    base: geo.Mat,
+    blended: bool = false,
+    hidden: u32 = 0,
+    /// Glyph procedures that only give a shape (d1) keep the caller's color.
+    locked: bool = false,
+    deadline: u64,
+    steps: u64 = 0,
+    stopped: bool = false,
+}
+fn Ctx.new() -> Ctx {
+    Ctx {
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(),
+        base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
+    }
+}
+
+fn ref_key(o: cos.Obj) -> u64 { if o is .Ref { num, gen } { (num.to_u64() << 16) ^ gen.to_u64() ^ (1u64 << 60) } else { 0 } }
+
+// ---- painting ----
+
+fn Ctx.push(mut c: Ctx, it: Item) { if c.items.len() < MAX_ITEMS && !it.box.is_empty() && c.hidden == 0 { c.items.push(it); if !(it.blend is .Normal) { c.blended = true } } }
+
+/// Adds edges to the pool and answers their index.
+fn Ctx.shape(mut c: Ctx, move e: rast.Edges) -> u32 { c.book.edges.push(move e); (c.book.edges.len() - 1).to_u32() }
+
+fn Ctx.paint_edges(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move e: rast.Edges, even_odd: bool, ink: Ink, alpha: f32, depth: u32) needs { std.tasks.Tasks } {
+    let box = e.box.meet(s.clip_box)
+    if box.is_empty() || ink.none || c.hidden > 0 { return }
+    let shape = c.shape(move e)
+    let it = Item { op: .Fill, blend: s.blend, even_odd: even_odd, shape: shape, clip: s.clip, smask: s.smask, alpha: alpha, rgb: ink.rgb, box: box }
+    if ink.pattern is .Null { c.push(it); return }
+    c.paint_pattern(mut d, res, s, it, ink, alpha, depth)
+}
+
+fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
+    let plain = false
+    let l = e.lines.len()
+    // A single pixel-aligned rectangle needs no mask.
+    if l == 16 || l == 8 {
+        plain = true
+        for i in 0..l { let v = e.lines[i]; if std.f32.abs(v - std.f32.round(v)) > 0.002 { plain = false } }
+        let i: u64 = 0
+        while i + 3 < l { if e.lines[i] != e.lines[i + 2] && e.lines[i + 1] != e.lines[i + 3] { plain = false }; i += 4 }
+    }
+    s.clip_box = s.clip_box.meet(e.box)
+    if plain || s.clip_box.is_empty() { return }
+    let shape = c.shape(move e)
+    let depth = if s.clip == NONE { 0u32 } else { c.book.clips[s.clip.to_u64()].depth + 1 }
+    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true })
+    s.clip = (c.book.clips.len() - 1).to_u32()
+}
+
+const TOL: f64 = 0.05
+
+fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Item, ink: Ink, alpha: f32, depth: u32) needs { std.tasks.Tasks } {
+    if depth > MAX_DEPTH { return }
+    let p = ink.pattern
+    let m = matrix_of(mut d, p, "Matrix").then(c.base)
+    if int_of(mut d, p, "PatternType", 0) == 2 {
+        let sh = d.get(p, "Shading")
+        let .Some(inv) = m.invert() else { return }
+        let .Some(g) = load_shading(mut d, res, sh, 0.1 / std.f64.max(1.0e-12, m.mean_scale())) else { return }
+        let gs = d.get(p, "ExtGState")
+        let k = if is_dict(gs) { number_of(mut d, gs, "ca", 1.0).to_f32() } else { 1.0f32 }
+        c.book.sources.push(.Shade(ShadeUse { shading: move g, inv: inv, fwd: m }))
+        c.push(Item { source: (c.book.sources.len() - 1).to_u32(), alpha: alpha * k, ..it })
+        return
+    }
+    if !(p is .Stream(_)) { return }
+    let bb = numbers(mut d, p, "BBox")
+    if bb.len() < 4 { return }
+    let cell = rect_of(bb)
+    let xs = std.f64.abs(number_of(mut d, p, "XStep", cell.x1 - cell.x0))
+    let ys = std.f64.abs(number_of(mut d, p, "YStep", cell.y1 - cell.y0))
+    if xs == 0.0 { xs = cell.x1 - cell.x0 }
+    if ys == 0.0 { ys = cell.y1 - cell.y0 }
+    let .Some(inv) = m.invert() else { return }
+    if !(xs > 0.0) || !(ys > 0.0) { return }
+    let own = d.get(p, "Resources")
+    let r = if own is .Null { res } else { own }
+    let colored = int_of(mut d, p, "PaintType", 1) != 2
+    // Which cells reach the painted area.
+    let area = geo.Rect { x0: it.box.x0.to_f64(), y0: it.box.y0.to_f64(), x1: it.box.x1.to_f64(), y1: it.box.y1.to_f64() }.transform(inv)
+    let i0 = std.f64.floor((area.x0 - cell.x1) / xs)
+    let i1 = std.f64.ceil((area.x1 - cell.x0) / xs)
+    let j0 = std.f64.floor((area.y0 - cell.y1) / ys)
+    let j1 = std.f64.ceil((area.y1 - cell.y0) / ys)
+    let count = (i1 - i0 + 1.0) * (j1 - j0 + 1.0)
+    let st = d.stream(p, MAX_STREAM)
+    let (wx, wy) = m.vec(xs, 0.0)
+    let (hx, hy) = m.vec(0.0, ys)
+    let dw = (wx * wx + wy * wy).sqrt()
+    let dh = (hx * hx + hy * hy).sqrt()
+    if count * (st.data.len() + 64).to_f64() < 4.0e5 && dw >= 3.0 && dh >= 3.0 {
+        // Few enough: run the cell once per tile, exactly where it goes.
+        let q = State { ctm: m, clip: s.clip, clip_box: s.clip_box }
+        let e = std.mem.replace(mut c.book.edges[it.shape.to_u64()], rast.Edges { lines: [], box: geo.IRect {} })
+        c.add_clip(mut q, move e, it.even_odd)
+        let group = alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE
+        let g = if group { c.open_group(s, true, false, alpha, q.clip_box) } else { MISSING }
+        for j in 0..(j1 - j0 + 1.0).to_u64() {
+            for i in 0..(i1 - i0 + 1.0).to_u64() {
+                let t = geo.Mat.translate((i0 + i.to_f64()) * xs, (j0 + j.to_f64()) * ys).then(m)
+                if cell.transform(t).cover().meet(q.clip_box).is_empty() { continue }
+                c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
+            }
+        }
+        if group { c.close_group(g) }
+        return
+    }
+    // One cell drawn once, close to device resolution, then repeated.
+    let tw = tile_side(dw)
+    let th = tile_side(dh)
+    let key = ref_key(ink_ref(ink)) ^ (tw.to_u64() << 20) ^ (th.to_u64() << 34)
+    let k: u32 = NONE
+    let to_cell = geo.Mat { a: tw.to_f64() / xs, d: th.to_f64() / ys, e: -cell.x0 * tw.to_f64() / xs, f: -cell.y0 * th.to_f64() / ys }
+    let texels = m_inverse_to(inv, to_cell)
+    if colored && ref_key(ink_ref(ink)) != 0 { if c.cells.get_cloned(key) is .Some(v) { k = v } }
+    let px: Vec<f32> = []
+    if k == NONE {
+        let saved = std.mem.take(mut c.items)
+        let blended = c.blended
+        let box = geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() }
+        let q = State { ctm: to_cell, clip_box: box }
+        // A cell bigger than its step spills over its neighbours.
+        let nx = std.f64.clamp(std.f64.ceil((cell.x1 - cell.x0) / xs - 1.0e-9), 1.0, 4.0).to_i32()
+        let ny = std.f64.clamp(std.f64.ceil((cell.y1 - cell.y0) / ys - 1.0e-9), 1.0, 4.0).to_i32()
+        for j in 0..ny { for i in 0..nx {
+            let t = geo.Mat.translate(-(i.to_f64()) * xs, -(j.to_f64()) * ys).then(to_cell)
+            c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
+        } }
+        let sc = c.seal(move saved)
+        c.blended = blended
+        px = rasterize_rgba(c.book, sc, tw, th)
+        if tw == 1 || (dw < 1.0 && dh < 1.0) { px = mean(px) }
+    } else if c.book.sources[k.to_u64()] is .Texture(t) { px = t.px.clone() }
+    let flat = px.len() == 4
+    c.book.sources.push(.Texture(Texture {
+        w: if flat { 1 } else { tw }, h: if flat { 1 } else { th }, px: move px, inv: texels, wrap: true, taps: if flat { 1 } else { 4 },
+    }))
+    let at = (c.book.sources.len() - 1).to_u32()
+    if k == NONE && colored && ref_key(ink_ref(ink)) != 0 { c.cells.insert(key, at) }
+    c.push(Item { source: at, ..it })
+}
+fn ink_ref(i: Ink) -> cos.Obj { i.pattern }
+fn m_inverse_to(inv: geo.Mat, to: geo.Mat) -> geo.Mat { inv.then(to) }
+/// Texels for a step of `v` pixels: exact multiples up close, a fixed 64 once cells are smaller than that.
+fn tile_side(v: f64) -> u32 { std.f64.clamp(std.f64.ceil(if v < 32.0 { 64.0 } else { v * 2.0 }), 1.0, 2048.0).to_u32() }
+fn mean(px: [f32]) -> Vec<f32> {
+    let s: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0
+    while i + 3 < px.len() { for k in 0..4u64 { s[k] += px[i + k].to_f64() }; i += 4 }
+    let n = std.f64.max(1.0, (px.len() / 4).to_f64())
+    [(s[0] / n).to_f32(), (s[1] / n).to_f32(), (s[2] / n).to_f32(), (s[3] / n).to_f32()]
+}
+
+fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat, cell: geo.Rect, q: State, ink: Ink, colored: bool, depth: u32) needs { std.tasks.Tasks } {
+    let s = q.clone()
+    s.ctm = m
+    let p = geo.Path.new()
+    p.rect(cell.x0, cell.y0, cell.x1 - cell.x0, cell.y1 - cell.y0)
+    c.add_clip(mut s, rast.flatten(p, m, TOL), false)
+    if s.clip_box.is_empty() { return }
+    let locked = c.locked
+    if !colored { s.fill = Ink { rgb: ink.rgb }; s.line = Ink { rgb: ink.rgb }; c.locked = true } else { c.locked = false }
+    let base = c.base
+    c.base = m
+    c.run(mut d, res, data, s, depth + 1)
+    c.base = base
+    c.locked = locked
+}
+
+/// Stores the items built so far as a scene and puts `saved` back.
+fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 {
+    let mine = std.mem.replace(mut c.items, move saved)
+    c.book.scenes.push(Scene { items: move mine })
+    let k = c.book.scenes.len() - 1
+    c.book.plan_clips(k)
+    k.to_u32()
+}
+
+// ---- transparency groups ----
+
+fn Ctx.open_group(mut c: Ctx, s: State, isolated: bool, knockout: bool, alpha: f32, box: geo.IRect) -> u32 {
+    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended })
+    c.blended = false
+    (c.items.len() - 1).to_u32()
+}
+fn Ctx.close_group(mut c: Ctx, at: u32) {
+    let k = at.to_u64()
+    let p = c.items[k]
+    let inner = c.blended
+    c.blended = p.even_odd || !(p.blend is .Normal)
+    p.even_odd = false
+    if c.items.len() - 1 == k || p.box.is_empty() { c.items.truncate(k); return }
+    // Nothing the group does can be told from painting straight onto the page.
+    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !(inner && p.isolated) {
+        c.items[k].op = .Skip
+        if inner { c.blended = true }
+        return
+    }
+    if !p.isolated && !inner { p.isolated = true }
+    p.mate = c.items.len().to_u32()
+    c.items[k] = p
+    c.items.push(Item { op: .Pop, mate: at, box: p.box })
+}
+
+fn blend_of(n: str) -> Option<Blend> {
+    .Some(match n {
+        "Normal" | "Compatible" => .Normal, "Multiply" => .Multiply, "Screen" => .Screen, "Overlay" => .Overlay, "Darken" => .Darken, "Lighten" => .Lighten,
+        "ColorDodge" => .Dodge, "ColorBurn" => .Burn, "HardLight" => .Hard, "SoftLight" => .Soft, "Difference" => .Difference, "Exclusion" => .Exclusion,
+        "Hue" => .Hue, "Saturation" => .Saturation, "Color" => .Color, "Luminosity" => .Luminosity, _ => return .None,
+    })
+}
+
+fn Ctx.set_state(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, mut s: State, depth: u32) needs { std.tasks.Tasks } {
+    for i in 0..std.num.min(d.dict_len(o), 64) {
+        let (key, raw) = d.dict_at(o, i)
+        let v = d.resolve(raw)
+        let n = d.num(v)
+        match key {
+            "LW" => s.width = n ?? s.width,
+            "LC" => s.cap = cap_of(n ?? 0.0),
+            "LJ" => s.join = join_of(n ?? 0.0),
+            "ML" => s.miter = n ?? s.miter,
+            "D" => { let a = d.at(v, 0); let b = d.at(v, 1); set_dash(mut s, d.nums(a), d.num(b) ?? 0.0) },
+            "ca" => s.fill_alpha = std.f64.clamp(n ?? 1.0, 0.0, 1.0).to_f32(),
+            "CA" => s.line_alpha = std.f64.clamp(n ?? 1.0, 0.0, 1.0).to_f32(),
+            "BM" => {
+                if v is .Arr(_) { for k in 0..d.arr_len(v) { let e = d.at(v, k); if blend_of(d.name(e)) is .Some(b) { s.blend = b; break } } }
+                else { s.blend = blend_of(d.name(v)) ?? .Normal }
+            },
+            "Font" => { let f = d.at_raw(v, 0); let z = d.at(v, 1); s.font = c.font_of(mut d, f); s.size = d.num(z) ?? s.size },
+            "SMask" => {
+                if is_dict(v) { s.smask = c.load_smask(mut d, res, v, s, depth) } else { s.smask = NONE }
+            },
+            _ => {},
+        }
+    }
+}
+fn cap_of(v: f64) -> rast.Cap { if v == 1.0 { .Round } else if v == 2.0 { .Square } else { .Butt } }
+fn join_of(v: f64) -> rast.Join { if v == 1.0 { .Round } else if v == 2.0 { .Bevel } else { .Miter } }
+fn set_dash(mut s: State, move a: Vec<f64>, phase: f64) {
+    let sum = 0.0
+    for v in a { if !(v >= 0.0) { s.dash = []; return }; sum += v }
+    s.dash = if sum > 0.0 { move a } else { [] }
+    s.phase = phase
+}
+
+fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State, depth: u32) -> u32 needs { std.tasks.Tasks } {
+    let g = d.get(o, "G")
+    if !(g is .Stream(_)) || depth > MAX_DEPTH { return NONE }
+    let kind = d.get(o, "S")
+    let lumi = d.name(kind) != "Alpha"
+    let back: [f32; 3] = [0.0, 0.0, 0.0]
+    let bc = numbers(mut d, o, "BC")
+    let grp = d.get(g, "Group")
+    let cs = d.get(grp, "CS")
+    if bc.len() > 0 && !(cs is .Null) { if load_space(mut d, res, cs, 0) is .Some(sp) { if bc.len() >= sp.comps().to_u64() { back = sp.rgb(bc) } } }
+    else if bc.len() == 1 { let v = bc[0].to_f32(); back = [v, v, v] } else if bc.len() == 3 { back = [bc[0].to_f32(), bc[1].to_f32(), bc[2].to_f32()] }
+    let tr = d.get(o, "TR")
+    let table: Vec<u8> = []
+    if !(tr is .Null) && !(tr is .Name(_)) {
+        if load_func(mut d, tr, 1, 0) is .Some(f) {
+            let r: Vec<f64> = []
+            for i in 0..256u64 { f.eval([i.to_f64() / 255.0], mut r); table.push(if r.len() > 0 { std.f64.clamp(r[0] * 255.0 + 0.5, 0.0, 255.0).to_u8() } else { i.to_u8() }) }
+        }
+    }
+    let saved = std.mem.take(mut c.items)
+    let blended = c.blended
+    let hidden = c.hidden
+    c.hidden = 0
+    let q = State { ctm: s.ctm, clip_box: page_box(s) }
+    c.form(mut d, res, g, q, depth + 1, true)
+    c.hidden = hidden
+    let box = geo.IRect {}
+    for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
+    let sc = c.seal(move saved)
+    c.blended = blended
+    c.book.smasks.push(SoftMask { scene: sc, luminosity: lumi, backdrop: back, transfer: move table, box: box })
+    (c.book.smasks.len() - 1).to_u32()
+}
+fn page_box(s: State) -> geo.IRect { s.clip_box }
+fn join_box(a: geo.IRect, b: geo.IRect) -> geo.IRect {
+    geo.IRect { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+/// Draws form XObject `f` (Matrix, BBox and Group applied) with state `s`.
+fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, depth: u32, bare: bool) needs { std.tasks.Tasks } {
+    if depth > MAX_DEPTH || c.stopped { return }
+    let s = outer.clone()
+    s.ctm = matrix_of(mut d, f, "Matrix").then(outer.ctm)
+    let bb = numbers(mut d, f, "BBox")
+    let p = geo.Path.new()
+    if bb.len() >= 4 { let r = rect_of(bb); p.rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0) }
+    let grp = d.get(f, "Group")
+    let kind = d.get(grp, "S")
+    let group = !bare && d.name(kind) == "Transparency"
+    let at = MISSING
+    if group {
+        let box = s.clip_box
+        if bb.len() >= 4 { box = box.meet(rect_of(bb).transform(s.ctm).cover()) }
+        if box.is_empty() { return }
+        at = c.open_group(outer, flag_of(mut d, grp, "I", false), flag_of(mut d, grp, "K", false), outer.fill_alpha, box)
+        s.clip = NONE
+        s.fill_alpha = 1.0
+        s.line_alpha = 1.0
+        s.blend = .Normal
+        s.smask = NONE
+    }
+    if bb.len() >= 4 { c.add_clip(mut s, rast.flatten(p, s.ctm, TOL), false) }
+    if !s.clip_box.is_empty() {
+        let own = d.get(f, "Resources")
+        let st = d.stream(f, MAX_STREAM)
+        let base = c.base
+        c.base = s.ctm
+        c.run(mut d, if own is .Null { res } else { own }, st.data, s, depth + 1)
+        c.base = base
+    }
+    if group { c.close_group(at) }
+}
+
+// ---- images ----
+
+fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, s: State, depth: u32) needs { std.tasks.Tasks } {
+    let p = geo.Path.new()
+    p.rect(0.0, 0.0, 1.0, 1.0)
+    let e = rast.flatten(p, s.ctm, TOL)
+    let box = e.box.meet(s.clip_box)
+    if box.is_empty() || c.hidden > 0 { return }
+    let ink = s.fill.rgb
+    let .Some(t) = load_texture(mut d, res, o, move src, s.ctm, ink) else { return }
+    let shape = c.shape(move e)
+    let it = Item { op: .Image, blend: s.blend, shape: shape, clip: s.clip, smask: s.smask, alpha: s.fill_alpha, box: box }
+    if s.fill.pattern is .Null || !is_stencil(mut d, o) {
+        c.book.sources.push(.Texture(move t))
+        c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
+        return
+    }
+    // A stencil painted with a pattern: the pattern under a soft mask made of the stencil.
+    c.book.sources.push(.Texture(move t))
+    c.book.scenes.push(Scene { items: [Item { op: .Image, shape: shape, source: (c.book.sources.len() - 1).to_u32(), box: box }] })
+    c.book.smasks.push(SoftMask { scene: (c.book.scenes.len() - 1).to_u32(), luminosity: false, backdrop: [0.0, 0.0, 0.0], transfer: [], box: box, parent: s.smask })
+    let q = s.clone()
+    q.smask = (c.book.smasks.len() - 1).to_u32()
+    c.paint_edges(mut d, res, q, rast.flatten(p, s.ctm, TOL), false, s.fill, s.fill_alpha, depth)
+}
+fn is_stencil(mut d: cos.Doc, o: cos.Obj) -> bool { let v = image_key(mut d, o, "ImageMask", "IM"); v is .Bool(true) }
+
+fn Ctx.xobject(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, name: str, s: State, depth: u32) needs { std.tasks.Tasks } {
+    let list = d.get(res, "XObject")
+    let o = d.get(list, name)
+    if !(o is .Stream(_)) { return }
+    let oc = d.get_raw(o, "OC")
+    if !(oc is .Null) && !d.oc_visible(oc) { return }
+    let st = d.get(o, "Subtype")
+    let kind = d.name(st)
+    if kind == "Form" { c.form(mut d, res, o, s, depth, false) }
+    else if kind == "Image" {
+        if s.clip_box.meet(geo.Rect { x1: 1.0, y1: 1.0 }.transform(s.ctm).cover()).is_empty() { return }
+        let src = d.stream(o, MAX_STREAM * 8)
+        c.image(mut d, res, o, move src, s, depth)
+    }
+}
+
+// ---- text ----
+
+fn Ctx.font_of(mut c: Ctx, mut d: cos.Doc, raw: cos.Obj) -> u32 needs { std.tasks.Tasks } {
+    let k = ref_key(raw)
+    if k != 0 { if c.font_ids.get_cloned(k) is .Some(v) { return v } }
+    let o = d.resolve(raw)
+    if !is_dict(o) { return NONE }
+    c.fonts.push(load_font(mut d, o))
+    let v = (c.fonts.len() - 1).to_u32()
+    if k != 0 { c.font_ids.insert(k, v) }
+    v
+}
+
+struct TextState { tm: geo.Mat, lm: geo.Mat, clip: Vec<f32>, clip_box: geo.IRect, clipping: bool }
+
+fn Ctx.show(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut s: State, mut t: TextState, str_: [u8], depth: u32) needs { std.tasks.Tasks } {
+    if s.font == NONE { return }
+    let fi = s.font.to_u64()
+    let at: u64 = 0
+    let composite = c.fonts[fi].composite
+    let vertical = c.fonts[fi].vertical
+    while at < str_.len() {
+        if c.stopped { return }
+        let code: u32 = str_[at].to_u32()
+        let gid = MISSING
+        let w = 0.0
+        let sq = 1.0
+        let used: u64 = 1
+        let origin: [f64; 2] = [0.0, 0.0]
+        let down = 0.0
+        if composite {
+            let cid: u32 = 0
+            if c.fonts[fi].cmap is .Some(m) { let (a, b, e) = m.next(str_, at); code = a; used = std.num.max(b, 1); cid = e }
+            let (g, wd, q) = c.fonts[fi].cid_glyph(code, cid)
+            gid = g; w = wd; sq = q
+            if vertical {
+                let v = c.fonts[fi].cid_v.get_cloned(cid) ?? [c.fonts[fi].dw2[1], w / 2.0, c.fonts[fi].dw2[0]]
+                down = v[0]
+                origin = [v[1], v[2]]
+            }
+        } else {
+            let k = code.to_u64()
+            w = c.fonts[fi].widths[k]
+            if !c.fonts[fi].type3 { if c.fonts[fi].gids.len() > k { gid = c.fonts[fi].gids[k] }; if c.fonts[fi].squeeze.len() > k { sq = c.fonts[fi].squeeze[k] } }
+        }
+        at += used
+        let trm = geo.Mat { a: s.size * s.scale, d: s.size, f: s.rise }.then(t.tm).then(s.ctm)
+        if c.fonts[fi].type3 {
+            let proc = if code < 256 && c.fonts[fi].procs.len() == 256 { c.fonts[fi].procs[code.to_u64()] } else { cos.Obj.Null }
+            let fm = c.fonts[fi].matrix
+            if proc is .Stream(_) && depth < MAX_DEPTH && s.mode != 3 {
+                let q = s.clone()
+                q.ctm = fm.then(trm)
+                let own = c.fonts[fi].resources
+                let st = d.stream(proc, 67_108_864)
+                let locked = c.locked
+                let base = c.base
+                c.run(mut d, if own is .Null { res } else { own }, st.data, q, depth + 1)
+                c.locked = locked
+                c.base = base
+            }
+            let (x, _) = fm.vec(w, 0.0)
+            w = x
+        } else if gid != MISSING {
+            let m = geo.Mat { a: sq, c: if c.fonts[fi].slant { 0.21 } else { 0.0 }, e: -origin[0], f: -origin[1] }.then(trm)
+            c.draw_glyph(mut d, res, s, mut t, fi, gid, m, depth)
+        }
+        let extra = s.char_space + if used == 1 && code == 32 { s.word_space } else { 0.0 }
+        t.tm = if vertical { geo.Mat.translate(0.0, down * s.size + extra).then(t.tm) } else { geo.Mat.translate((w * s.size + extra) * s.scale, 0.0).then(t.tm) }
+    }
+}
+
+fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: TextState, fi: u64, gid: u32, m: geo.Mat, depth: u32) needs { std.tasks.Tasks } {
+    let k = c.fonts[fi].glyph(gid).to_u64()
+    if c.fonts[fi].paths[k].is_empty() { return }
+    let mode = s.mode
+    let fills = mode == 0 || mode == 2 || mode == 4 || mode == 6
+    let lines = mode == 1 || mode == 2 || mode == 5 || mode == 6
+    let bold = c.fonts[fi].bold
+    if fills {
+        let e = rast.flatten(c.fonts[fi].paths[k], m, TOL)
+        c.paint_edges(mut d, res, s, move e, false, s.fill, s.fill_alpha, depth)
+        if bold {
+            let b = rast.stroke(c.fonts[fi].paths[k], rast.Stroke { width: 0.03, join: .Round }, m, TOL, 0.0)
+            c.paint_edges(mut d, res, s, move b, false, s.fill, s.fill_alpha, depth)
+        }
+    }
+    if lines {
+        // The pen lives in user space, the outline in glyph space.
+        let g = m.then(s.ctm.invert() ?? geo.Mat.identity())
+        let p = geo.Path { ops: c.fonts[fi].paths[k].ops.clone(), pts: [] }
+        let i: u64 = 0
+        while i + 1 < c.fonts[fi].paths[k].pts.len() { let (x, y) = g.apply(c.fonts[fi].paths[k].pts[i], c.fonts[fi].paths[k].pts[i + 1]); p.pts.push(x); p.pts.push(y); i += 2 }
+        c.stroke_path(mut d, res, s, p, depth)
+    }
+    if mode >= 4 && mode <= 7 {
+        let e = rast.flatten(c.fonts[fi].paths[k], m, TOL)
+        t.clip_box = if t.clip.is_empty() { e.box } else { join_box(t.clip_box, e.box) }
+        for v in e.lines { t.clip.push(v) }
+    }
+}
+
+fn Ctx.stroke_path(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, p: geo.Path, depth: u32) needs { std.tasks.Tasks } {
+    let k = rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: s.dash.clone(), phase: s.phase }
+    let e = rast.stroke(p, k, s.ctm, TOL, 1.0)
+    c.paint_edges(mut d, res, s, move e, false, s.line, s.line_alpha, depth)
+}
+
+// ---- the operator loop ----
+
+fn Ctx.pick_space(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, name: str) -> u32 needs { std.tasks.Tasks } {
+    if name == "DeviceGray" || name == "G" { return 0 }
+    if name == "DeviceRGB" || name == "RGB" { return 1 }
+    if name == "DeviceCMYK" || name == "CMYK" { return 2 }
+    let list = d.get(res, "ColorSpace")
+    let raw = d.get_raw(list, name)
+    let k = ref_key(raw)
+    if k != 0 { if c.space_ids.get_cloned(k) is .Some(v) { return v } }
+    let sp = if raw is .Null {
+        if name == "Pattern" { color.Space.Pattern(.None) } else { return NONE }
+    } else { let .Some(x) = load_space(mut d, res, raw, 0) else { return NONE }; x.clone() }
+    c.spaces.push(move sp)
+    let v = (c.spaces.len() - 1).to_u32()
+    if k != 0 { c.space_ids.insert(k, v) }
+    v
+}
+
+fn Ctx.ink_in(c: Ctx, space: u32) -> Ink {
+    let sp = c.spaces[space.to_u64()]
+    if sp is .Pattern(_) { return Ink { space: space, none: true } }
+    Ink { space: space, rgb: sp.rgb(sp.initial()), none: sp is .Tint { none: true, .. } }
+}
+
+fn Ctx.set_color(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, old: Ink, n: [f64], name: str) -> Ink {
+    let k = old.space.to_u64()
+    if c.spaces[k] is .Pattern(b) {
+        let list = d.get(res, "Pattern")
+        let raw = d.get_raw(list, name)
+        let o = d.resolve(raw)
+        if !is_dict(o) { return Ink { space: old.space, none: true } }
+        let rgb: [f32; 3] = [0.0, 0.0, 0.0]
+        if b is .Some(x) { if n.len() >= x.view().comps().to_u64() { rgb = x.view().rgb(n) } }
+        return Ink { space: old.space, rgb: rgb, pattern: o }
+    }
+    let want = c.spaces[k].comps().to_u64()
+    if n.len() < want { return old }
+    Ink { space: old.space, rgb: c.spaces[k].rgb(n[n.len() - want..n.len()]), none: c.spaces[k] is .Tint { none: true, .. } }
+}
+
+fn device_ink(c: Ctx, space: u32, n: [f64]) -> Ink { Ink { space: space, rgb: c.spaces[space.to_u64()].rgb(n) } }
+
+const STACK: u64 = 64
+
+/// Runs one content stream. `s0` is the state it starts with; nothing it does outlives it except the items.
+fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth: u32) needs { std.tasks.Tasks } {
+    if depth > MAX_DEPTH + 4 || c.stopped { return }
+    let s = s0.clone()
+    let saved: Vec<State> = []
+    let num: Vec<f64> = []
+    let text: Vec<u8> = []
+    // Array items between brackets, for TJ and d.
+    let list: Vec<Tok> = []
+    let inside = false
+    let name: (u64, u64) = (0, 0)
+    let last: cos.Obj = .Null
+    let str_: (u64, u64) = (0, 0)
+    let path = geo.Path.new()
+    let cur: [f64; 2] = [0.0, 0.0]
+    let start: [f64; 2] = [0.0, 0.0]
+    let pending: u8 = 0
+    let t = TextState { tm: geo.Mat.identity(), lm: geo.Mat.identity(), clip: [], clip_box: geo.IRect {}, clipping: false }
+    let marks: Vec<bool> = []
+    let hidden0 = c.hidden
+    let at: u64 = 0
+    loop {
+        let tok = next(mut d, src, mut at, mut text)
+        let v: Verb = .Unknown
+        match tok {
+            .End => break,
+            .Num(x) => { if inside { list.push(tok) } else { if num.len() >= STACK { num.clear() }; num.push(x) }; continue },
+            .Name { a, b } => { name = (a, b); continue },
+            .Str { a, b } => { if inside { list.push(tok) } else { str_ = (a, b) }; continue },
+            .Open => { inside = true; list.clear(); continue },
+            .Shut => { inside = false; continue },
+            .Obj(o) => { last = o; continue },
+            .Verb(x) => v = x,
+        }
+        inside = false
+        c.steps += 1
+        if c.steps % 4096 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
+        if c.stopped { break }
+        let n = num.len()
+        match v {
+            .Move => if n >= 2 { cur = [num[n - 2], num[n - 1]]; start = cur; path.move_to(cur[0], cur[1]) },
+            .Line => if n >= 2 { cur = [num[n - 2], num[n - 1]]; if path.is_empty() { start = cur; path.move_to(cur[0], cur[1]) } else { path.line_to(cur[0], cur[1]) } },
+            .Curve => if n >= 6 {
+                if path.is_empty() { start = [num[n - 6], num[n - 5]]; path.move_to(start[0], start[1]) }
+                path.cubic_to(num[n - 6], num[n - 5], num[n - 4], num[n - 3], num[n - 2], num[n - 1]); cur = [num[n - 2], num[n - 1]]
+            },
+            .CurveV => if n >= 4 { if path.is_empty() { cur = [num[n - 4], num[n - 3]]; start = cur; path.move_to(cur[0], cur[1]) }; path.cubic_to(cur[0], cur[1], num[n - 4], num[n - 3], num[n - 2], num[n - 1]); cur = [num[n - 2], num[n - 1]] },
+            .CurveY => if n >= 4 { if path.is_empty() { start = [num[n - 4], num[n - 3]]; path.move_to(start[0], start[1]) }; path.cubic_to(num[n - 4], num[n - 3], num[n - 2], num[n - 1], num[n - 2], num[n - 1]); cur = [num[n - 2], num[n - 1]] },
+            .Close => if !path.is_empty() { path.close(); cur = start },
+            .Rect => if n >= 4 { path.rect(num[n - 4], num[n - 3], num[n - 2], num[n - 1]); cur = [num[n - 4], num[n - 3]]; start = cur },
+            .Save => if saved.len() < MAX_STATES { saved.push(s.clone()) },
+            .Restore => if saved.try_pop() is .Some(o) { s = move o },
+            .Concat => if n >= 6 { s.ctm = geo.Mat { a: num[n - 6], b: num[n - 5], c: num[n - 4], d: num[n - 3], e: num[n - 2], f: num[n - 1] }.then(s.ctm) },
+            .Width => if n >= 1 { s.width = std.f64.abs(num[n - 1]) },
+            .Cap => if n >= 1 { s.cap = cap_of(num[n - 1]) },
+            .Join => if n >= 1 { s.join = join_of(num[n - 1]) },
+            .Miter => if n >= 1 { s.miter = num[n - 1] },
+            .Dash => { let a: Vec<f64> = []; for q in list { if q is .Num(x) { a.push(x) } }; set_dash(mut s, move a, if n >= 1 { num[n - 1] } else { 0.0 }) },
+            .State => {
+                let gs = d.get(res, "ExtGState")
+                let o = d.get(gs, std.text.from_utf8_lossy(src[name.0..name.1]))
+                if is_dict(o) { c.set_state(mut d, res, o, mut s, depth) }
+            },
+            .Clip => pending = 1,
+            .EoClip => pending = 2,
+            .EndPath | .Fill | .EoFill | .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke => {
+                if (v is .CloseStroke | .CloseFillStroke | .CloseEoFillStroke) && !path.is_empty() { path.close() }
+                let eo = v is .EoFill | .EoFillStroke | .CloseEoFillStroke
+                let fills = !(v is .EndPath | .Stroke | .CloseStroke)
+                let lines = v is .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke
+                if !path.is_empty() {
+                    if fills && c.hidden == 0 { c.paint_edges(mut d, res, s, rast.flatten(path, s.ctm, TOL), eo, s.fill, s.fill_alpha, depth) }
+                    if lines && c.hidden == 0 { c.stroke_path(mut d, res, s, path, depth) }
+                    if pending != 0 { c.add_clip(mut s, rast.flatten(path, s.ctm, TOL), pending == 2) }
+                }
+                pending = 0
+                path.clear()
+            },
+            .Shade => if c.hidden == 0 && !s.clip_box.is_empty() {
+                let sh = d.get(res, "Shading")
+                let o = d.get(sh, std.text.from_utf8_lossy(src[name.0..name.1]))
+                if s.ctm.invert() is .Some(inv) {
+                    if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, s.ctm.mean_scale())) is .Some(g) {
+                        let q = g.clone()
+                        q.background = .None
+                        c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: s.ctm }))
+                        c.push(Item { op: .Shade, blend: s.blend, clip: s.clip, smask: s.smask, alpha: s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: s.clip_box })
+                    }
+                }
+            },
+            .FillGray => if n >= 1 && !c.locked { s.fill = device_ink(c, 0, num[n - 1..n]) },
+            .StrokeGray => if n >= 1 && !c.locked { s.line = device_ink(c, 0, num[n - 1..n]) },
+            .FillRgb => if n >= 3 && !c.locked { s.fill = device_ink(c, 1, num[n - 3..n]) },
+            .StrokeRgb => if n >= 3 && !c.locked { s.line = device_ink(c, 1, num[n - 3..n]) },
+            .FillCmyk => if n >= 4 && !c.locked { s.fill = device_ink(c, 2, num[n - 4..n]) },
+            .StrokeCmyk => if n >= 4 && !c.locked { s.line = device_ink(c, 2, num[n - 4..n]) },
+            .FillSpace | .StrokeSpace => if !c.locked {
+                let k = c.pick_space(mut d, res, std.text.from_utf8_lossy(src[name.0..name.1]))
+                if k != NONE { let i = c.ink_in(k); if v is .FillSpace { s.fill = i } else { s.line = i } }
+            },
+            .FillColor => if !c.locked { s.fill = c.set_color(mut d, res, s.fill, num, std.text.from_utf8_lossy(src[name.0..name.1])) },
+            .StrokeColor => if !c.locked { s.line = c.set_color(mut d, res, s.line, num, std.text.from_utf8_lossy(src[name.0..name.1])) },
+            .Do => c.xobject(mut d, res, std.text.from_utf8_lossy(src[name.0..name.1]), s, depth),
+            .Inline => at = c.inline_image(mut d, res, src, at, s, depth),
+            .BeginText => { t.tm = geo.Mat.identity(); t.lm = geo.Mat.identity(); t.clip.clear() },
+            .EndText => if !t.clip.is_empty() {
+                let e = rast.Edges { lines: std.mem.take(mut t.clip), box: t.clip_box }
+                c.add_clip(mut s, move e, false)
+            },
+            .CharSpace => if n >= 1 { s.char_space = num[n - 1] },
+            .WordSpace => if n >= 1 { s.word_space = num[n - 1] },
+            .Scale => if n >= 1 { s.scale = num[n - 1] / 100.0 },
+            .Leading => if n >= 1 { s.leading = num[n - 1] },
+            .Rise => if n >= 1 { s.rise = num[n - 1] },
+            .TextMode => if n >= 1 { s.mode = num[n - 1].to_i64() },
+            .Font => {
+                let fl = d.get(res, "Font")
+                let raw = d.get_raw(fl, std.text.from_utf8_lossy(src[name.0..name.1]))
+                s.font = c.font_of(mut d, raw)
+                if n >= 1 { s.size = num[n - 1] }
+            },
+            .TextMove | .TextMoveLead => if n >= 2 {
+                if v is .TextMoveLead { s.leading = -num[n - 1] }
+                t.lm = geo.Mat.translate(num[n - 2], num[n - 1]).then(t.lm); t.tm = t.lm
+            },
+            .NextLine => { t.lm = geo.Mat.translate(0.0, -s.leading).then(t.lm); t.tm = t.lm },
+            .TextMatrix => if n >= 6 { t.lm = geo.Mat { a: num[n - 6], b: num[n - 5], c: num[n - 4], d: num[n - 3], e: num[n - 2], f: num[n - 1] }; t.tm = t.lm },
+            .ShowText | .QuoteText | .QuoteSpaced => {
+                if v is .QuoteSpaced && n >= 2 { s.word_space = num[n - 2]; s.char_space = num[n - 1] }
+                if !(v is .ShowText) { t.lm = geo.Mat.translate(0.0, -s.leading).then(t.lm); t.tm = t.lm }
+                c.show(mut d, res, mut s, mut t, text.view_of()[str_.0..str_.1], depth)
+            },
+            .ShowArray => {
+                let vertical = s.font != NONE && c.fonts[s.font.to_u64()].vertical
+                for q in list {
+                    if q is .Str { a, b } { c.show(mut d, res, mut s, mut t, text.view_of()[a..b], depth) }
+                    else if q is .Num(x) { let k = -x / 1000.0 * s.size; t.tm = (if vertical { geo.Mat.translate(0.0, k) } else { geo.Mat.translate(k * s.scale, 0.0) }).then(t.tm) }
+                }
+            },
+            .Glyph1 => { c.locked = true },
+            .BeginMark => if marks.len() < MAX_STATES { marks.push(false) },
+            .BeginProps => if marks.len() < MAX_STATES {
+                // Tag and properties: `name` holds the last name read, so /OC /MC0 BDC leaves MC0 there.
+                let hide = false
+                if last is .Null {
+                    let pl = d.get(res, "Properties")
+                    let raw = d.get_raw(pl, std.text.from_utf8_lossy(src[name.0..name.1]))
+                    if !(raw is .Null) { let o = d.resolve(raw); let ty = d.get(o, "Type"); let tn = d.name(ty); if tn == "OCG" || tn == "OCMD" { hide = !d.oc_visible(raw) } }
+                }
+                marks.push(hide)
+                if hide { c.hidden += 1 }
+            },
+            .EndMark => if marks.try_pop() is .Some(true) { c.hidden -= 1 },
+            .Glyph0 | .Nop | .Unknown => {},
+        }
+        num.clear()
+        text.clear()
+        list.clear()
+        last = .Null
+        str_ = (0, 0)
+    }
+    c.hidden = hidden0
+}
+
+/// BI ... ID data EI. Returns the position after EI.
+fn Ctx.inline_image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], at: u64, s: State, depth: u32) -> u64 needs { std.tasks.Tasks } {
+    let (o, p) = d.parse_inline(src, at)
+    if !is_dict(o) { return std.num.max(p, at) }
+    let i = p
+    if i < src.len() && CLASS[src[i].to_u64()] == 1 { if src[i] == 13 && i + 1 < src.len() && src[i + 1] == 10 { i += 1 }; i += 1 }
+    let begin = i
+    // Unfiltered data has a known length; otherwise look for a lonely EI followed by something that reads as content.
+    let fl = image_key(mut d, o, "Filter", "F")
+    if fl is .Null {
+        let w = std.num.clamp(image_int(mut d, o, "Width", "W", 0), 0, 1_000_000).to_u64()
+        let h = std.num.clamp(image_int(mut d, o, "Height", "H", 0), 0, 1_000_000).to_u64()
+        let cs = image_key(mut d, o, "ColorSpace", "CS")
+        let comps: u64 = 1
+        if !(cs is .Null) { if load_space(mut d, res, cs, 0) is .Some(sp) { comps = sp.comps().to_u64() } }
+        let bpc = if is_stencil(mut d, o) { 1u64 } else { std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", 8), 1, 16).to_u64() }
+        i = std.num.min(src.len(), begin + (w * comps * bpc + 7) / 8 * h)
+    }
+    let end = src.len()
+    let after = src.len()
+    while i + 1 < src.len() {
+        if src[i] == 'E' && src[i + 1] == 'I' && (i == begin || CLASS[src[i - 1].to_u64()] == 1 || !(fl is .Null)) && (i + 2 >= src.len() || CLASS[src[i + 2].to_u64()] == 1) {
+            let ok = true
+            for k in i + 2..std.num.min(src.len(), i + 12) { let b = src[k]; if b > 126 || (b < 32 && CLASS[b.to_u64()] != 1) { ok = false } }
+            if ok { end = i; after = i + 2; break }
+        }
+        i += 1
+    }
+    let q = d.inline_stream(o, src[begin..end], MAX_STREAM)
+    c.image(mut d, res, o, move q, s, depth)
+    after
+}

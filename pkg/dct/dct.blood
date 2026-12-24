@@ -1,0 +1,7 @@
+/// DCTDecode: baseline, extended and progressive JPEG with 1, 3 or 4 components.
+namespace dct
+@derive(Copy, Eq) pub enum Error { Malformed, Unsupported, TooBig }
+/// 8-bit interleaved. YCbCr is already RGB and YCCK already CMYK; Adobe's inverted CMYK is NOT undone (`adobe` says so).
+pub struct Image { pub w: u64, pub h: u64, pub comps: u64, pub adobe: bool, pub data: Vec<u8> }
+/// `transform` is /ColorTransform, or -1 when absent. Truncated scans keep what was decoded.
+pub fn decode(data: [u8], transform: i64, max_pixels: u64) -> Image needs { std.tasks.Tasks } fails { Error } { fail .Malformed }

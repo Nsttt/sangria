@@ -1,0 +1,7 @@
+/// JPXDecode (JPEG 2000 Part 1) for JP2 files and raw codestreams.
+namespace jpx
+@derive(Copy, Eq) pub enum Error { Malformed, Unsupported, TooBig }
+@derive(Copy, Eq) pub enum Space { Unknown, Gray, Rgb, Cmyk, Sycc, Lab }
+/// 8-bit interleaved samples, palette and channel definitions applied; `alpha` means the last component is opacity.
+pub struct Image { pub w: u64, pub h: u64, pub comps: u64, pub space: Space, pub alpha: bool, pub data: Vec<u8> }
+pub fn decode(data: [u8], max_pixels: u64) -> Image fails { Error } { fail .Malformed }

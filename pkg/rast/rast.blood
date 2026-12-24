@@ -1,0 +1,27 @@
+/// Coverage rasterizer, stroker and dasher.
+namespace rast
+@derive(Copy, Eq) pub enum Rule { NonZero, EvenOdd }
+@derive(Copy, Eq) pub enum Cap { Butt, Round, Square }
+@derive(Copy, Eq) pub enum Join { Miter, Round, Bevel }
+pub struct Stroke { pub width: f64 = 1.0, pub cap: Cap = .Butt, pub join: Join = .Miter, pub miter: f64 = 10.0, pub dash: Vec<f64> = [], pub phase: f64 = 0.0 }
+
+/// 8-bit coverage for the pixels of `box`, row by row, `box.w()` wide.
+pub struct Mask { pub box: geo.IRect, pub data: Vec<u8> }
+pub fn Mask.new() -> Mask { Mask { box: geo.IRect {}, data: [] } }
+
+/// Reusable per-worker buffers.
+pub struct Scratch { pub cells: Vec<f32>, pub edges: Vec<f64> }
+pub fn Scratch.new() -> Scratch { Scratch { cells: [], edges: [] } }
+
+/// Flattened, device-space edges, so one path can be drawn by many bands without flattening again.
+/// `lines` holds x0, y0, x1, y1 per edge in the original direction; `box` bounds them.
+pub struct Edges { pub lines: Vec<f32>, pub box: geo.IRect }
+/// Flattens and implicitly closes `p` under `m`. `tol` is in pixels.
+pub fn flatten(p: geo.Path, m: geo.Mat, tol: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
+/// Outline of the stroke of `p` (user space) under `m`, to be filled NonZero. Dashes and zero-length
+/// segments follow ISO 32000 8.4.3; `min_px` widens thinner lines to that many pixels (0 = never).
+pub fn stroke(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
+/// Exact area coverage inside `clip`; `out.box` is `e.box` meet `clip`. Overlapping subpaths follow `rule` exactly.
+pub fn fill(e: Edges, rule: Rule, clip: geo.IRect, anti_alias: bool, mut s: Scratch, mut out: Mask) {}
+/// `m *= n` over `m.box`; outside `n.box` the result is 0.
+pub fn Mask.intersect(mut m: Mask, n: Mask) {}
