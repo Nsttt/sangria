@@ -105,8 +105,8 @@ const SP_PATIENCE: u64 = 500
     bad == 0
 }
 @overflow(wrap) priv fn count_up(mut v: [u32]) { for i in 0..v.len() { v[i] = i.to_u32() } }
-@overflow(wrap) priv fn fill_lanes(mut v: [f64], x: f64) { for i in 0..v.len() { v[i] = x } }
-@overflow(wrap) priv fn add_lanes(mut v: [f64], x: f64) { for i in 0..v.len() { v[i] = v[i] + x } }
+@overflow(wrap) priv fn fill_lanes(mut v: [f64], x: f64) { for y in mut v { y = x } }
+@overflow(wrap) priv fn add_lanes(mut v: [f64], x: f64) { for y in mut v { y = y + x } }
 /// Which of the first `n` lanes go on (`ws.stay`), and which stop: those that stay as they are first in `ws.done`, those in
 /// longer cycles at its end, up to place `n`. Returns how many of each, and how many of the second kind count nothing any more.
 @overflow(wrap) priv fn Work.sort_lanes(mut ws: Work, period: u64, n: u64) -> (u64, u64, u64, u64) {
