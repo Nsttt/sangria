@@ -85,7 +85,7 @@ priv fn thin_tint(c: simd<f16, 8>, l: simd<f16, 8>, top: simd<f16, 8>) -> simd<f
     let y = (RED16 * e.lane(0) + GREEN16 * e.lane(1)) + BLUE16 * e.lane(2)
     let z = (RED16 * e.lane(4) + GREEN16 * e.lane(5)) + BLUE16 * e.lane(6)
     let r = c + both(y, z) * COLORS16
-    if std.simd.f16x8.reduce_min(r) < 0.0 || std.simd.f16x8.reduce_max(r - top) > 0.0 { return thin_clip(r, l, top) }
+    if std.simd.boolx8.any((r < std.simd.f16x8.splat(0.0)) | (r > top)) { return thin_clip(r, l, top) }
     r
 }
 @inline(never) @overflow(wrap)
