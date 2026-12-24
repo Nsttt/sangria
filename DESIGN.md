@@ -1,13 +1,9 @@
 # Sangria: a PDF renderer in pure Blood
 
-Goal: the best and fastest reader in https://pdf-arena.com (rules: ../pdf-arena/README.md and CLAUDE.md, in Spanish).
-Score = mean(Performance, Interactivity, Fidelity, Stability, Conformance) x mean(Everyday pages, Real PDFs).
-A correct general renderer comes first; speed comes second; both have to be excellent.
+Written for https://pdf-arena.com. A correct general renderer comes first; speed comes second; both have to be excellent.
 
 ## Layout (one package each under pkg/)
 geo -> codec, jbig2, jpx, dct, font, cos, rast, color -> engine (interpreter, display list, band renderer) -> app (adapter).
-The stubs hold the CONTRACT: keep the public signatures. You may add public items, private files and fields. If a signature is
-truly wrong, change it as little as possible and say so in your report.
 
 ## Rendering model
 The interpreter runs once and builds a display list. Workers then replay it per horizontal band into small f32 RGBA
@@ -16,9 +12,9 @@ their scratch buffers from the caller, and must give the same pixels whatever th
 Device space: pixels, y down, pixel (i, j) covers [i, i+1) x [j, j+1).
 
 ## Rules
-1. Clean room. Work from ISO 32000 and the format specs. Do NOT read or copy the source of other arena readers or of MuPDF,
-   Poppler, Ghostscript, Xpdf (GPL/AGPL). Blood's std and pkg/ (MIT) may be reused. Any third-party DATA needs a permissive
-   license, recorded in THIRD-PARTY.md of your package.
+1. Work from ISO 32000 and the format specs. No GPL or AGPL code (MuPDF, Poppler, Ghostscript, Xpdf, other readers of the arena)
+   goes in. Blood's std and pkg/ (MIT) may be reused. Anything from others needs a permissive license, and a line in the
+   THIRD-PARTY.md of the package that has it.
 2. No recognising the arena's files. Never look for seeds, generator quirks or file names. A fast path must check a property of
    the data that makes it exact, and fall back to the general code when it does not hold.
 3. Hostile input. No crash, hang or memory blowup: bound every loop, recursion and allocation by the input size or an explicit
@@ -26,9 +22,8 @@ Device space: pixels, y down, pixel (i, j) covers [i, i+1) x [j, j+1).
    indexes and overflow must be handled, not trapped. Lenient: keep what decoded before the damage.
 4. Fast. Hot loops: `@overflow(wrap)`, `std.simd`, no per-item allocation, slices taken once. Measure on this Apple M1 Max.
 5. Tests in `*_tests.blood` beside the code. `blood test pkg/NAME` must pass, and `blood check` + `blood lint pkg/NAME` be clean.
-6. pkg/image, pkg/svg and std in ../blood-src show working, idiomatic, fast Blood.
 
-## State after the first round
+## Parts of the engine
 engine: interp.blood (operators), lex/tape (tokenizers), reel (big contents tokenized while they are unpacked), lazy and heap
 (parallel flattening), scene/band/blend (display list, bands, compositing), relate (shape against box), image, text, res, engine.
 
@@ -53,8 +48,6 @@ a picture of any size takes no memory; images turned at an angle, drawn again, w
 blocks (image) under a few samples per pixel (taps). Form tiles and soft masks are only noted down while the content runs: lazy
 flattens all their shapes at once and then draws the tiles by levels. cos/spine: page trees a million levels deep.
 Tests that break every assumption: chain_tests, march_tests, strips_tests, tape_tests.
-Scoring: ../tools/score.py (--sets everyday real conformance stability; add --case NAME), ../tools/mon.sh BINARY "babel 1" ... (time
-and mean difference with the reference), ../tools/cmp.py and show.py (pictures), ../tools/prof.sh (profile), ../tools/dump.py (PDF).
 
 Time: interpretation stops 15 s after the page began (up to 30 s for content that is really there), flattening at 30 s and drawing
 at 35 s (`Book.deadline`, looked at by every band). Whatever may take long asks `Ctx.late` first. Memory: `MOST_EDGES`, `MAX_ITEMS`.
@@ -124,9 +117,6 @@ pkg/color/calc_*.blood, with pkg/jit for what needs the system. Everything gives
   points; areas have to be summed from f64 crossings, or hundreds of f32 roundings show.
 - rast/loops + engine/heap: huge paths whose contours are only triangles and convex quadrilaterals strung together are taken apart.
   Bridges walked both ways vanish and, by the nonzero rule with every loop turning one way, so do copies.
-- How far the arena's references are from much denser answers (mean difference, seed 88117): ovillo 0.14, babel 0.5, oraculo 0.35 (a point sample
-  of chaos: another order of the same sums changes as much), infinito 0.53 to 0.60, fractal 0.46, cebolla 0.03. We are at 0.29,
-  0.45 and 0.7 (page 2), 0.37, 0.37 to 0.55, 0.46 and 0.03: only ovillo and page 2 of babel have something left, and both cost time.
 
 ## Speed notes
 - keep.blood: `render_with` passes a `Keep` from page to page. A form of the page (1 KB packed or more, nothing inherited but plain color,

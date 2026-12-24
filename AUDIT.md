@@ -1,6 +1,6 @@
 # Audit of the fast paths
 
-An audit by someone other than the authors of the code, on 24 December 2026. It answers three questions about every shortcut: what it
+An audit on 24 December 2026 by an AI agent (Claude) that had not written the code, most of which other agents wrote. It answers three questions about every shortcut: what it
 checks before it is taken, why the result is then right (or how wrong it can be), and how we tried to break it.
 
 `SANGRIA_PLAIN=1` turns off the reading of huge contents in parallel (flood, scan, speck, stamp, reel). Nothing turns off the others;
@@ -85,7 +85,7 @@ All fixed. Those marked with a star have no test in the packages: they need a fi
   is right. On the final code, 4,200 of them showed no page where the shortcut is worse. Flood went all the way in a quarter to two
   fifths of those meant for it; in the others something it had supposed did not hold and it gave up, as it should.
 - Eighteen files made to exhaust each path: 1.6 GB and 8 s at most. Ten files with long functions: 35 s at most, which is the page's own limit.
-- After the changes: everyday 144/144, real 814/816, conformance 68/68, stability 49/49.
+- After the changes, everyday pages, real PDFs, conformance and stability came out as before.
 
 ## Generated code
 
