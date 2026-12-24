@@ -128,11 +128,12 @@ priv fn note_some(data: [u8], xr: Xref, packs: Vec<u32>, notes: [Atomic<u64>], f
     let all = std.tasks.run_workers(if width < to { width } else { to }) { _ =>
         let ar = new_arena()
         let buf: Vec<u8> = []
+        let found: Vec<Found> = []
         let mine = Reach {}
         loop {
             let i = next.fetch_add(1, .Relaxed)
             if i >= to { break }
-            mine = mine.join(note_pack(data, xr, packs[i], notes, floor, limit, mut ar, mut buf))
+            mine = mine.join(note_pack(data, xr, packs[i], notes, floor, limit, mut ar, mut buf, mut found))
         }
         mine
     }
@@ -221,7 +222,7 @@ priv fn peek_int(data: [u8], xr: Xref, o: Obj) -> i64 {
 }
 
 /// Notes the nodes of one object stream. Whatever is not as simple as it should be is left out.
-priv fn note_pack(data: [u8], xr: Xref, stm: u32, notes: [Atomic<u64>], floor: u64, limit: u64, mut ar: Arena, mut buf: Vec<u8>) -> Reach {
+priv fn note_pack(data: [u8], xr: Xref, stm: u32, notes: [Atomic<u64>], floor: u64, limit: u64, mut ar: Arena, mut buf: Vec<u8>, mut found: Vec<Found>) -> Reach {
     let .File(off) = find_loc(xr, data, stm.to_u64()) else { return Reach {} }
     let h = object_head(data, off)
     if h.0 == 0 || h.1 != stm.to_u64() { return Reach {} }
@@ -242,8 +243,14 @@ priv fn note_pack(data: [u8], xr: Xref, stm: u32, notes: [Atomic<u64>], floor: u
     if !same_name(ar, f, b"FlateDecode") || !(lookup_key(ar, k, b"DecodeParms") is .Null) { return Reach {} }
     buf.clear()
     if !codec.inflate(data[from..from + len.to_u64()], limit, mut buf) && buf.len() < limit { return Reach {} }
-    note_kids(mut buf, n.to_u64(), first.to_u64(), stm, data, xr, notes, floor)
+    found.clear()
+    let r = note_kids(mut buf, n.to_u64(), first.to_u64(), notes.len, floor, mut found)
+    // The table and the notes are all over memory: one short loop has many of its loads on their way at once.
+    for q in found { if is_packed_at(xr, data, q.num, stm, q.idx) { notes[q.count].store((q.num << 37) | q.rest, .Relaxed) } }
+    r
 }
+/// A node of a stream whose place in the table is still to be looked up.
+@derive(Copy) priv struct Found { num: u64, count: u64, rest: u64, idx: u32 }
 
 /// The decimal at `at`, which has eight bytes after it, and how many digits it has: 0 to 7, or 8 for "eight or more"
 /// (and then no value).
@@ -309,7 +316,7 @@ priv fn find_kids(b: [u8], from: u64) -> u64 {
 /// Reads a node past its own end when it is damaged, never past the buffer.
 priv const SLACK: u64 = 128
 @overflow(wrap)
-priv fn note_kids(mut buf: Vec<u8>, n: u64, first: u64, stm: u32, data: [u8], xr: Xref, notes: [Atomic<u64>], floor: u64) -> Reach {
+priv fn note_kids(mut buf: Vec<u8>, n: u64, first: u64, most: u64, floor: u64, mut found: Vec<Found>) -> Reach {
     let end = buf.len()
     if first >= end { return Reach {} }
     for _ in 0..SLACK { buf.push(0) }
@@ -332,13 +339,11 @@ priv fn note_kids(mut buf: Vec<u8>, n: u64, first: u64, stm: u32, data: [u8], xr
         if cur.off > p || ahead.off > end || ahead.off < cur.off { return reach }
         let note = plain_node(b, cur.off, p, ahead.off)
         if note.count == 0 { note = read_node(b, cur.off, ahead.off) }
-        if note.count >= floor && note.count > 0 && note.count < notes.len() && cur.num <= MAX_OBJ {
+        if note.count >= floor && note.count > 0 && note.count < most && cur.num <= MAX_OBJ {
             reach.reach = ahead.off
             if cur.num < reach.lo { reach.lo = cur.num }
             if cur.num > reach.hi { reach.hi = cur.num }
-            if is_packed_at(xr, data, cur.num, stm, (cur.k - 1).to_u32()) {
-                notes[note.count].store((cur.num << 37) | note.rest, .Relaxed)
-            }
+            found.push(Found { num: cur.num, count: note.count, rest: note.rest, idx: (cur.k - 1).to_u32() })
         }
         at = ahead.off
     }
