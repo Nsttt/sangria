@@ -49,7 +49,7 @@ fn covers_box(p: geo.Path, m: geo.Mat, box: geo.IRect) -> bool {
 }
 
 /// An opaque plain fill that paints all of its clip.
-fn Ctx.floods(c: Ctx, it: Item) -> bool {
+fn Ctx.fills_clip(c: Ctx, it: Item) -> bool {
     if !(it.op is .Fill) || it.source != NONE || it.alpha < 1.0 || !(it.blend is .Normal) || it.smask != NONE || it.clip == NONE { return false }
     let box = c.book.clips[it.clip.to_u64()].box
     if c.book.clips[it.clip.to_u64()].chain != NONE { return false }
@@ -90,7 +90,7 @@ fn Ctx.find_chains(mut c: Ctx, mut items: Vec<Item>) needs { std.tasks.Tasks } {
     let any = false
     while i < n {
         let run = items[i].op is .Chain
-        if !run && !c.floods(items[i]) { i += 1; continue }
+        if !run && !c.fills_clip(items[i]) { i += 1; continue }
         let pieces: Vec<Piece> = []
         let parent = items[i].clip
         let box = items[i].box
@@ -112,7 +112,7 @@ fn Ctx.find_chains(mut c: Ctx, mut items: Vec<Item>) needs { std.tasks.Tasks } {
                 node = items[j].mate
                 last = c.book.chains[items[j].shape.to_u64()].last
             } else {
-                if !c.floods(items[j]) { break }
+                if !c.fills_clip(items[j]) { break }
                 if pieces[pieces.len() - 1].flow is .Some(_) { pieces.push(Piece { steps: [], flow: .None, before: .None }) }
                 if !c.between(node, items[j].clip, last, mut pieces) { break }
                 node = items[j].clip
@@ -176,9 +176,9 @@ fn part_of_flow(book: Book, w: Flow, at: u64, before: Option<[f32; 3]>) -> Part 
     let out = Part { rings: Vec.with_capacity(PART), steps: Vec.with_capacity(PART), edges: [], cores: [], drift: [], tables: [], cuts: Vec.with_capacity(PART) }
     let p = geo.Path.new()
     let s = Step { clip: NONE, rgb: [0.0, 0.0, 0.0], a: 0.0 }
-    if at > 0 { s = Step { clip: NONE, rgb: t.floods[w.from + at - 1].rgb(), a: 1.0 } } else if before is .Some(b) { s = Step { clip: NONE, rgb: b, a: 1.0 } }
+    if at > 0 { s = Step { clip: NONE, rgb: t.peels[w.from + at - 1].rgb(), a: 1.0 } } else if before is .Some(b) { s = Step { clip: NONE, rgb: b, a: 1.0 } }
     for i in w.from + at..w.from + std.num.min(w.n, at + PART) {
-        let q = t.floods[i]
+        let q = t.peels[i]
         q.path(t, mut p)
         out.rings.push(ring_of(p, w.m, q.even_odd, WIDE, mut out.edges))
         out.steps.push(s)

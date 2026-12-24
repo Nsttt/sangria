@@ -818,20 +818,27 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
         let at: u64 = 0
         while c.step(mut d, res, src, mut f, mut at, depth) {}
     } else {
-        let all = tapes(src, 131_072)
-        let i: u64 = 0
-        let on = true
-        while i < all.len() && on {
-            // The tape is kept: runs of dots are drawn from it.
-            let t = std.mem.replace(mut all[i], Tape.at(0))
-            let id = c.book.tapes.len()
-            c.book.tapes.push(Tape.at(0))
-            on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth)
-            if !t.runs.is_empty() || !t.marches.is_empty() || !t.floods.is_empty() { c.book.tapes[id] = move t }
-            i += 1
-        }
+        c.play_all(mut d, res, src, mut f, tapes(src, 131_072), depth)
     }
     c.hidden = hidden0
+}
+fn Ctx.play_all(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, move all: Vec<Tape>, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
+    let i: u64 = 0
+    let on = true
+    while i < all.len() && on {
+        // The tape is kept: runs of dots are drawn from it.
+        let t = std.mem.replace(mut all[i], Tape.at(0))
+        let id = c.book.tapes.len()
+        c.book.tapes.push(Tape.at(0))
+        if t.text.is_empty() { on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth) } else {
+            // A name read from another text means nothing in this one.
+            f.name = (0, 0)
+            on = c.play(mut d, res, t.text, mut f, t, id.to_u32(), depth)
+            f.name = (0, 0)
+        }
+        if !t.runs.is_empty() || !t.marches.is_empty() || !t.peels.is_empty() { t.text = []; c.book.tapes[id] = move t }
+        i += 1
+    }
 }
 
 /// Runs a tape; false when the page has to stop.
@@ -840,7 +847,7 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
     let slow: u64 = 0
     let run: u64 = 0
     let march: u64 = 0
-    let flood: u64 = 0
+    let peel: u64 = 0
     let size: u64 = 0
     let v = t.nums.view_of()
     for op in t.ops {
@@ -897,15 +904,15 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
             k += w + 2
             if !c.tick() { return false }
         }
-        else if op == T_FLOODS {
-            let r = t.flood_runs[flood]
-            flood += 1
-            if !c.flood_run(mut f, t, r, id) {
+        else if op == T_PEELS {
+            let r = t.peel_runs[peel]
+            peel += 1
+            if !c.peel_run(mut f, t, r, id) {
                 let p = geo.Path.new()
                 for i in r.from..r.from + r.n {
-                    let q = t.floods[i]
+                    let q = t.peels[i]
                     q.path(t, mut p)
-                    c.flood_once(mut d, res, mut f, p, q, depth)
+                    c.peel_once(mut d, res, mut f, p, q, depth)
                     if !c.tick() { return false }
                 }
             }

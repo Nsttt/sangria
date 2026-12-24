@@ -15,7 +15,7 @@ fn total(v: Vec<Tape>) -> (u64, f64, u64, u64) {
         for o in t.ops {
             if o == T_SLOW { continue }
             if o == T_STROKE || o == T_FILL { paints += 1; continue }
-            if o >= T_CLIP && o != T_FLOODS { let c = SIMPLE[(o - T_CLIP).to_u64()]; for i in k..k + c { sum += t.nums[i] }; n += c; k += c; continue }
+            if o >= T_CLIP && o != T_PEELS { let c = SIMPLE[(o - T_CLIP).to_u64()]; for i in k..k + c { sum += t.nums[i] }; n += c; k += c; continue }
             if o == T_RECT {
                 let (x, y, w, h) = (t.nums[k], t.nums[k + 1], t.nums[k + 2], t.nums[k + 3])
                 k += 4

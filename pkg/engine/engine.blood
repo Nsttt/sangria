@@ -53,8 +53,14 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn nee
     let s = State { ctm: m, clip_box: geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() } }
     c.base = m
     c.size = [wpx, hpx]
-    let src = contents(mut d, p.obj)
-    c.run(mut d, p.resources, src, s, 0)
+    let all = reels(mut d, p.obj)
+    if all.is_empty() {
+        let src = contents(mut d, p.obj)
+        c.run(mut d, p.resources, src, s, 0)
+    } else {
+        let f = Frame.new(s)
+        c.play_all(mut d, p.resources, [], mut f, move all, 0)
+    }
     c.hidden = 0
     annotations(mut c, mut d, p.obj, s)
     let sc = c.seal([])

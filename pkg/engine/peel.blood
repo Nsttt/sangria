@@ -7,10 +7,10 @@ namespace engine
 
 /// One clip and its fill: `n` path operators in `outlines` from `op` and their numbers in `nums` from `at`; the color's
 /// components in device space `space`. `rect` is what the fill paints.
-@derive(Copy) struct Flood { op: u64, n: u64, at: u64, even_odd: bool, space: u8, color: [f64; 4], rect: [f64; 4] }
+@derive(Copy) struct Peel { op: u64, n: u64, at: u64, even_odd: bool, space: u8, color: [f64; 4], rect: [f64; 4] }
 /// `n` of them from `from` on, `w` numbers in all. Boxes in user space: of the first outline, where all outlines meet, and
 /// where all the rectangles do.
-@derive(Copy) struct FloodRun { from: u64, n: u64, w: u64, first: [f64; 4], meet: [f64; 4], cover: [f64; 4] }
+@derive(Copy) struct PeelRun { from: u64, n: u64, w: u64, first: [f64; 4], meet: [f64; 4], cover: [f64; 4] }
 
 /// The corners of the rectangle in `v`, 4 or 5 points, if it is one with its sides along the axes.
 fn upright(v: [f64]) -> Option<[f64; 4]> {
@@ -22,9 +22,9 @@ fn upright(v: [f64]) -> Option<[f64; 4]> {
 }
 fn meet4(a: [f64; 4], b: [f64; 4]) -> [f64; 4] { [std.f64.max(a[0], b[0]), std.f64.max(a[1], b[1]), std.f64.min(a[2], b[2]), std.f64.min(a[3], b[3])] }
 
-/// Folds what the tape ends with, just before a fill, into its last run of floods or a new one.
+/// Folds what the tape ends with, just before a fill, into its last run of peels or a new one.
 @overflow(wrap)
-fn Tape.flood(mut t: Tape) -> bool {
+fn Tape.peel(mut t: Tape) -> bool {
     let k = t.ops.len()
     let n = t.nums.len()
     if k < 6 { return false }
@@ -87,26 +87,26 @@ fn Tape.flood(mut t: Tape) -> bool {
         }
     }
     if i != last { return false }
-    let f = Flood { op: t.outlines.len(), n: e - k, at: n, even_odd: even_odd, space: space, color: color, rect: rect }
+    let f = Peel { op: t.outlines.len(), n: e - k, at: n, even_odd: even_odd, space: space, color: color, rect: rect }
     for j in k..e { t.outlines.push(t.ops[j]) }
-    t.floods.push(f)
+    t.peels.push(f)
     t.ops.truncate(k)
     let used = t.nums.len() - n
-    if k > 0 && t.ops[k - 1] == T_FLOODS {
-        let r = t.flood_runs.len() - 1
-        t.flood_runs[r].n += 1
-        t.flood_runs[r].w += used
-        t.flood_runs[r].meet = meet4(t.flood_runs[r].meet, box)
-        t.flood_runs[r].cover = meet4(t.flood_runs[r].cover, rect)
+    if k > 0 && t.ops[k - 1] == T_PEELS {
+        let r = t.peel_runs.len() - 1
+        t.peel_runs[r].n += 1
+        t.peel_runs[r].w += used
+        t.peel_runs[r].meet = meet4(t.peel_runs[r].meet, box)
+        t.peel_runs[r].cover = meet4(t.peel_runs[r].cover, rect)
         return true
     }
-    t.ops.push(T_FLOODS)
-    t.flood_runs.push(FloodRun { from: t.floods.len() - 1, n: 1, w: used, first: box, meet: box, cover: rect })
+    t.ops.push(T_PEELS)
+    t.peel_runs.push(PeelRun { from: t.peels.len() - 1, n: 1, w: used, first: box, meet: box, cover: rect })
     true
 }
 
 /// The clip's outline as a path.
-fn Flood.path(q: Flood, t: Tape, mut p: geo.Path) {
+fn Peel.path(q: Peel, t: Tape, mut p: geo.Path) {
     p.clear()
     let v = t.nums.view_of()
     let i = q.at
@@ -127,10 +127,10 @@ fn Flood.path(q: Flood, t: Tape, mut p: geo.Path) {
 }
 
 /// Its color. The device spaces need nothing from the document.
-fn Flood.rgb(q: Flood) -> [f32; 3] { if q.space == 1 { color.Space.Rgb.rgb(q.color[0..3]) } else if q.space == 0 { color.Space.Gray.rgb(q.color[0..1]) } else { color.Space.Cmyk.rgb(q.color) } }
+fn Peel.rgb(q: Peel) -> [f32; 3] { if q.space == 1 { color.Space.Rgb.rgb(q.color[0..3]) } else if q.space == 0 { color.Space.Gray.rgb(q.color[0..1]) } else { color.Space.Cmyk.rgb(q.color) } }
 
 /// Takes a run as one chain; false to run its operators one by one.
-fn Ctx.flood_run(mut c: Ctx, mut f: Frame, t: Tape, r: FloodRun, tape: u32) -> bool {
+fn Ctx.peel_run(mut c: Ctx, mut f: Frame, t: Tape, r: PeelRun, tape: u32) -> bool {
     let s = f.s
     let m = s.ctm
     if r.n < CHAIN_MIN || c.hidden > 0 || c.locked || !f.path.is_empty() || f.pending != 0 || s.fill_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || c.items.len() >= MAX_ITEMS { return false }
@@ -140,7 +140,7 @@ fn Ctx.flood_run(mut c: Ctx, mut f: Frame, t: Tape, r: FloodRun, tape: u32) -> b
     let k = geo.Rect { x0: r.cover[0], y0: r.cover[1], x1: r.cover[2], y1: r.cover[3] }.transform(m)
     let b = s.clip_box
     if !(k.x0 <= b.x0.to_f64() && k.y0 <= b.y0.to_f64() && k.x1 >= b.x1.to_f64() && k.y1 >= b.y1.to_f64()) { return false }
-    let last = t.floods[r.from + r.n - 1]
+    let last = t.peels[r.from + r.n - 1]
     let box = geo.Rect { x0: r.first[0], y0: r.first[1], x1: r.first[2], y1: r.first[3] }.transform(m).cover().meet(b)
     if r.meet[0] <= r.meet[2] && r.meet[1] <= r.meet[3] { f.s.clip_box = geo.Rect { x0: r.meet[0], y0: r.meet[1], x1: r.meet[2], y1: r.meet[3] }.transform(m).cover().meet(b) } else { f.s.clip_box = geo.IRect {} }
     c.book.chains.push(Chain { flow: .Some(Flow { tape: tape, from: r.from, n: r.n, m: m }), parts: [], last: last.rgb() })
@@ -155,7 +155,7 @@ fn Ctx.flood_run(mut c: Ctx, mut f: Frame, t: Tape, r: FloodRun, tape: u32) -> b
 }
 
 /// Its operators, one after the other.
-fn Ctx.flood_once(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, p: geo.Path, q: Flood, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
+fn Ctx.peel_once(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, p: geo.Path, q: Peel, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     for o in p.ops { f.path.ops.push(o) }
     for v in p.pts { f.path.pts.push(v) }
     c.exec(mut d, res, [], mut f, if q.even_odd { .EoClip } else { .Clip }, 0, depth)

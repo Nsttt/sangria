@@ -40,8 +40,8 @@ pub const T_COLOR1: u8 = 23
 pub const T_COLOR3: u8 = 24
 pub const T_COLOR4: u8 = 25
 const SIMPLE: [u64; 13] = [0, 0, 0, 0, 0, 0, 3, 1, 4, 1, 1, 3, 4]
-/// A clip and a fill of everything under it, again and again: see `flood.blood`.
-pub const T_FLOODS: u8 = 26
+/// A clip and a fill of everything under it, again and again: see `peel.blood`.
+pub const T_PEELS: u8 = 26
 
 pub struct Tape {
     pub start: u64,
@@ -54,12 +54,17 @@ pub struct Tape {
     /// For each run: the box of its points, and the longest segment (squared) or the widest and tallest polygon.
     pub bounds: Vec<[f64; 6]>,
     pub marches: Vec<March>,
-    pub floods: Vec<Flood>,
-    pub flood_runs: Vec<FloodRun>,
-    /// Path operators of the clips in `floods`.
+    pub peels: Vec<Peel>,
+    pub peel_runs: Vec<PeelRun>,
+    /// Path operators of the clips in `peels`.
     pub outlines: Vec<u8>,
+    /// What `slow` points into, when it is not the content itself.
+    pub text: Vec<u8>,
+    /// The last [[Tape.fill]] stopped at the end of an operator, not of the text; and it met an inline image.
+    pub whole: bool,
+    pub inline: bool,
 }
-fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [], bounds: [], marches: [], floods: [], flood_runs: [], outlines: [] } }
+fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [], bounds: [], marches: [], peels: [], peel_runs: [], outlines: [], text: [], whole: false, inline: false } }
 
 /// Skips a string, hex string or dictionary that opens at `i`; answers the position after it.
 @overflow(wrap)
@@ -168,6 +173,7 @@ fn Tape.neutral(mut t: Tape, s: [u8], begin: u64, a: u64, i: u64, have: u64, num
 @overflow(wrap)
 fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
     let n = s.len()
+    t.whole = false
     let i = t.end
     let num: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     let have: u64 = 0
@@ -214,13 +220,13 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
         }
         if code == T_SLOW && i - a <= 3 {
             // Pairs with nothing between them and operators that never draw leave no trace.
-            if t.neutral(s, begin, a, i, have, num) { t.end = i; have = 0; plain = true; begin = i; if i >= stop { return }; continue }
+            if t.neutral(s, begin, a, i, have, num) { t.end = i; have = 0; plain = true; begin = i; if i >= stop { t.whole = true; return }; continue }
             if have == 0 && i - a == 2 && c == 'c' && s[a + 1] == 's' { let v = device_space(s[begin..a]); if v < 3 { code = T_SPACE; num[0] = v.to_f64(); have = 1 } }
         }
-        if code == T_RESTORE && t.ops.len() > 0 && t.ops[t.ops.len() - 1] == T_SAVE { let _ = t.ops.try_pop(); t.end = i; have = 0; plain = true; begin = i; if i >= stop { return }; continue }
+        if code == T_RESTORE && t.ops.len() > 0 && t.ops[t.ops.len() - 1] == T_SAVE { let _ = t.ops.try_pop(); t.end = i; have = 0; plain = true; begin = i; if i >= stop { t.whole = true; return }; continue }
         if code == T_SLOW {
             // An inline image is data up to EI: only the interpreter knows how to walk it, so the chunk stops being trustworthy.
-            if i - a == 2 && c == 'B' && s[a + 1] == 'I' { t.slow.push((begin, n)); t.ops.push(T_SLOW); t.end = n; return }
+            if i - a == 2 && c == 'B' && s[a + 1] == 'I' { t.slow.push((begin, n)); t.ops.push(T_SLOW); t.end = n; t.inline = true; return }
             t.slow.push((begin, i))
             t.ops.push(T_SLOW)
         } else {
@@ -239,7 +245,7 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
                 let v = q[3] - q[1]
                 t.bounds[r] = widen(t.bounds[r], [std.f64.min(q[0], q[2]), std.f64.min(q[1], q[3]), std.f64.max(q[0], q[2]), std.f64.max(q[1], q[3])], u * u + v * v, 0.0)
                 figure = if more { 2 } else { 1 }
-            } else if code == T_FILL && !t.flood() { figure = t.polygon() } else if code == T_FILL { figure = 3 }
+            } else if code == T_FILL && !t.peel() { figure = t.polygon() } else if code == T_FILL { figure = 3 }
             if figure > 0 {
                 // `one` and `two` are where the two figures before this one end.
                 row = if figure == 2 { row + 1 } else { 1 }
@@ -247,7 +253,7 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
                 one = two
                 two = i
                 if row >= 3 && i < stop { let e = t.march(s, from, one, i, stop); if e != i { i = e; row = 0 } }
-            } else if code == T_EOFILL && t.flood() {
+            } else if code == T_EOFILL && t.peel() {
             } else {
                 for q in 0..have { t.nums.push(num[q]) }
                 t.ops.push(code)
@@ -257,7 +263,7 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
         plain = true
         begin = i
         t.end = i
-        if i >= stop { return }
+        if i >= stop { t.whole = true; return }
     }
     // Operands with no operator at the end of the stream mean nothing.
     t.end = n

@@ -167,7 +167,7 @@ fn pile_boxes(book: Book, q: Stamps, from: u64, to: u64) -> Vec<geo.IRect> {
 // ---- drawing ----
 
 /// Sample rows per pixel; each has eight samples across, one bit each.
-const LINES: u64 = 8
+const SAMPLE_ROWS: u64 = 8
 
 /// Sets samples `x0..=x1` of a row.
 @inline @overflow(wrap)
@@ -257,13 +257,13 @@ fn polygon_mark(mut bits: [u8], w: u64, rows: u64, xs: [f64; 8], ys: [f64; 8], n
 fn stamps_mask(book: Book, q: Stamps, box: geo.IRect, mut bits: Vec<u8>, mut out: rast.Mask) {
     let w = box.w().to_u64()
     let h = box.h().to_u64()
-    let rows = h * LINES
+    let rows = h * SAMPLE_ROWS
     bits.clear()
     bits.resize_u8(w * rows, 0)
     let ox = box.x0.to_f64()
     let oy = box.y0.to_f64()
     let across = 8.0
-    let down = LINES.to_f64()
+    let down = SAMPLE_ROWS.to_f64()
     let xs: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     let ys: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     for p in 0..q.piles.len() {
@@ -309,19 +309,19 @@ fn stamps_mask(book: Book, q: Stamps, box: geo.IRect, mut bits: Vec<u8>, mut out
     out.box = box
     out.data.clear()
     out.data.resize_u8(w * h, 0)
-    for y in 0..h { count_row(bits.view_of()[y * LINES * w..(y + 1) * LINES * w], mut out.data.items.slice_mut(y * w, (y + 1) * w)) }
+    for y in 0..h { count_row(bits.view_of()[y * SAMPLE_ROWS * w..(y + 1) * SAMPLE_ROWS * w], mut out.data.items.slice_mut(y * w, (y + 1) * w)) }
 }
 
-/// Set bits of each column of `LINES` rows, as coverage.
+/// Set bits of each column of `SAMPLE_ROWS` rows, as coverage.
 @overflow(wrap)
 fn count_row(b: [u8], mut out: [u8]) {
     let w = out.len()
     let x: u64 = 0
-    let most = (LINES * 8).to_u32()
+    let most = (SAMPLE_ROWS * 8).to_u32()
     while x < w {
         if x + 16 <= w {
             let s = std.simd.u8x16.splat(0)
-            for j in 0..LINES { s = std.simd.u8x16.wrapping_add(s, std.simd.u8x16.popcount(std.simd.u8x16.load_slice(b, j * w + x))) }
+            for j in 0..SAMPLE_ROWS { s = std.simd.u8x16.wrapping_add(s, std.simd.u8x16.popcount(std.simd.u8x16.load_slice(b, j * w + x))) }
             if std.simd.boolx16.all(s == std.simd.u8x16.splat(0)) { x += 16; continue }
             let a = std.simd.u8x16.to_array(s)
             for k in 0..16u64 { out[x + k] = ((a[k].to_u32() * 255 + most / 2) / most).to_u8() }
@@ -329,7 +329,7 @@ fn count_row(b: [u8], mut out: [u8]) {
             continue
         }
         let n: u32 = 0
-        for j in 0..LINES { n += b[j * w + x].popcount().to_u32() }
+        for j in 0..SAMPLE_ROWS { n += b[j * w + x].popcount().to_u32() }
         out[x] = ((n * 255 + most / 2) / most).to_u8()
         x += 1
     }
