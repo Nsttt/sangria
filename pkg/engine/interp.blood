@@ -316,6 +316,8 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
 // ---- transparency groups ----
 
 fn Ctx.open_group(mut c: Ctx, s: State, isolated: bool, knockout: bool, alpha: f32, box: geo.IRect) -> u32 {
+    // `push` leaves out what does not fit, but a group needs both its ends.
+    if c.items.len() >= MAX_ITEMS { c.stopped = true }
     c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended, smooth: c.knock })
     c.blended = false
     c.knock = knockout

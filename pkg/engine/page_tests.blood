@@ -1,0 +1,73 @@
+/// Whole pages, small enough to know every color by heart.
+namespace engine
+
+/// A 100 x 100 page drawn at 100 pixels, with resources `res`, content `c` and more objects from number 10 on.
+fn shot(page: str, res: str, c: str, more: str) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } {
+    let s = "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+    s.push("3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<<$res>>$page>>endobj\n")
+    s.push("4 0 obj<</Length ${c.len()}>>stream\n$c\nendstream endobj\n$more\ntrailer<</Root 1 0 R>>\n%%EOF")
+    let b = std.bytes.of_str(s)
+    let r = try cos.Doc.open(b)
+    let .Ok(d) = move r else { return [] }
+    let p = try render(mut d, 1, 100)
+    let .Ok(m) = move p else { return [] }
+    std.mem.take(mut m.rgb)
+}
+fn form(n: u64, dict: str, c: str) -> str { "$n 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]$dict/Length ${c.len()}>>stream\n$c\nendstream endobj\n" }
+/// Pixel (x, y), y down.
+fn at(v: Vec<u8>, x: u64, y: u64) -> [u8; 3] { let i = (y * 100 + x) * 3; if i + 2 < v.len() { [v[i], v[i + 1], v[i + 2]] } else { [1, 2, 3] } }
+
+test "a transparency group stays inside a clip that is not a rectangle" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let v = shot("", "/XObject<</X 10 0 R>>", "q 0 0 m 100 0 l 0 100 l h W n /X Do Q", form(10, "/Group<</S/Transparency>>", "1 0 0 rg 0 0 100 100 re f"))
+        assert at(v, 20, 80) == [255u8, 0, 0]
+        assert at(v, 80, 20) == [255u8, 255, 255]
+    }
+}
+
+test "objects blend with one another but not with the paper" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let v = shot("", "/ExtGState<</D<</BM/Difference>>>>", "0 1 0 rg 0 0 50 100 re f /D gs 1 1 0 rg 0 0 100 50 re f", "")
+        assert at(v, 25, 75) == [255u8, 0, 0]
+        assert at(v, 75, 75) == [255u8, 255, 0]
+    }
+}
+
+test "in a knockout group each object replaces the ones before, a nested group only where it paints" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let inner = form(11, "/Group<</S/Transparency>>", "0 0 1 rg 50 0 50 100 re f")
+        let v = shot("", "/XObject<</X 10 0 R>>", "/X Do", "${form(10, "/Group<</S/Transparency/K true>>/Resources<</XObject<</Y 11 0 R>>/ExtGState<</H<</ca .5>>>>>>", "1 0 0 rg 0 0 75 100 re f /H gs /Y Do")}$inner")
+        assert at(v, 25, 50) == [255u8, 0, 0]
+        assert at(v, 60, 50) == [128u8, 128, 255]
+        assert at(v, 90, 50) == [128u8, 128, 255]
+    }
+}
+
+test "a knockout group blends with its first backdrop" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let v = shot("", "/XObject<</X 10 0 R>>", "1 1 0 rg 0 0 100 100 re f /X Do", form(10, "/Group<</S/Transparency/K true>>/Resources<</ExtGState<</M<</BM/Multiply>>>>>>", "1 0 0 rg 0 0 100 100 re f /M gs 0 1 1 rg 0 0 50 100 re f"))
+        assert at(v, 25, 50) == [0u8, 255, 0]
+        assert at(v, 75, 50) == [255u8, 0, 0]
+    }
+}
+
+test "strokes that go nowhere under square caps, and dashed corners where a path closes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let v = shot("", "", "2 J 20 w 50 50 m 50 50 l S", "")
+        assert at(v, 50, 50) == [255u8, 255, 255]
+        let w = shot("", "", "[1000] 0 d 20 w 20 20 60 60 re S", "")
+        // The far corner is joined; the one where the path begins and ends is not.
+        assert at(w, 85, 15) == [0u8, 0, 0]
+        assert at(w, 15, 85) == [255u8, 255, 255]
+    }
+}
+
+test "NoRotate annotations stand upright on a turned page" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let v = shot("/Rotate 90/Annots[<</Subtype/Text/F 16/Rect[40 40 60 50]/AP<</N 10 0 R>>>>]", "", "", "10 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 20 10]/Length 27>>stream\n1 0 0 rg 0 0 20 10 re f     \nendstream endobj\n")
+        // Its upper left corner, (40, 50) on the page, shows at (50, 40): from there 20 to the right and 10 down.
+        assert at(v, 60, 45) == [255u8, 0, 0]
+        assert at(v, 45, 45) == [255u8, 255, 255]
+        assert at(v, 55, 55) == [255u8, 255, 255]
+    }
+}
