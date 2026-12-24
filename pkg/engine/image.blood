@@ -254,7 +254,7 @@ fn load_texture(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded,
         let mask = if sm is .Stream(_) { sm } else if mk is .Stream(_) { mk } else { cos.Obj.Null }
         if mask is .Stream(_) {
             let hard = !(sm is .Stream(_))
-            let ms = d.stream(mask, MAX_STREAM)
+            let ms = read(mut d, mask, MAX_STREAM)
             if samples(mut d, res, mask, move ms, hard) is .Some(q) {
                 let mw = q.w
                 let mh = q.h

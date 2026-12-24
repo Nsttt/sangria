@@ -42,12 +42,12 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
 
 fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks } {
     let o = d.get(page, "Contents")
-    if o is .Stream(_) { let s = d.stream(o, MAX_STREAM * 4); return std.mem.take(mut s.data) }
+    if o is .Stream(_) { let s = read(mut d, o, MAX_STREAM * 4); return std.mem.take(mut s.data) }
     let all: Vec<u8> = []
     for i in 0..std.num.min(d.arr_len(o), 100_000) {
         let e = d.at(o, i)
         if !(e is .Stream(_)) { continue }
-        let s = d.stream(e, MAX_STREAM)
+        let s = read(mut d, e, MAX_STREAM)
         if all.is_empty() { all = std.mem.take(mut s.data) } else { all.push_bytes(s.data) }
         // Tokens never span streams.
         all.push(10)

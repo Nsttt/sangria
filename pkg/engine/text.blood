@@ -47,7 +47,7 @@ fn parse_face(move data: Vec<u8>) -> Option<font.Face> { .Some(font.Face.parse(m
 fn embedded_as(mut d: cos.Doc, desc: cos.Obj, key: str) -> Option<font.Face> needs { std.tasks.Tasks } {
     let f = d.get(desc, key)
     if !(f is .Stream(_)) { return .None }
-    let s = d.stream(f, 268_435_456)
+    let s = read(mut d, f, 268_435_456)
     parse_face(std.mem.take(mut s.data))
 }
 fn embedded(mut d: cos.Doc, desc: cos.Obj) -> Option<font.Face> needs { std.tasks.Tasks } {
@@ -174,10 +174,10 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     let enc = d.get(o, "Encoding")
     if enc is .Name(_) { f.cmap = font.CMap.named(d.name(enc)) }
     else if enc is .Stream(_) {
-        let s = d.stream(enc, 67_108_864)
+        let s = read(mut d, enc, 67_108_864)
         let u = d.get(enc, "UseCMap")
         let base: Option<font.CMap> = .None
-        if u is .Name(_) { base = font.CMap.named(d.name(u)) } else if u is .Stream(_) { let b = d.stream(u, 67_108_864); base = .Some(font.CMap.parse(b.data, .None)) }
+        if u is .Name(_) { base = font.CMap.named(d.name(u)) } else if u is .Stream(_) { let b = read(mut d, u, 67_108_864); base = .Some(font.CMap.parse(b.data, .None)) }
         f.cmap = .Some(font.CMap.parse(s.data, base))
     }
     if f.cmap is .None { f.cmap = font.CMap.named("Identity-H") }
@@ -232,10 +232,10 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     let desc = d.get(c, "FontDescriptor")
     f.face = embedded(mut d, desc)
     let cg = d.get(c, "CIDToGIDMap")
-    if cg is .Stream(_) { let s = d.stream(cg, 1_048_576); f.cid_gid = std.mem.take(mut s.data) }
+    if cg is .Stream(_) { let s = read(mut d, cg, 1_048_576); f.cid_gid = std.mem.take(mut s.data) }
     if f.face is .None {
         let tu = d.get(o, "ToUnicode")
-        if tu is .Stream(_) { let s = d.stream(tu, 67_108_864); f.unicode = .Some(font.CMap.parse(s.data, .None)) }
+        if tu is .Stream(_) { let s = read(mut d, tu, 67_108_864); f.unicode = .Some(font.CMap.parse(s.data, .None)) }
         let r = try font.substitute(name, int_of(mut d, desc, "Flags", 0))
         if r.ok() is .Some(s) { f.substitute = true; f.bold = s.fake_bold; f.slant = s.fake_italic; f.face = .Some(move s.face) }
     }

@@ -10,6 +10,8 @@ const MAX_NS: u64 = 25_000_000_000
 @derive(Copy)
 struct Ink { space: u32 = 0, rgb: [f32; 3] = [0.0, 0.0, 0.0], pattern: cos.Obj = .Null, none: bool = false }
 
+/// Graphics state. Plain bits, so that `q` costs nothing: the dash array lives in `Ctx.dashes`.
+@derive(Copy)
 struct State {
     ctm: geo.Mat,
     clip: u32 = NONE,
@@ -24,7 +26,7 @@ struct State {
     cap: rast.Cap = .Butt,
     join: rast.Join = .Miter,
     miter: f64 = 10.0,
-    dash: Vec<f64> = [],
+    dash: u32 = NONE,
     phase: f64 = 0.0,
     font: u32 = NONE,
     size: f64 = 0.0,
@@ -43,6 +45,7 @@ pub struct Ctx {
     /// Pixels of the surface being drawn.
     size: [u32; 2] = [0, 0],
     pending: Vec<Pending> = [],
+    dashes: Vec<Vec<f64>> = [],
     spaces: Vec<color.Space>,
     space_ids: Map<u64, u32>,
     fonts: Vec<Font>,
@@ -187,7 +190,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
     let j0 = std.f64.floor((area.y0 - cell.y1) / ys)
     let j1 = std.f64.ceil((area.y1 - cell.y0) / ys)
     let count = (i1 - i0 + 1.0) * (j1 - j0 + 1.0)
-    let st = d.stream(p, MAX_STREAM)
+    let st = read(mut d, p, MAX_STREAM)
     let (wx, wy) = m.vec(xs, 0.0)
     let (hx, hy) = m.vec(0.0, ys)
     let dw = (wx * wx + wy * wy).sqrt()
@@ -336,7 +339,7 @@ fn Ctx.set_state(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, mut s: St
             "LC" => s.cap = cap_of(n ?? 0.0),
             "LJ" => s.join = join_of(n ?? 0.0),
             "ML" => s.miter = n ?? s.miter,
-            "D" => { let a = d.at(v, 0); let b = d.at(v, 1); set_dash(mut s, d.nums(a), d.num(b) ?? 0.0) },
+            "D" => { let a = d.at(v, 0); let b = d.at(v, 1); c.set_dash(mut s, d.nums(a), d.num(b) ?? 0.0) },
             "ca" => s.fill_alpha = std.f64.clamp(n ?? 1.0, 0.0, 1.0).to_f32(),
             "CA" => s.line_alpha = std.f64.clamp(n ?? 1.0, 0.0, 1.0).to_f32(),
             "BM" => {
@@ -353,12 +356,16 @@ fn Ctx.set_state(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, mut s: St
 }
 fn cap_of(v: f64) -> rast.Cap { if v == 1.0 { .Round } else if v == 2.0 { .Square } else { .Butt } }
 fn join_of(v: f64) -> rast.Join { if v == 1.0 { .Round } else if v == 2.0 { .Bevel } else { .Miter } }
-fn set_dash(mut s: State, move a: Vec<f64>, phase: f64) {
+fn Ctx.set_dash(mut c: Ctx, mut s: State, move a: Vec<f64>, phase: f64) {
     let sum = 0.0
-    for v in a { if !(v >= 0.0) { s.dash = []; return }; sum += v }
-    s.dash = if sum > 0.0 { move a } else { [] }
+    s.dash = NONE
     s.phase = phase
+    for v in a { if !(v >= 0.0) { return }; sum += v }
+    if !(sum > 0.0) { return }
+    c.dashes.push(move a)
+    s.dash = (c.dashes.len() - 1).to_u32()
 }
+fn Ctx.dash_of(c: Ctx, s: State) -> Vec<f64> { if s.dash == NONE { [] } else { c.dashes[s.dash.to_u64()].clone() } }
 
 fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State, depth: u32) -> u32 needs { std.tasks.Tasks } {
     let g = d.get(o, "G")
@@ -412,12 +419,11 @@ fn inherited(s: State, c: Ctx) -> u64 {
     let h: u64 = 14695981039346656037
     let mix = [
         s.fill.rgb[0].to_f64(), s.fill.rgb[1].to_f64(), s.fill.rgb[2].to_f64(), s.line.rgb[0].to_f64(), s.line.rgb[1].to_f64(), s.line.rgb[2].to_f64(),
-        s.fill.space.to_f64(), s.line.space.to_f64(), s.width, s.miter, s.phase, s.dash.len().to_f64(), s.font.to_f64(), s.size, s.char_space, s.word_space,
+        s.fill.space.to_f64(), s.line.space.to_f64(), s.width, s.miter, s.phase, s.dash.to_f64(), s.font.to_f64(), s.size, s.char_space, s.word_space,
         s.scale, s.leading, s.rise, s.mode.to_f64(), if s.cap is .Butt { 0.0 } else if s.cap is .Round { 1.0 } else { 2.0 },
         if s.join is .Miter { 0.0 } else if s.join is .Round { 1.0 } else { 2.0 }, if c.locked { 1.0 } else { 0.0 },
     ]
     for v in mix { h = (h ^ v.to_bits()) * 1099511628211; h = h ^ (h >> 29) }
-    for v in s.dash { h = (h ^ v.to_bits()) * 1099511628211 }
     h
 }
 
@@ -449,7 +455,7 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         let saved = std.mem.take(mut c.items)
         let blended = c.blended
         c.blended = false
-        let q = State { ctm: to, clip_box: geo.IRect { x1: side.to_i32(), y1: side.to_i32() }, dash: outer.dash.clone(), ..outer }
+        let q = State { ctm: to, clip_box: geo.IRect { x1: side.to_i32(), y1: side.to_i32() }, ..outer }
         q.clip = NONE
         q.fill_alpha = 1.0
         q.line_alpha = 1.0
@@ -522,7 +528,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
 fn Ctx.form_content(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: State, depth: u32) needs { std.tasks.Tasks } {
     if s.clip_box.is_empty() { return }
     let own = d.get(f, "Resources")
-    let st = d.stream(f, MAX_STREAM)
+    let st = read(mut d, f, MAX_STREAM)
     let base = c.base
     c.base = s.ctm
     c.run(mut d, if own is .Null { res } else { own }, st.data, s, depth + 1)
@@ -574,7 +580,11 @@ fn Ctx.xobject(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, name: str, s: State, de
     if kind == "Form" { c.form(mut d, res, o, s, depth, false) }
     else if kind == "Image" {
         if s.clip_box.meet(geo.Rect { x1: 1.0, y1: 1.0 }.transform(s.ctm).cover()).is_empty() { return }
-        let src = d.stream(o, MAX_STREAM * 8)
+        // An image says how big it is, so its own size is the limit, however well it packs.
+        let w = std.num.clamp(image_int(mut d, o, "Width", "W", 0), 0, 1_000_000).to_u64()
+        let h = std.num.clamp(image_int(mut d, o, "Height", "H", 0), 0, 1_000_000).to_u64()
+        let bits = std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", 8), 1, 16).to_u64()
+        let src = d.stream(o, std.num.min((w * bits / 2 + 3) * h + 65_536, MAX_STREAM * 8))
         c.image(mut d, res, o, move src, s, depth)
     }
 }
@@ -633,7 +643,7 @@ fn Ctx.show(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut s: State, mut t: TextS
                 let q = s.clone()
                 q.ctm = fm.then(trm)
                 let own = c.fonts[fi].resources
-                let st = d.stream(proc, 67_108_864)
+                let st = read(mut d, proc, 67_108_864)
                 let locked = c.locked
                 let base = c.base
                 c.run(mut d, if own is .Null { res } else { own }, st.data, q, depth + 1)
@@ -685,7 +695,7 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
 }
 
 fn Ctx.stroke_path(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move p: geo.Path, depth: u32) needs { std.tasks.Tasks } {
-    let pen: Option<rast.Stroke> = .Some(rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: s.dash.clone(), phase: s.phase })
+    let pen: Option<rast.Stroke> = .Some(rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: c.dash_of(s), phase: s.phase })
     let b = reach(p, s.ctm, pen)
     c.paint_shape(mut d, res, s, Pending { at: 0, path: move p, m: s.ctm, view: roomy(s.clip_box), pen: move pen }, b, false, s.line, s.line_alpha, depth)
 }
@@ -885,7 +895,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .Cap => if n >= 1 { f.s.cap = cap_of(f.num[n - 1]) },
         .Join => if n >= 1 { f.s.join = join_of(f.num[n - 1]) },
         .Miter => if n >= 1 { f.s.miter = f.num[n - 1] },
-        .Dash => { let a: Vec<f64> = []; for q in f.list { if q is .Num(x) { a.push(x) } }; set_dash(mut f.s, move a, if n >= 1 { f.num[n - 1] } else { 0.0 }) },
+        .Dash => { let a: Vec<f64> = []; for q in f.list { if q is .Num(x) { a.push(x) } }; c.set_dash(mut f.s, move a, if n >= 1 { f.num[n - 1] } else { 0.0 }) },
         .State => {
             let gs = d.get(res, "ExtGState")
             let o = d.get(gs, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))

@@ -3,6 +3,12 @@ namespace engine
 
 const MAX_STREAM: u64 = 1_073_741_824
 
+/// Decodes a stream, trusting it with memory in proportion to its size in the file: no honest content packs 64 to 1 past 64 MB.
+fn read(mut d: cos.Doc, o: cos.Obj, most: u64) -> cos.Decoded needs { std.tasks.Tasks } {
+    let (_, len, _) = d.stream_raw(o)
+    d.stream(o, std.num.min(most, 67_108_864 + len * 64))
+}
+
 fn numbers(mut d: cos.Doc, dict: cos.Obj, key: str) -> Vec<f64> { let o = d.get(dict, key); d.nums(o) }
 fn number_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: f64) -> f64 { let o = d.get(dict, key); d.num(o) ?? other }
 fn int_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: i64) -> i64 { number_of(mut d, dict, key, other.to_f64()).to_i64() }
@@ -29,7 +35,7 @@ pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<
     let kind = int_of(mut d, f, "FunctionType", -1)
     if kind == 0 {
         let size = [std.f64.clamp(v, 1.0, 1.0e6).to_u32() for v in numbers(mut d, f, "Size")]
-        let s = d.stream(f, MAX_STREAM)
+        let s = read(mut d, f, MAX_STREAM)
         if size.len() * 2 != domain.len() || range.len() < 2 { return .None }
         let encode = numbers(mut d, f, "Encode")
         if encode.len() < domain.len() { encode = []; for z in size { encode.push(0.0); encode.push(z.to_f64() - 1.0) } }
@@ -59,7 +65,7 @@ pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<
         return .Some(.Stitch { domain: move domain, range: move range, funcs: move v, bounds: move bounds, encode: move encode })
     }
     if kind == 4 {
-        let s = d.stream(f, MAX_STREAM)
+        let s = read(mut d, f, MAX_STREAM)
         let r = try color.Program.compile(s.data, (domain.len() / 2).to_u32(), (range.len() / 2).to_u32())
         if move r is .Ok(p) { return .Some(.Calc { domain: move domain, range: move range, prog: move p }) }
     }
@@ -104,7 +110,7 @@ pub fn load_space(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, depth: u32) -> Optio
         if !(a is .Null) {
             if load_space(mut d, res, a, depth + 1) is .Some(s) { if k == 0 || s.comps().to_i64() == k { if !(s is .Pattern(_)) { alt = s.clone() } } }
         }
-        let s = d.stream(one, 67_108_864)
+        let s = read(mut d, one, 67_108_864)
         return .Some(.Icc { n: alt.comps(), alt: Box.new(move alt), profile: std.mem.take(mut s.data) })
     }
     if n == "Indexed" || n == "I" {
@@ -113,7 +119,7 @@ pub fn load_space(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, depth: u32) -> Optio
         let hi = d.at(c, 2)
         let t = d.at(c, 3)
         let table: Vec<u8> = []
-        if t is .Str(_) { table = d.string(t) } else if t is .Stream(_) { let s = d.stream(t, 1_048_576); table = std.mem.take(mut s.data) }
+        if t is .Str(_) { table = d.string(t) } else if t is .Stream(_) { let s = read(mut d, t, 1_048_576); table = std.mem.take(mut s.data) }
         return .Some(.Indexed { base: Box.new(move base), hival: std.f64.clamp(d.num(hi) ?? 255.0, 0.0, 255.0).to_u32(), table: move table })
     }
     if n == "Separation" || n == "DeviceN" {
@@ -172,7 +178,7 @@ pub fn load_shading(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, tol: f64) -> Optio
         if c.len() < 6 { return .None }
         geometry = .Radial { p: [c[0], c[1], c[2], c[3], c[4], c[5]], t0: t0, t1: t1, extend0: e0, extend1: e1 }
     } else if kind >= 4 && kind <= 7 {
-        let st = d.stream(s, MAX_STREAM)
+        let st = read(mut d, s, MAX_STREAM)
         let decode = numbers(mut d, s, "Decode")
         if decode.len() < 6 { return .None }
         let info = color.MeshInfo {
