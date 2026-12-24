@@ -1,11 +1,11 @@
 /// The content-stream interpreter: PDF operators in, display-list items out.
 namespace engine
 
-const MAX_DEPTH: u32 = 24
+const MAX_DEPTH: u32 = 72
 const MAX_ITEMS: u64 = 24_000_000
 const MAX_STATES: u64 = 65_536
 /// Interpretation stops here and the page shows what it has: better late than never.
-const MAX_NS: u64 = 40_000_000_000
+const MAX_NS: u64 = 25_000_000_000
 
 @derive(Copy)
 struct Ink { space: u32 = 0, rgb: [f32; 3] = [0.0, 0.0, 0.0], pattern: cos.Obj = .Null, none: bool = false }
@@ -89,6 +89,7 @@ fn Ctx.shape(mut c: Ctx, move e: rast.Edges) -> u32 { c.book.edges.push(move e);
 fn Ctx.paint_edges(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move e: rast.Edges, even_odd: bool, ink: Ink, alpha: f32, depth: u32) needs { std.tasks.Tasks } {
     let box = e.box.meet(s.clip_box)
     if box.is_empty() || ink.none || c.hidden > 0 { return }
+    if !(ink.pattern is .Null) && relate(e, even_odd, box) is .Outside { return }
     let shape = c.shape(move e)
     let it = Item { op: .Fill, blend: s.blend, even_odd: even_odd, shape: shape, clip: s.clip, smask: s.smask, alpha: alpha, rgb: ink.rgb, box: box }
     if ink.pattern is .Null { c.push(it); return }
@@ -107,6 +108,11 @@ fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
     }
     s.clip_box = s.clip_box.meet(e.box)
     if plain || s.clip_box.is_empty() { return }
+    match relate(e, even_odd, s.clip_box) {
+        .Outside => { s.clip_box = geo.IRect {}; return },
+        .Covers => return,
+        .Crosses => {},
+    }
     let shape = c.shape(move e)
     let depth = if s.clip == NONE { 0u32 } else { c.book.clips[s.clip.to_u64()].depth + 1 }
     c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true })

@@ -1,0 +1,13 @@
+namespace engine
+fn tilted() -> rast.Edges {
+    // A thin rectangle turned 45 degrees: its bounding box covers far more than it does.
+    rast.Edges { lines: [0.0, 10.0, 90.0, 100.0, 90.0, 100.0, 100.0, 90.0, 100.0, 90.0, 10.0, 0.0, 10.0, 0.0, 0.0, 10.0], box: geo.IRect { x1: 100, y1: 100 } }
+}
+test "a box inside the bounds of a tilted shape can still be outside it, inside it or across its edge" {
+    let e = tilted()
+    assert relate(e, false, geo.IRect { x0: 70, y0: 10, x1: 90, y1: 20 }) is .Outside
+    assert relate(e, false, geo.IRect { x0: 49, y0: 49, x1: 51, y1: 51 }) is .Covers
+    assert relate(e, true, geo.IRect { x0: 49, y0: 49, x1: 51, y1: 51 }) is .Covers
+    assert relate(e, false, geo.IRect { x0: 40, y0: 45, x1: 60, y1: 65 }) is .Crosses
+    assert relate(e, false, geo.IRect { x0: -5, y0: -5, x1: 200, y1: 200 }) is .Crosses
+}

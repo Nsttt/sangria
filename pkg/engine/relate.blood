@@ -1,0 +1,46 @@
+/// Exact relation between a flattened shape and a pixel box, to skip what misses and to drop masks that would be solid.
+namespace engine
+
+@derive(Copy, Eq)
+pub enum Relation { Outside, Covers, Crosses }
+
+/// Does the segment touch the closed box, grown by a hair?
+@inline @overflow(wrap)
+fn touches(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    if (ax < x0 && bx < x0) || (ax > x1 && bx > x1) || (ay < y0 && by < y0) || (ay > y1 && by > y1) { return false }
+    // Both ends are not beyond the same side: the corners must lie on both sides of the line, or on it.
+    let dx = bx - ax
+    let dy = by - ay
+    let p = dx * (y0 - ay) - dy * (x0 - ax)
+    let q = dx * (y0 - ay) - dy * (x1 - ax)
+    let r = dx * (y1 - ay) - dy * (x0 - ax)
+    let s = dx * (y1 - ay) - dy * (x1 - ax)
+    !((p > 0.0 && q > 0.0 && r > 0.0 && s > 0.0) || (p < 0.0 && q < 0.0 && r < 0.0 && s < 0.0))
+}
+
+@overflow(wrap)
+pub fn relate(e: rast.Edges, even_odd: bool, box: geo.IRect) -> Relation {
+    let x0 = box.x0.to_f64() - 0.01
+    let y0 = box.y0.to_f64() - 0.01
+    let x1 = box.x1.to_f64() + 0.01
+    let y1 = box.y1.to_f64() + 0.01
+    let cx = (x0 + x1) * 0.5
+    let cy = (y0 + y1) * 0.5
+    let winding: i32 = 0
+    let l = e.lines.view_of()
+    let i: u64 = 0
+    while i + 3 < l.len() {
+        let ax = l[i].to_f64()
+        let ay = l[i + 1].to_f64()
+        let bx = l[i + 2].to_f64()
+        let by = l[i + 3].to_f64()
+        i += 4
+        if touches(ax, ay, bx, by, x0, y0, x1, y1) { return .Crosses }
+        // Crossings of the ray to the right of the center.
+        if (ay <= cy) != (by <= cy) {
+            let x = ax + (cy - ay) / (by - ay) * (bx - ax)
+            if x > cx { winding += if by > ay { 1i32 } else { -1i32 } }
+        }
+    }
+    if if even_odd { winding % 2 != 0 } else { winding != 0 } { .Covers } else { .Outside }
+}
