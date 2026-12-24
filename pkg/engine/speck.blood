@@ -30,7 +30,6 @@ fn Grid.new(w: u64, h: u64, lanes: u64) -> Grid {
     Grid { cols: cols, rows: rows, lanes: lanes, index: Vec.filled(cols * rows, 0u32), px: [], x0: cols, y0: rows, x1: 0, y1: 0 }
 }
 fn Grid.is_empty(g: Grid) -> bool { g.px.is_empty() }
-fn Grid.bytes(g: Grid) -> u64 { g.px.len() * 4 + g.index.len() * 4 }
 fn Grid.box(g: Grid) -> geo.IRect {
     if g.px.is_empty() { return geo.IRect {} }
     geo.IRect { x0: (g.x0 * TILE).to_i32(), y0: (g.y0 * TILE).to_i32(), x1: (g.x1 * TILE).to_i32(), y1: (g.y1 * TILE).to_i32() }

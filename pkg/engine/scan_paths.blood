@@ -115,7 +115,7 @@ fn Scan.lengthen(mut m: Scan) {
     let set = (m.s.set & S_WIDTH) != 0 && (m.s.set & S_DASH) != 0 || m.first
     if (set && !(m.s.dash == 0 && w > 0.0 && w <= THIN)) || m.clipping || m.s.pen() == 0.0 && m.s.width != 0.0 { m.path = 2; return }
     m.outer = !set
-    if m.web.lanes != 1 || m.web.index.is_empty() { m.web = Grid.new(m.plan.w.to_u64(), m.plan.h.to_u64(), 1) }
+    if m.web.lanes != 1 || m.web.index.is_empty() { m.web = m.grid(1) }
     m.path = 3
     let c = m.cur
     let b = m.start
@@ -254,7 +254,7 @@ fn Scan.joins(mut m: Scan, x0: f64, y0: f64, x1: f64, y1: f64, edge: bool) -> u6
 fn Scan.want_dots(mut m: Scan, tint: u8, rgb: [f32; 3], edge: bool) {
     if m.dots_on && m.dots.tint == tint && (tint != 0 || m.dots.rgb == rgb) { if edge { m.dots_edge = true }; return }
     m.end_run(false)
-    m.dots = Dotted { all: Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()), round: Stamp.none(), long: false, tint: tint, rgb: rgb }
+    m.dots = Dotted { all: if m.spare.index.is_empty() { Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()) } else { std.mem.replace(mut m.spare, Stamp.none()) }, round: Stamp.none(), long: false, tint: tint, rgb: rgb }
     m.dots_on = true
     m.dots_edge = edge
 }
@@ -270,17 +270,19 @@ fn Scan.end_run(mut m: Scan, last: bool) {
         m.close_film()
         if g.tint != 0 || !g.round.bits.is_empty() { m.harden() }
         m.spill()
-        m.bytes += (g.all.bits.len() + g.round.bits.len()) * 8 + (g.all.index.len() + g.round.index.len()) * 4
+        m.charge((g.all.bits.len() + g.round.bits.len()) * 8 + (g.all.index.len() + g.round.index.len()) * 4)
         m.parts.push(.Dots(move g))
         if m.parts.len() > 4096 { m.bad = 32 }
         return
     }
     m.want_film(0)
     let ink = ink4(g.rgb)
-    for k in 0..g.all.index.len() {
+    for ty in g.all.y0..g.all.y1 { for tx in g.all.x0..g.all.x1 {
+        let k = ty * g.all.cols + tx
         let t = g.all.index[k].to_u64()
         if t == 0 { continue }
-        let to = m.film.at((k % g.all.cols) << TILE_BITS, (k / g.all.cols) << TILE_BITS)
+        g.all.index[k] = 0
+        let to = m.film.at(tx << TILE_BITS, ty << TILE_BITS)
         for i in 0..256u64 {
             let v = g.all.bits[(t - 1) * 256 + i]
             if v == 0 { continue }
@@ -288,7 +290,9 @@ fn Scan.end_run(mut m: Scan, last: bool) {
             let dst = m.film.px.items.slice_mut(to + i * 4, to + i * 4 + 4)
             std.simd.f32x4.store_slice(old + (ink - old) * std.simd.f32x4.splat(v.popcount().to_f32() * 0.015625), mut dst, 0)
         }
-    }
+    } }
+    g.all.wipe()
+    m.spare = std.mem.replace(mut g.all, Stamp.none())
 }
 
 /// A stroke so short that all it paints is its round cap, a disc. False when it is not that.
@@ -455,7 +459,7 @@ fn Scan.stroke(mut m: Scan, s: [u8], i: u64) {
         m.spill()
         m.web.measure()
         let g = std.mem.replace(mut m.web, Grid.none())
-        m.bytes += g.bytes()
+        m.charge(g.px.len() * 4)
         m.parts.push(.Web(move g, true))
         m.path = 0
         m.outer = false

@@ -192,6 +192,8 @@ struct Scan {
     // The run of samples under way.
     dots: Dotted,
     dots_on: bool = false,
+    /// A clear stamp to use again.
+    spare: Stamp,
     /// It may go on from before this stretch, or has a pen not known here.
     dots_edge: bool = false,
     /// Small things painted in the current color, one right after the other.
@@ -203,6 +205,8 @@ struct Scan {
     tint: u8 = 0,
     /// Bytes in finished films; bytes read, and those left for the ordinary interpreter.
     bytes: u64 = 0,
+    /// More than one stretch.
+    joined: bool = false,
     read: u64 = 0,
     /// For the scan that guesses: how things were after its last `Q`.
     guessing: bool = false,
@@ -213,12 +217,23 @@ struct Scan {
 const LEFT_MAX: u64 = 393_216
 fn Dotted.none() -> Dotted { Dotted { all: Stamp.none(), round: Stamp.none(), long: false, tint: 0, rgb: [0.0, 0.0, 0.0] } }
 /// Most bytes of films one stretch, and the whole page, may take.
-const FILM_MAX: u64 = 134_217_728
-const FILMS_MAX: u64 = 1_610_612_736
+const FILM_MAX: u64 = 67_108_864
+const FILMS_MAX: u64 = 1_073_741_824
+
+/// A clear film; counts its index at once, as many small films on a big page are mostly that.
+fn Scan.grid(mut m: Scan, lanes: u64) -> Grid {
+    let g = Grid.new(m.plan.w.to_u64(), m.plan.h.to_u64(), lanes)
+    m.charge(g.index.len() * 4)
+    g
+}
+fn Scan.charge(mut m: Scan, n: u64) {
+    m.bytes += n
+    if m.bytes > (if m.joined { FILMS_MAX } else { FILM_MAX }) { m.bad = 2 }
+}
 
 fn Scan.new(plan: Plan) -> Scan {
     Scan { plan: plan.clone(),
-        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), dots: Dotted.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
+        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), dots: Dotted.none(), spare: Stamp.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
 }
 
 /// Begins at the top of the page, with nothing to suppose.
@@ -258,7 +273,7 @@ fn Scan.close_film(mut m: Scan) {
     m.film_on = false
     let g = std.mem.replace(mut m.film, Grid.none())
     if g.is_empty() { return }
-    m.bytes += g.bytes()
+    m.charge(g.px.len() * 4)
     m.parts.push(.Film(move g, m.tint))
 }
 @inline
@@ -269,7 +284,7 @@ fn Scan.open_film(mut m: Scan, tint: u8) {
     // A film in a color of the graphics state needs that state; the others only what is sure already.
     if tint != 0 { m.harden() }
     m.spill()
-    m.film = Grid.new(m.plan.w.to_u64(), m.plan.h.to_u64(), 4)
+    m.film = m.grid(4)
     m.film_on = true
     m.tint = tint
     if m.parts.len() > 4096 { m.bad = 32 }
@@ -294,7 +309,7 @@ fn Scan.feed(mut m: Scan, data: [u8]) {
             m.outer = true
             m.kept = false
             m.loose = 3
-            m.web = Grid.new(m.plan.w.to_u64(), m.plan.h.to_u64(), 1)
+            m.web = m.grid(1)
         }
         m.run(rest)
         return
@@ -327,7 +342,7 @@ fn Scan.run(mut m: Scan, data: [u8]) {
     if m.left + m.out.len() > LEFT_MAX && (m.left + m.out.len()) * 2 > m.read { m.bad = 40 }
     if m.bad != 0 { return }
     m.tail.push_bytes(data[from + used..data.len()])
-    if m.film.px.len() * 4 + m.web.px.len() * 4 + (m.dots.all.bits.len() + m.dots.round.bits.len()) * 8 > FILM_MAX || m.bytes > FILMS_MAX { m.bad = 2 }
+    if m.film.px.len() * 4 + m.web.px.len() * 4 + (m.dots.all.bits.len() + m.dots.round.bits.len()) * 8 > FILM_MAX { m.bad = 2 }
 }
 
 /// Where to begin in `s`: just after the first operator that ends an object, or, if the start is deep inside a long path,
@@ -651,7 +666,7 @@ fn Scan.join(mut m: Scan, move next: Scan) {
         b.loose = b.loose & m.loose
         m.web.measure()
         let g = std.mem.replace(mut m.web, Grid.none())
-        m.bytes += g.bytes()
+        m.charge(g.px.len() * 4)
         m.parts.push(.Web(move g, false))
     }
     // The graphics state: what the next stretch did not set is as it was here.
@@ -672,6 +687,8 @@ fn Scan.join(mut m: Scan, move next: Scan) {
     b.saved = std.mem.take(mut m.saved)
     b.under = m.under
     b.bytes += m.bytes
+    b.joined = true
+    if b.bytes > FILMS_MAX { m.bad = 2; return }
     b.read += m.read
     b.left += m.left
     let mine = std.mem.take(mut m.parts)

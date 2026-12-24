@@ -17,6 +17,8 @@ fn Stamp.new(w: u64, h: u64) -> Stamp {
     let rows = (h + TILE - 1) >> TILE_BITS
     Stamp { cols: cols, rows: rows, index: Vec.filled(cols * rows, 0u32), bits: [], x0: cols, y0: rows, x1: 0, y1: 0 }
 }
+/// Makes it new again, once the index is all zeros.
+fn Stamp.wipe(mut g: Stamp) { g.bits.clear(); g.x0 = g.cols; g.y0 = g.rows; g.x1 = 0; g.y1 = 0 }
 fn Stamp.box(g: Stamp) -> geo.IRect {
     if g.bits.is_empty() { return geo.IRect {} }
     geo.IRect { x0: (g.x0 * TILE).to_i32(), y0: (g.y0 * TILE).to_i32(), x1: (g.x1 * TILE).to_i32(), y1: (g.y1 * TILE).to_i32() }
