@@ -6,8 +6,18 @@ pub struct Bitmap { pub w: u32, pub h: u32, pub rgb: Vec<u8>, pub wpt: f64, pub 
 
 /// Draws page `page` (from 1) with its longest side `side` pixels long, on white.
 pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } { render_as(mut d, page, side, false)? }
+/// One page of several, with what they share in `keep`.
+pub fn render_with(mut d: cos.Doc, mut keep: Keep, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } {
+    if d.mended() != keep.mended { keep = Keep.new(); keep.mended = d.mended() }
+    let k: Vec<Keep> = [std.mem.replace(mut keep, Keep.new())]
+    let r = try render_page(mut d, page, side, false, mut k)
+    if k.try_pop() is .Some(b) { keep = move b }
+    match move r { .Ok(b) => move b, .Err(e) => fail e }
+}
 /// The same; `plain` draws even a huge content by the general path, to compare with it.
-pub fn render_as(mut d: cos.Doc, page: u32, side: u32, plain: bool) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } {
+pub fn render_as(mut d: cos.Doc, page: u32, side: u32, plain: bool) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } { let none: Vec<Keep> = []; render_page(mut d, page, side, plain, mut none)? }
+/// `keep` has one, or none for a page on its own.
+fn render_page(mut d: cos.Doc, page: u32, side: u32, plain: bool, mut keep: Vec<Keep>) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } {
     let r = try d.page(page)
     let .Ok(p) = move r else { fail .NoPage }
     if side == 0 || side > 32768 { fail .TooBig }
@@ -21,12 +31,12 @@ pub fn render_as(mut d: cos.Doc, page: u32, side: u32, plain: bool) -> Bitmap ne
     let wpx = if pw >= ph { side } else { std.num.max(1, std.f64.floor(side.to_f64() * pw / ph + 0.5).to_u32()) }
     let hpx = if pw >= ph { std.num.max(1, std.f64.floor(side.to_f64() * ph / pw + 0.5).to_u32()) } else { side }
     let t0 = std.perf.now_ns()
-    let out = draw(mut d, p, wpx, hpx, 1, t0, plain)
+    let out = draw(mut d, p, wpx, hpx, 1, t0, plain, mut keep)
     // Strokes of partial coverage lie edge to edge, and mixing two neighbours in one pixel one after the other lets the paper
     // through twice. With several samples per pixel each sample belongs to one of them.
     if out.faint && out.rgb.is_empty() {
         let s = if out.items < 4096 { FINE } else { FINE / 2 }
-        let big = draw(mut d, p, wpx * s, hpx * s, s, t0, plain)
+        let big = draw(mut d, p, wpx * s, hpx * s, s, t0, plain, mut keep)
         out.rgb = shrink(big.rgb, wpx, hpx, s)
     }
     Bitmap { w: wpx, h: hpx, rgb: std.mem.take(mut out.rgb), wpt: pw * p.user_unit, hpt: ph * p.user_unit }
@@ -37,7 +47,7 @@ const FINE: u32 = 8
 
 struct Drawn { rgb: Vec<u8>, faint: bool, items: u64 }
 
-fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, plain: bool) -> Drawn needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
+fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, plain: bool, mut keep: Vec<Keep>) -> Drawn needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
     let b = p.crop
     let w = b[2] - b[0]
     let h = b[3] - b[1]
@@ -59,8 +69,11 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, pla
     c.deadline = t0 + time_for(std.u64.MAX / 64)
     c.book.deadline = t0 + MAX_DRAW_NS
     c.settle_by = t0 + MAX_DRAW_NS - 5_000_000_000
+    if keep.try_pop() is .Some(k) { c.borrow_keep(move k) }
     if plain || !c.flood(mut d, p, s) {
+        let k: Option<Keep> = if c.keeping { .Some(c.give_back(false)) } else { .None }
         c = Ctx.new()
+        if k is .Some(x) { c.borrow_keep(move x) }
         c.base = m
         c.size = [wpx, hpx]
         let all = if plain { [] } else { reels(mut d, p.obj) }
@@ -83,9 +96,11 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, pla
     let faint = c.loose > 1
     // The first pass only has to find out; the second one draws.
     let quick = !c.stopped && std.perf.now_ns() - t0 < MAX_NS / 4
-    if faint && fine == 1 && quick && std.num.max(wpx, hpx) <= 2048 { return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
+    if faint && fine == 1 && quick && std.num.max(wpx, hpx) <= 2048 { if c.keeping { keep.push(c.give_back(true)) }; return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
     ready_shadings(mut c.book)
-    Drawn { rgb: rasterize(c.book, sc, wpx, hpx), faint: faint, items: 0 }
+    let rgb = rasterize(c.book, sc, wpx, hpx)
+    if c.keeping { keep.push(c.give_back(true)) }
+    Drawn { rgb: move rgb, faint: faint, items: 0 }
 }
 
 /// Compiles long functions and bins meshes once, before the bands share them.

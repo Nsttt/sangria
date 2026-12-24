@@ -48,6 +48,9 @@ pub fn Doc.open(data: [u8]) -> Doc needs { std.tasks.Tasks } fails { Error } {
     d
 }
 
+/// Whether objects had to be looked for all over the file, after which their numbers may stand for others.
+pub fn Doc.mended(d: Doc) -> bool { d.repaired }
+
 /// Follows references (bounded); a missing object is Null.
 pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj {
     let x = o

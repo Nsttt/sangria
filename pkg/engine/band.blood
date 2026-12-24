@@ -160,6 +160,7 @@ fn paint(book: Book, it: Item, m: rast.Mask, form: rast.Mask, mut layer: Layer, 
             .Fine(u) => paint_fine(book, u, b, mut rows, mut wk),
             .Film(g, tint) => film_rows(g, if tint { .Some(it.rgb) } else { .None }, b, mut rows),
             .Web(v) => web_rows(v, it.rgb, b, mut rows),
+            .Frieze(g) => frieze_rows(g, b, mut rows),
             .Stamps(v) => stamp_rows(v, it.rgb, b, mut rows),
             .Shade(s) => {
                 let again = book.again.contains(it.source)

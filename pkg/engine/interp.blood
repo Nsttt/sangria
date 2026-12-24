@@ -108,13 +108,16 @@ pub struct Ctx {
     edge_bytes: u64 = 0,
     most_edges: u64 = MOST_EDGES,
     /// Visible box of the open pile of dabs, and how many piles already have their boxes.
+    /// What other pages left, and whether this one may use it.
+    keep: Keep,
+    keeping: bool = false,
     pile_box: geo.IRect = geo.IRect {},
     measured: u64 = 0,
 }
 fn Ctx.new() -> Ctx {
     Ctx {
         book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), softened: Map.new(), groups: Map.new(), mixes: Map.new(), rasters: Map.new(), exact: Set.new(), ovens: [], levels: Map.new(), raw: [], shadings: Map.new(), forms: Map.new(), tiles: Map.new(),
-        faint: Map.new(), shades: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
+        faint: Map.new(), shades: Map.new(), keep: Keep.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
 
@@ -298,6 +301,7 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
     c.settle()
     c.measure_dabs()
     c.bake()
+    c.frieze_bake()
     c.fade(mut mine)
     if c.faint.len() > 0 { c.loose += c.find_strips(mut mine, c.size[0], c.size[1]) }
     c.book.scenes.push(Scene { items: move mine })
@@ -647,7 +651,12 @@ fn Ctx.xobject(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, name: str, s: State, de
     if !(oc is .Null) && !d.oc_visible(oc) { return }
     let st = d.get(o, "Subtype")
     let kind = d.name(st)
-    if kind == "Form" { c.form(mut d, res, o, s, depth, false) }
+    if kind == "Form" {
+        if c.frieze(mut d, res, o, s, depth) { return }
+        let from = c.book.edges.len().to_u32()
+        c.form(mut d, res, o, s, depth, false)
+        c.frieze_note(mut d, res, o, s, depth, from)
+    }
     else if kind == "Image" {
         if s.clip_box.meet(geo.Rect { x1: 1.0, y1: 1.0 }.transform(s.ctm).cover()).is_empty() { return }
         c.image(mut d, res, o, .None, s, depth)
