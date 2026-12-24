@@ -56,6 +56,11 @@ pub struct Ctx {
     cells: Map<(u64, u64, u64), u32>,
     softened: Map<(u32, u64), u32>,
     cell_px: u64 = 0,
+    /// Textures of nested groups, which forms hold them, and whether one is being drawn.
+    groups: Map<(u64, u64, u32), u32>,
+    mixes: Map<u64, u32>,
+    form_px: u64 = 0,
+    dense: bool = false,
     /// Page pixels to a pixel of the surface being drawn: less than one inside textures.
     grain: f64 = 1.0,
     /// Decoded images: (image, reduction, stencil color) to a texture source.
@@ -79,7 +84,7 @@ pub struct Ctx {
 }
 fn Ctx.new() -> Ctx {
     Ctx {
-        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), softened: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), softened: Map.new(), groups: Map.new(), mixes: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
         faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
@@ -461,6 +466,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let opaque = outer.fill_alpha >= 1.0 && (outer.blend is .Normal) && outer.smask == NONE
     let alone = d.name(gs) == "Transparency"
     let isolated = alone && flag_of(mut d, gk, "I", false)
+    if !bare && c.hidden == 0 && isolated && (if c.dense { c.grouped(mut d, res, f, outer, depth) } else { c.fine(mut d, res, f, outer, depth) }) { return }
     if !bare && c.hidden == 0 && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
     let before = c.items.len()

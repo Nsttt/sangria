@@ -114,7 +114,7 @@ fn texel(t: Texture, u: i64, v: i64, w: i64, h: i64) -> simd<f32, 4> {
 }
 
 /// Composites the coverage in `m` (already clipped) with the item's paint.
-fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32>) {
+fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32>, mut wk: Worker) {
     let b = m.box
     if b.is_empty() { return }
     let w = b.w().to_u64()
@@ -123,6 +123,8 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
             .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows) } else { rows.clear() },
             .Cell(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_cell(t, u.inv, m, mut rows) } else { rows.clear() },
+            .Still(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_still(t, u.inv, m, mut rows) } else { rows.clear() },
+            .Fine(u) => paint_fine(book, u, b, mut rows, mut wk),
             .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
         }
         if rows.len() < area4(b) { return }
@@ -232,7 +234,7 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
                 } else { solid_mask(box, mut m) }
                 limit(book, it, stack, band, mut m, mut w)
                 let rows = std.mem.take(mut w.rows)
-                paint(book, it, m, mut layers[top], mut rows)
+                paint(book, it, m, mut layers[top], mut rows, mut w)
                 w.rows = move rows
                 w.mask = move m
             },
