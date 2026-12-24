@@ -163,6 +163,8 @@ fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, to: geo.Mat, tw: u32, th:
     let saved = std.mem.take(mut c.items)
     let blended = c.blended
     let coarse = c.grain
+    let knock = c.knock
+    c.knock = false
     c.grain = grain
     let q = State { ctm: to, clip_box: geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() } }
     // A cell bigger than its step spills over its neighbours.
@@ -178,6 +180,7 @@ fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, to: geo.Mat, tw: u32, th:
     c.size = size
     c.blended = blended
     c.grain = coarse
+    c.knock = knock
     rasterize_rgba(c.book, sc, tw, th)
 }
 

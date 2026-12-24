@@ -218,17 +218,36 @@ pub fn row_source(mut dst: [f32], src: [f32], cov: [u8], alpha: f32, m: Blend) {
     }
 }
 
-/// Knockout row: the source replaces what the group painted before, in proportion to its shape.
+/// Knockout row: the source over the group's own backdrop `base` (empty when isolated) takes the place of what the group
+/// painted before, in proportion to its shape. `shape` is that of a group used as the source, whose colors carry it already;
+/// empty for everything else, whose shape is all of the coverage.
 @overflow(wrap)
-pub fn row_knock(mut dst: [f32], src: [f32], cov: [u8], alpha: f32) {
+pub fn row_knock(mut dst: [f32], src: [f32], shape: [f32], base: [f32], cov: [u8], alpha: f32, m: Blend) {
     let n = std.num.min(std.num.min(dst.len(), src.len()) / 4, cov.len())
+    if (shape.len() > 0 && shape.len() < n) || (base.len() > 0 && base.len() < n * 4) { return }
     for i in 0..n {
         let c = cov[i].to_f32() / 255.0f32
-        if c > 0.0 {
-            let s = std.simd.f32x4.load_slice(src, i * 4) * std.simd.f32x4.splat(alpha)
-            let d = std.simd.f32x4.load_slice(dst, i * 4)
-            std.simd.f32x4.store_slice(d + (s - d) * std.simd.f32x4.splat(c), mut dst, i * 4)
+        let f = if shape.len() > 0 { shape[i] * c } else { c }
+        if f <= 0.0 { continue }
+        // The source within its shape.
+        let s = std.simd.f32x4.load_slice(src, i * 4) * std.simd.f32x4.splat(alpha * c / f)
+        let d = std.simd.f32x4.load_slice(dst, i * 4)
+        if base.len() > 0 {
+            let e = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(base, i * 4))
+            let v = std.simd.f32x4.to_array(s)
+            if v[3] > 0.0 { let q = 1.0f32 / v[3]; put(mut e, 0, m, [std.f32.min(1.0, v[0] * q), std.f32.min(1.0, v[1] * q), std.f32.min(1.0, v[2] * q)], v[3]) }
+            s = std.simd.f32x4.from_array(e)
         }
+        std.simd.f32x4.store_slice(d + (s - d) * std.simd.f32x4.splat(f), mut dst, i * 4)
+    }
+}
+/// Union of the shape so far with one more under coverage; `more` empty is a full one.
+@overflow(wrap)
+fn row_shape(mut dst: [f32], more: [f32], cov: [u8]) {
+    let n = std.num.min(dst.len(), cov.len())
+    for i in 0..n {
+        let f = cov[i].to_f32() / 255.0f32 * if more.len() > i { more[i] } else { 1.0f32 }
+        dst[i] = dst[i] + (1.0f32 - dst[i]) * f
     }
 }
 

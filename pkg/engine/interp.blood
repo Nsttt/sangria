@@ -61,6 +61,8 @@ pub struct Ctx {
     mixes: Map<u64, u32>,
     form_px: u64 = 0,
     dense: bool = false,
+    /// Whether what is drawn now goes straight into a knockout group.
+    knock: bool = false,
     /// Page pixels to a pixel of the surface being drawn: less than one inside textures.
     grain: f64 = 1.0,
     /// Decoded images: (image, reduction, stencil color) to a texture source.
@@ -225,7 +227,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         let q = State { ctm: m, clip: s.clip, clip_box: s.clip_box }
         let e = std.mem.replace(mut c.book.edges[it.shape.to_u64()], rast.Edges { lines: [], box: geo.IRect {} })
         c.add_clip(mut q, move e, it.even_odd)
-        let group = alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE
+        let group = alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || c.knock
         let g = if group { c.open_group(s, true, false, alpha, q.clip_box) } else { MISSING }
         for j in 0..(j1 - j0 + 1.0).to_u64() {
             for i in 0..(i1 - i0 + 1.0).to_u64() {
@@ -273,8 +275,9 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
 // ---- transparency groups ----
 
 fn Ctx.open_group(mut c: Ctx, s: State, isolated: bool, knockout: bool, alpha: f32, box: geo.IRect) -> u32 {
-    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended })
+    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended, mate: if c.knock { 1 } else { 0 } })
     c.blended = false
+    c.knock = knockout
     (c.items.len() - 1).to_u32()
 }
 fn Ctx.close_group(mut c: Ctx, at: u32) {
@@ -284,9 +287,10 @@ fn Ctx.close_group(mut c: Ctx, at: u32) {
     // What blends inside an isolated group stays inside; without isolation it has seen the backdrop.
     c.blended = p.even_odd || !(p.blend is .Normal) || (inner && !p.isolated)
     p.even_odd = false
+    c.knock = p.mate == 1
     if c.items.len() - 1 == k || p.box.is_empty() { c.items.truncate(k); return }
     // Nothing the group does can be told from painting straight onto the page.
-    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !(inner && p.isolated) {
+    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !c.knock && !(inner && p.isolated) {
         c.items[k].op = .Skip
         if inner { c.blended = true }
         return
@@ -365,6 +369,8 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     let saved = std.mem.take(mut c.items)
     let blended = c.blended
     let hidden = c.hidden
+    let knock = c.knock
+    c.knock = false
     c.hidden = 0
     // Inside finely sampled groups a mask is as sharp as it would be on the page.
     let step = if c.dense && std.num.min(c.size[0], c.size[1]) >= 256 { MASK_STEP } else { 1 }
@@ -375,6 +381,7 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     c.grain *= step.to_f64()
     c.form(mut d, res, g, q, depth + 1, true)
     c.hidden = hidden
+    c.knock = knock
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
     let sc = c.seal(move saved)
@@ -477,6 +484,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let isolated = alone && flag_of(mut d, gk, "I", false)
     // In a knockout group every object starts from the backdrop again, so its content cannot be drawn on its own.
     let knock = alone && flag_of(mut d, gk, "K", false)
+    knock = knock || c.knock
     if !bare && c.hidden == 0 && isolated && !knock && (if c.dense { c.grouped(mut d, res, f, outer, depth) } else { c.fine(mut d, res, f, outer, depth) }) { return }
     if !bare && c.hidden == 0 && (alone || opaque) && !knock && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
