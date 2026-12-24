@@ -85,3 +85,18 @@ Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) f
 - Everything else stays as text, with only the state operators it needs, and `Ctx.follow` runs it through the ordinary interpreter in
   its place between the films.
 - To check a change: small abysses (`generar.py abismo --niveles 8`) at 252 px, and random contents, against SANGRIA_PLAIN.
+
+## Speed notes
+- keep.blood: `render_with` passes a `Keep` from page to page. A form of the page (1 KB packed or more, nothing inherited but plain color,
+  no clip, nothing by name from the page's resources) that the page before also drew in the same place is drawn once on sparse films
+  (`Frieze`, 64 MB in all) and laid from then on; fonts and the bands' workers with their buffers go along too. Forms that blend, or
+  with strokes of partial coverage, never become films. A band begins with the page's background instead of white (`Backdrop`).
+- thin.blood, kiln.blood: groups made only of other groups' textures are composed in half precision, two samples at a time, look-up,
+  blend and store in one go. Their textures are put off (`Kiln`) and drawn level by level when all shapes are flat, each level being one
+  job for all the workers. Textures of groups live in `Texture.thin`, not in `px`.
+- codec/flate_par: a finished piece gives its buffers back before its turn to be merged (`Stage.slim`), so nobody waits for them.
+  flate_packed: a big cross-reference stream becomes one word per object, written by whoever unpacks it (`Sec` of kind 3).
+- strips_table: the mean color over strips is a function of the position along the normal, so it is tabulated.
+- rast/dense_order: the edges of a crowded tile row are sorted from left to right, to walk through the grid of points in order.
+- The adapter writes pages with `write_atomic`: `Fs.write` waits for the disk, and the next page finds every worker asleep.
+- The machine is never quiet: compare CPU seconds (getrusage) and percentiles of many alternated runs, not single times.

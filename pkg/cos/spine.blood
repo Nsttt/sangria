@@ -34,18 +34,18 @@ priv fn ride_spine(mut d: Doc, id: Obj, total: i64, count: i64, left: u64) -> Op
     }
     let top = count.to_u64()
     if top >= d.tree.spine.notes.len() || left >= top { return .None }
-    let w = walk_notes(d.tree.spine.notes, num, top, left)
+    let w = walk_along(d.tree.spine.notes, num, top, left)
     // A little further than asked, for the pages asked next.
     let floor = if top - left < total.to_u64() / 8 { 1u64 } else { (top - left) / 8 * 7 }
     if !w.whole && floor < d.tree.spine.floor {
         note_near(d.data, d.xr, d.tree.spine.notes, floor)
         d.tree.spine.floor = floor
-        w = walk_notes(d.tree.spine.notes, num, top, left)
+        w = walk_along(d.tree.spine.notes, num, top, left)
         if !w.whole {
             if d.tree.spine.packs.is_empty() { d.tree.spine.packs = packs_in_use(d.xr, 0, MAX_OBJ) }
             let _ = note_some(d.data, d.xr, d.tree.spine.packs, d.tree.spine.notes, floor, MAX_STM)
             d.tree.spine.floor = 0
-            w = walk_notes(d.tree.spine.notes, num, top, left)
+            w = walk_along(d.tree.spine.notes, num, top, left)
         }
     }
     if w.steps == 0 { return .None }

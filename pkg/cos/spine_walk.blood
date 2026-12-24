@@ -1,0 +1,41 @@
+/// The way down a spine by several workers: each one walks a stretch of the notes, from a node that is there to the next one's
+/// first. The stretches count only if each ends on the very node the next begins with; otherwise one worker walks it all.
+namespace cos
+
+priv const WALK_PARTS: u64 = 16
+/// Pages to skip from which this is worth waking anybody.
+priv const WALK_MIN: u64 = 100_000
+
+@derive(Copy) priv struct Post { a: u64, num: u32 }
+
+/// Same answer as [[walk_notes]].
+@overflow(wrap)
+priv fn walk_along(notes: [Atomic<u64>], from: u32, count: u64, skip: u64) -> Walk needs { std.tasks.Tasks } {
+    if skip < WALK_MIN || skip > count || count >= notes.len { return walk_notes(notes, from, count, skip) }
+    let posts: Vec<Post> = [Post { a: count, num: from }]
+    for k in 1..WALK_PARTS {
+        // The first note at or below an even share of the way.
+        let b = count - skip / WALK_PARTS * k
+        let i: u64 = 0
+        while i < 256 && i < b && word_at(notes, b - i) == 0 { i += 1 }
+        if i >= 256 || i >= b { return walk_notes(notes, from, count, skip) }
+        posts.push(Post { a: b - i, num: (word_at(notes, b - i) >> 37).to_u32() })
+    }
+    let idx: Vec<u64> = [k for k in 0..WALK_PARTS]
+    let ends: [Post] = posts
+    let parts = std.tasks.par_map_dynamic(idx, 1) { k =>
+        let p = ends[k]
+        walk_notes(notes, p.num, p.a, if k + 1 < WALK_PARTS { p.a - ends[k + 1].a } else { skip - (count - p.a) })
+    }
+    let w = Walk { num: from, left: skip, steps: 0, set: [0u32; 4], whole: false }
+    for k in 0..WALK_PARTS {
+        let q = parts[k]
+        w.steps += q.steps
+        for i in 0..4 { if q.set[i] != 0 { w.set[i] = q.set[i] } }
+        w.num = q.num
+        w.left = q.left
+        w.whole = q.whole
+        if k + 1 < WALK_PARTS && (!q.whole || q.left != 0 || q.num != ends[k + 1].num) { return walk_notes(notes, from, count, skip) }
+    }
+    w
+}
