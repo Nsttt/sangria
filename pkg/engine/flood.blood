@@ -2,7 +2,7 @@
 namespace engine
 
 /// Packed bytes of content from which this is worth trying.
-const FLOOD_MIN: u64 = 1_500_000
+const FLOOD_MIN: u64 = 3_000_000
 /// Bytes that one worker reads at a time.
 const SLICE: i64 = 16384
 
@@ -118,8 +118,10 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     let _ = codec.inflate(d.data[list[0].0..list[0].0 + list[0].1], 65_536, mut some)
     let guess = Scan.new(plan)
     guess.lead()
+    guess.guessing = true
     guess.feed(some)
-    if guess.bad == 0 { plan.start = guess.s; plan.saved = guess.saved.clone() }
+    if guess.bad != 0 { note("flood: not even the beginning, reason ${guess.bad}"); return false }
+    if guess.calm.try_pop() is .Some(k) { plan.start = k; plan.saved = guess.calm.clone() } else { plan.start = guess.s; plan.saved = guess.saved.clone() }
     let all = Scan.new(plan)
     let rest = Scan.new(plan)
     rest.plan.lead = false
@@ -127,19 +129,22 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     let idx: Vec<u64> = [i for i in 0..list.len()]
     let read = std.tasks.par_map_dynamic(idx, 1) { i =>
         let r = list[i]
-        let (one, _, _) = codec.inflate_rows(data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE }, if i == 0 { all } else { rest })
+        let (one, _, whole) = codec.inflate_rows(data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE }, if i == 0 { all } else { rest })
+        // What a damaged stream still gives is for the ordinary path to say.
+        if !whole && one.bad == 0 { one.bad = 33 }
         one
     }
     for one in move read {
         all.join(move one)
-        if !all.seen { return false }
         // Tokens never span streams.
         all.feed([10])
         if all.bad != 0 { break }
     }
     all.finish()
     if all.bad != 0 { note("flood: gave up, reason ${all.bad}"); return false }
-    c.follow(mut d, p.resources, std.mem.take(mut all.parts), s)
+    if !c.follow(mut d, p.resources, std.mem.take(mut all.parts), s) { note("flood: a film does not fit the state it met"); return false }
+    note("flood: ${all.read} bytes read, ${all.left} left")
+    true
 }
 fn note(s: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write("tmp/why.txt", std.bytes.of_str(s)) }
 

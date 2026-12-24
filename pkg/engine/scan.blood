@@ -171,9 +171,16 @@ struct Scan {
     film: Grid,
     film_on: bool = false,
     tint: u8 = 0,
-    /// Bytes in finished films, and bytes of source drawn in films.
+    /// Bytes in finished films; bytes read, and those left for the ordinary interpreter.
     bytes: u64 = 0,
+    read: u64 = 0,
+    /// For the scan that guesses: how things were after its last `Q`.
+    guessing: bool = false,
+    calm: Vec<Known> = [],
+    left: u64 = 0,
 }
+/// Text for the ordinary interpreter, from which a stretch gives up if that is most of it.
+const LEFT_MAX: u64 = 393_216
 /// Most bytes of films one stretch, and the whole page, may take.
 const FILM_MAX: u64 = 134_217_728
 const FILMS_MAX: u64 = 1_610_612_736
@@ -212,7 +219,7 @@ fn Scan.harden(mut m: Scan) {
     let i = m.saved.len()
     while i > 0 && m.saved[i - 1].mark != GONE { i -= 1; m.saved[i].mark = GONE }
 }
-fn Scan.spill(mut m: Scan) { if m.out.len() > 0 { m.parts.push(.Text(std.mem.take(mut m.out))) } }
+fn Scan.spill(mut m: Scan) { m.left += m.out.len(); if m.out.len() > 0 { m.parts.push(.Text(std.mem.take(mut m.out))) } }
 fn Scan.hard(mut m: Scan, s: [u8]) { m.close_film(); m.harden(); put_op(mut m.out, s) }
 
 fn Scan.close_film(mut m: Scan) {
@@ -284,28 +291,35 @@ fn Scan.run(mut m: Scan, data: [u8]) {
         }
     }
     let used = m.scan(data[from..data.len()], data.len())
+    m.read += data.len()
+    // Mostly things that films cannot take: not worth it.
+    if m.left + m.out.len() > LEFT_MAX && (m.left + m.out.len()) * 2 > m.read { m.bad = 40 }
     if m.bad != 0 { return }
     m.tail.push_bytes(data[from + used..data.len()])
     if m.film.px.len() * 4 + m.web.px.len() * 4 > FILM_MAX || m.bytes > FILMS_MAX { m.bad = 2 }
 }
 
 /// Where to begin in `s`: just after the first operator that ends an object, or, if the start is deep inside a long path,
-/// after a path operator. (0, _) when there is no such place yet.
+/// after a path operator. (0, _) when there is no such place yet. A `Q` close by is better: objects often come with their own
+/// `q cm ... Q`, and the state outside is the one to guess.
 @overflow(wrap)
 fn find_start(s: [u8]) -> (u64, bool) {
     let n = s.len()
     let i: u64 = 0
     let mid: u64 = 0
+    let first: u64 = 0
+    let outside: u64 = 0
     while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
     while i < n {
-        if mid != 0 && i > 1024 { return (mid, true) }
+        if first != 0 && i > first + 2048 { return (first, false) }
+        if first == 0 && mid != 0 && i > 1024 { return (mid, true) }
         let c = s[i]
         let k = CLASS[c.to_u64()]
         if k == 1 { i += 1; continue }
         if k == 4 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
         if k == 2 {
             // The start was inside a string.
-            if c == ')' { mid = 0; i += 1; continue }
+            if c == ')' { mid = 0; first = 0; outside = 0; i += 1; continue }
             if c == '(' { i = skip_group(s, i); continue }
             if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
             if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
@@ -316,17 +330,20 @@ fn find_start(s: [u8]) -> (u64, bool) {
         let w: u32 = 0
         while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { w = (w << 8) | s[i].to_u32(); i += 1 }
         if i >= n { break }
-        if i - a > 2 { continue }
+        if w == 'Q' { outside = i; continue }
+        if outside != 0 { return (outside, false) }
+        if i - a > 2 || first != 0 { continue }
         if w == 'S' || w == 'f' || w == 's' || w == 'B' || w == 'b' || w == 'F' || w == 'n' || w == 0x4554 || w == 0x662a || w == 0x422a || w == 0x622a {
             // A closing parenthesis before any opening one: this was text, not an operator.
             let q = i
             while q < n && q < i + 512 && s[q] != '(' && s[q] != ')' { q += 1 }
             if q < n && s[q] == ')' { i = q + 1; mid = 0; continue }
-            return (i, false)
+            first = i
+            continue
         }
         if mid == 0 && (w == 'l' || w == 'h' || w == 'c' || w == 0x7265) { mid = i }
     }
-    (0, false)
+    (first, false)
 }
 
 /// `d` decimal digits at the bottom of `t`, one per byte.
@@ -702,7 +719,8 @@ fn ink4(c: [f32; 3]) -> simd<f32, 4> { std.simd.f32x4.from_array([c[0], c[1], c[
 @overflow(wrap)
 fn Scan.fill_small(mut m: Scan) -> bool {
     let n = m.n
-    if m.breaks != 1 || n > 62 { return false }
+    // A color that only the ordinary interpreter can work out.
+    if m.breaks != 1 || n > 62 || (!m.s.fill_ok && (m.s.set & S_FILL) != 0) { return false }
     if n < 3 { return true }
     let x0 = m.pts[0]
     let y0 = m.pts[1]
@@ -948,6 +966,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
                 put_op(mut m.soft, src)
             }
             m.s = k
+            if m.guessing { m.calm = m.saved.clone(); m.calm.push(k) }
         },
         .Concat => {
             if have < 6 { return }
@@ -1148,6 +1167,7 @@ fn Scan.show(mut m: Scan, s: [u8], array: bool) {
     let k = m.s
     m.need |= S_TEXT & ~k.set
     m.text_ok = false
+    if !k.fill_ok && (k.set & S_FILL) != 0 { return }
     if (k.set & S_FONT) == 0 && !m.first || k.font == NONE || k.font.to_u64() >= m.plan.fonts.len() || k.mode != 0.0 { return }
     let u = m.tm.then(k.ctm)
     let far = std.f64.abs(k.size) * std.f64.max(1.0, std.f64.abs(k.scale)) * (u.a * u.a + u.b * u.b + u.c * u.c + u.d * u.d).sqrt() * 0.7072
@@ -1250,7 +1270,7 @@ fn Scan.glyph(mut m: Scan, f: u64, k: u64, t: geo.Mat) -> bool {
 fn Scan.end_text(mut m: Scan, s: [u8], i: u64) {
     if !m.text { return }
     m.text = false
-    if !m.text_ok {
+    if !m.text_ok || m.specks.len() > 0 && !m.s.fill_ok && (m.s.set & S_FILL) != 0 {
         m.close_film()
         m.harden()
         m.source(s, i)
@@ -1280,8 +1300,9 @@ fn blank(s: [u8]) -> bool { for c in s { if CLASS[c.to_u64()] != 1 { return fals
 /// Appends the stretch right after this one.
 fn Scan.join(mut m: Scan, move next: Scan) {
     let b = move next
-    if m.bad != 0 || !b.seen { return }
+    if m.bad != 0 { return }
     if b.bad != 0 { m.bad = b.bad; return }
+    if !b.seen { return }
     if !m.seen { m = move b; return }
     if !m.synced {
         // Still looking for a start: what it holds is part of what comes before the next one's.
@@ -1339,6 +1360,8 @@ fn Scan.join(mut m: Scan, move next: Scan) {
     b.saved = std.mem.take(mut m.saved)
     b.under = m.under
     b.bytes += m.bytes
+    b.read += m.read
+    b.left += m.left
     let mine = std.mem.take(mut m.parts)
     let more = std.mem.take(mut b.parts)
     for q in move more { mine.push(move q) }
