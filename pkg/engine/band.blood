@@ -10,6 +10,8 @@ struct Layer {
     base: Vec<f32>,
     alone: Vec<f32>,
     knockout: bool,
+    /// Inside knockout groups: how much of each pixel the group has painted, whatever its opacity.
+    form: Vec<f32> = [],
 }
 fn Layer.clear(box: geo.IRect) -> Layer {
     Layer { box: box, px: Vec.filled(area4(box), 0.0f32), base: [], alone: [], knockout: false }
@@ -23,6 +25,8 @@ pub struct Worker {
     smasks: Vec<ClipEntry>,
     bits: Vec<u64>,
     ticks: u64 = 0,
+    fs: Vec<f32> = [],
+    op: Vec<f32> = [],
 }
 pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast.Mask.new(), rows: [], smasks: [], bits: [] } }
 
@@ -115,7 +119,8 @@ fn texel(t: Texture, u: i64, v: i64, w: i64, h: i64) -> simd<f32, 4> {
 }
 
 /// Composites the coverage in `m` (already clipped) with the item's paint.
-fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32>) {
+fn paint(book: Book, it: Item, m: rast.Mask, form: rast.Mask, mut layer: Layer, mut rows: Vec<f32>, mut fs: Vec<f32>, mut op: Vec<f32>) {
+    let slow = careful(layer)
     let b = m.box
     if b.is_empty() { return }
     let w = b.w().to_u64()
@@ -126,7 +131,7 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
             .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
         }
         if rows.len() < area4(b) { return }
-    } else if layer.knockout {
+    } else if slow {
         rows.clear()
         for _ in 0..area4(b) / 4 { rows.push(it.rgb[0]); rows.push(it.rgb[1]); rows.push(it.rgb[2]); rows.push(1.0) }
     }
@@ -134,9 +139,13 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
         let r = (y - b.y0).to_u64() * w
         let cov = m.data.view_of()[r..r + w]
         let at = row_at(layer.box, b.x0, y) * 4
-        if layer.knockout {
-            row_knock(mut layer.px.items.slice_mut(at, at + w * 4), rows.view_of()[r * 4..(r + w) * 4], cov, it.alpha)
-        } else if it.source == NONE {
+        if slow {
+            let src = rows.view_of()[r * 4..(r + w) * 4]
+            shape_rows(src, form.data.view_of()[r..r + w], cov, it.alpha, [], mut fs, mut op)
+            if !layer.form.is_empty() { add_form(mut layer.form.items.slice_mut(at / 4, at / 4 + w), fs) }
+            if layer.knockout { row_knock(mut layer, at, src, fs, op, it.blend); continue }
+        }
+        if it.source == NONE {
             row_solid(mut layer.px.items.slice_mut(at, at + w * 4), cov, it.rgb, it.alpha, it.blend)
             if !layer.alone.is_empty() { row_solid(mut layer.alone.items.slice_mut(at, at + w * 4), cov, it.rgb, it.alpha, .Normal) }
         } else {
@@ -232,9 +241,10 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
                 else if it.shape != NONE {
                     rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
                 } else { solid_mask(box, mut m) }
+                let form = if careful(layers[top]) { shape_of(it, stack, m) } else { rast.Mask.new() }
                 limit(book, it, stack, band, mut m, mut w)
                 let rows = std.mem.take(mut w.rows)
-                paint(book, it, m, mut layers[top], mut rows)
+                paint(book, it, m, form, mut layers[top], mut rows, mut w.fs, mut w.op)
                 w.rows = move rows
                 w.mask = move m
             },
@@ -242,7 +252,19 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
                 if box.is_empty() { skip = it.mate.to_u64() + 1; continue }
                 let l = Layer.clear(box)
                 l.knockout = it.knockout
-                if !it.isolated {
+                if careful(layers[top]) { l.form = Vec.filled(l.px.len() / 4, 0.0f32) }
+                // In a knockout group everything starts from the group's own backdrop, which is nothing if it is isolated.
+                if !it.isolated && layers[top].knockout {
+                    if !layers[top].base.is_empty() {
+                        for y in box.y0..box.y1 {
+                            let s = row_at(layers[top].box, box.x0, y) * 4
+                            let d = row_at(box, box.x0, y) * 4
+                            for x in 0..box.w().to_u64() * 4 { l.px[d + x] = layers[top].base[s + x] }
+                        }
+                        l.base = l.px.clone()
+                        l.alone = Vec.filled(l.px.len(), 0.0f32)
+                    }
+                } else if !it.isolated {
                     for y in box.y0..box.y1 {
                         let s = row_at(layers[top].box, box.x0, y) * 4
                         let d = row_at(box, box.x0, y) * 4
@@ -268,6 +290,8 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
                 if push.clip == NONE || clip_mask(book, push.clip, i.to_i64(), band, mut stack, mut w.scratch) {
                     let m = std.mem.replace(mut w.mask, rast.Mask.new())
                     solid_mask(l.box, mut m)
+                    let slow = careful(layers[top - 1])
+                    let form = if slow { shape_of(push, stack, m) } else { rast.Mask.new() }
                     limit(book, push, stack, band, mut m, mut w)
                     let b = m.box
                     let wd = b.w().to_u64()
@@ -277,7 +301,11 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
                         let s = row_at(l.box, b.x0, y) * 4
                         let d = row_at(layers[top - 1].box, b.x0, y) * 4
                         let src = l.px.view_of()[s..s + wd * 4]
-                        if layers[top - 1].knockout { row_knock(mut layers[top - 1].px.items.slice_mut(d, d + wd * 4), src, cov, push.alpha) }
+                        if slow {
+                            shape_rows(src, form.data.view_of()[r..r + wd], cov, push.alpha, l.form.view_of()[s / 4..s / 4 + wd], mut w.fs, mut w.op)
+                            if !layers[top - 1].form.is_empty() { add_form(mut layers[top - 1].form.items.slice_mut(d / 4, d / 4 + wd), w.fs) }
+                        }
+                        if layers[top - 1].knockout { row_knock(mut layers[top - 1], d, src, w.fs, w.op, push.blend); continue }
                         else { row_source(mut layers[top - 1].px.items.slice_mut(d, d + wd * 4), src, cov, push.alpha, push.blend) }
                         if !layers[top - 1].alone.is_empty() { row_source(mut layers[top - 1].alone.items.slice_mut(d, d + wd * 4), src, cov, push.alpha, .Normal) }
                     }

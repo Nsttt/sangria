@@ -66,6 +66,8 @@ pub struct Ctx {
     /// Matrix patterns are relative to: the one of the page, form or cell being run.
     base: geo.Mat,
     blended: bool = false,
+    /// Directly inside a knockout group.
+    knock: bool = false,
     hidden: u32 = 0,
     /// Glyph procedures that only give a shape (d1) keep the caller's color.
     locked: bool = false,
@@ -238,6 +240,8 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
     if k == NONE {
         let saved = std.mem.take(mut c.items)
         let blended = c.blended
+        let knock = c.knock
+        c.knock = false
         let box = geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() }
         let q = State { ctm: to_cell, clip_box: box }
         // A cell bigger than its step spills over its neighbours.
@@ -252,6 +256,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         let sc = c.seal(move saved)
         c.size = size
         c.blended = blended
+        c.knock = knock
         px = rasterize_rgba(c.book, sc, tw, th)
         if tiny { px = mean(px) }
     } else if c.book.sources[k.to_u64()] is .Texture(t) { px = t.px.clone() }
@@ -308,8 +313,9 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
 // ---- transparency groups ----
 
 fn Ctx.open_group(mut c: Ctx, s: State, isolated: bool, knockout: bool, alpha: f32, box: geo.IRect) -> u32 {
-    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended })
+    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended, smooth: c.knock })
     c.blended = false
+    c.knock = knockout
     (c.items.len() - 1).to_u32()
 }
 fn Ctx.close_group(mut c: Ctx, at: u32) {
@@ -319,9 +325,13 @@ fn Ctx.close_group(mut c: Ctx, at: u32) {
     // What blends inside an isolated group stays inside; without isolation it has seen the backdrop.
     c.blended = p.even_odd || !(p.blend is .Normal) || (inner && !p.isolated)
     p.even_odd = false
+    // In a knockout group what the inner group paints counts as one object.
+    let one = p.smooth
+    c.knock = one
+    p.smooth = true
     if c.items.len() - 1 == k || p.box.is_empty() { c.items.truncate(k); return }
     // Nothing the group does can be told from painting straight onto the page.
-    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !(inner && p.isolated) {
+    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !one && !(inner && p.isolated) {
         c.items[k].op = .Skip
         if inner { c.blended = true }
         return
@@ -400,10 +410,13 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     let saved = std.mem.take(mut c.items)
     let blended = c.blended
     let hidden = c.hidden
+    let knock = c.knock
     c.hidden = 0
+    c.knock = false
     let q = State { ctm: s.ctm, clip_box: page_box(s) }
     c.form(mut d, res, g, q, depth + 1, true)
     c.hidden = hidden
+    c.knock = knock
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
     let sc = c.seal(move saved)
@@ -444,7 +457,7 @@ fn inherited(s: State, c: Ctx) -> u64 {
 fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, isolated: bool, depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
     let id = ref_key(f)
     let use_ = c.forms.get_cloned(id) ?? FormUse {}
-    if id == 0 || use_.uses < TILE_USES || !(use_.pure || isolated) || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) { return false }
+    if id == 0 || c.knock || use_.uses < TILE_USES || !(use_.pure || isolated) || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) { return false }
     let bb = numbers(mut d, f, "BBox")
     if bb.len() < 4 { return false }
     let r = rect_of(bb)

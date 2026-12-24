@@ -143,20 +143,6 @@ pub fn row_source(mut dst: [f32], src: [f32], cov: [u8], alpha: f32, m: Blend) {
     }
 }
 
-/// Knockout row: the source replaces what the group painted before, in proportion to its shape.
-@overflow(wrap)
-pub fn row_knock(mut dst: [f32], src: [f32], cov: [u8], alpha: f32) {
-    let n = std.num.min(std.num.min(dst.len(), src.len()) / 4, cov.len())
-    for i in 0..n {
-        let c = cov[i].to_f32() / 255.0f32
-        if c > 0.0 {
-            let s = std.simd.f32x4.load_slice(src, i * 4) * std.simd.f32x4.splat(alpha)
-            let d = std.simd.f32x4.load_slice(dst, i * 4)
-            std.simd.f32x4.store_slice(d + (s - d) * std.simd.f32x4.splat(c), mut dst, i * 4)
-        }
-    }
-}
-
 /// Float RGBA (over white) to RGB bytes, rounding to nearest.
 @overflow(wrap)
 pub fn row_rgb8(src: [f32], mut dst: [u8]) {
