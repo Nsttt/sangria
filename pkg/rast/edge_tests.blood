@@ -166,6 +166,31 @@ test "odd, empty and broken dash arrays" {
     assert back.at(12, 50) == 0 && back.at(16, 50) == 255 && back.at(26, 50) == 0
 }
 
+fn stroke_area(p: geo.Path, st: Stroke) -> f64 { total(mask_of(stroke(p, st, geo.Mat.identity(), 0.02, 0.0), .NonZero, ALL).data) }
+
+test "a pattern that starts with a dash of no length starts with a dot" {
+    let round = std.f64.PI * 25.0
+    // The line is shorter than the gap, so that dot is all there is.
+    let short = segment(30.0, 50.0, 45.0, 50.0)
+    for cap in [Cap.Butt, Cap.Round, Cap.Square] {
+        let want = if cap == .Butt { 0.0 } else if cap == .Round { round } else { 100.0 }
+        assert close(stroke_area(short, Stroke { width: 10.0, cap, dash: [0.0, 20.0] }), want, 0.2)
+        // The same place of the pattern, reached with a phase: a whole period, and the start of a later dash.
+        assert close(stroke_area(short, Stroke { width: 10.0, cap, dash: [0.0, 20.0], phase: 40.0 }), want, 0.2)
+        assert close(stroke_area(short, Stroke { width: 10.0, cap, dash: [5.0, 3.0, 0.0, 20.0], phase: 8.0 }), want, 0.2)
+        // Just past it there is only gap.
+        assert close(stroke_area(short, Stroke { width: 10.0, cap, dash: [0.0, 20.0], phase: 0.5 }), 0.0, 0.0)
+    }
+    // Every subpath starts the pattern again, and a closed one has one dot at its start, not two.
+    let two = segment(20.0, 20.0, 30.0, 20.0)
+    two.move_to(20.0, 60.0)
+    two.line_to(70.0, 60.0)
+    assert close(stroke_area(two, Stroke { width: 10.0, cap: .Round, dash: [0.0, 20.0] }), 4.0 * round, 0.6)
+    let ring = geo.Path.new()
+    ring.rect(20.0, 20.0, 40.0, 40.0)
+    assert close(stroke_area(ring, Stroke { width: 10.0, cap: .Round, dash: [0.0, 40.0] }), 4.0 * round, 0.6)
+}
+
 test "a dashed line far longer than the page only cuts what shows" {
     let line = segment(-1.0e9, 50.5, 1.0e9, 50.5)
     let st = Stroke { dash: [3.0, 5.0], phase: 1.0 }

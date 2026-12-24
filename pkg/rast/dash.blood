@@ -43,6 +43,8 @@ fn Dash.new(s: Stroke, pen: Pen, m: geo.Mat) -> Dash {
     if !(phase >= 0.0 && phase < sum) { phase = 0.0 }
     let i: u64 = 0
     while i + 1 < d.parts.len() && phase >= d.parts[i] {
+        // A dash of no length right at the start is a dot to draw, not a part already behind.
+        if phase == 0.0 && i % 2 == 0 { break }
         phase -= d.parts[i]
         i += 1
     }
