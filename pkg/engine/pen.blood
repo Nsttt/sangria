@@ -113,3 +113,29 @@ fn endless(p: geo.Path, m: geo.Mat) -> bool {
     let .Some(b) = p.bounds(m) else { return false }
     !(std.f64.abs(b.x0) + std.f64.abs(b.x1) + std.f64.abs(b.y0) + std.f64.abs(b.y1) < 1.0e7)
 }
+
+/// The path without the subpaths that go nowhere: under square caps those paint nothing (ISO 32000-1, 8.5.3.2).
+fn drop_points(move p: geo.Path) -> geo.Path {
+    let any = false
+    let out = geo.Path.new()
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < p.ops.len() {
+        // One subpath: from here to the next `m`.
+        let e = i + 1
+        while e < p.ops.len() && p.ops[e] != geo.MOVE { e += 1 }
+        let n: u64 = 0
+        for j in i..e { n += if p.ops[j] == geo.CUBIC { 6 } else if p.ops[j] == geo.CLOSE { 0 } else { 2 } }
+        if k + n > p.pts.len() { break }
+        let moves = false
+        let j = k + 2
+        while j + 1 < k + n { if p.pts[j] != p.pts[k] || p.pts[j + 1] != p.pts[k + 1] { moves = true; break }; j += 2 }
+        if moves {
+            for q in i..e { out.ops.push(p.ops[q]) }
+            for q in k..k + n { out.pts.push(p.pts[q]) }
+        } else { any = true }
+        i = e
+        k += n
+    }
+    if any { out } else { p }
+}

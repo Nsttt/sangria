@@ -518,7 +518,8 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let opaque = outer.fill_alpha >= 1.0 && (outer.blend is .Normal) && outer.smask == NONE
     let alone = d.name(gs) == "Transparency"
     let isolated = alone && flag_of(mut d, gk, "I", false)
-    if !bare && c.hidden == 0 && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
+    let knock = alone && flag_of(mut d, gk, "K", false)
+    if !bare && c.hidden == 0 && !knock && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
     let before = c.items.len()
     let blended = c.blended
@@ -536,8 +537,11 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         let box = s.clip_box
         if bb.len() >= 4 { box = box.meet(rect_of(bb).transform(s.ctm).cover()) }
         if box.is_empty() { return }
-        at = c.open_group(outer, flag_of(mut d, grp, "I", false), flag_of(mut d, grp, "K", false), outer.fill_alpha, box)
-        s.clip = NONE
+        // A group that may turn out to be no more than its objects painted straight on the page leaves the clip to them.
+        let plain = opaque && !knock && !c.knock
+        let o = outer.clone()
+        if plain { o.clip = NONE } else { s.clip = NONE }
+        at = c.open_group(o, isolated, knock, outer.fill_alpha, box)
         s.fill_alpha = 1.0
         s.line_alpha = 1.0
         s.blend = .Normal
@@ -750,6 +754,7 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
 
 fn Ctx.stroke_path(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move p: geo.Path, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     let pen: Option<rast.Stroke> = .Some(rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: c.dash_of(s), phase: s.phase })
+    if s.cap is .Square { p = drop_points(move p); if p.is_empty() { return } }
     let b = reach(p, s.ctm, pen)
     c.paint_shape(mut d, res, s, Pending { at: 0, path: move p, m: s.ctm, view: roomy(s.clip_box), pen: move pen }, b, false, s.line, s.line_alpha, depth)
 }
