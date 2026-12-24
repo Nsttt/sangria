@@ -158,6 +158,7 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
         .Fax(p) => {
             let q = p
             if q.rows == 0 { q.rows = h.to_i64() }
+            if q.columns > MAX_PIXELS.to_i64() { return .None }
             let _ = codec.ccitt(src.data, q, (w + 7) / 8 * h + 65536, mut out.data)
             if q.columns.to_u64() != w && q.columns > 0 {
                 // Rows are as wide as the fax says; keep the left part.

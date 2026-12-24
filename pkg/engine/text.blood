@@ -141,6 +141,8 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
         for c in 0..256u64 { if names[c].is_empty() { names[c] = font.encoding_name(.Standard, c.to_u8()) } }
     }
     f.face = move real
+    // One of the 14 standard fonts is itself, not a stand-in to be fitted into the widths of another.
+    let own = font.standard_width(name, "space") is .Some(_)
     let lacks = false
     if f.face is .Some(face) {
         let g = face.simple_gids(how)
@@ -148,7 +150,7 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
             f.gids[c] = if g[c] == 0 { MISSING } else { g[c] }
             let a = if g[c] == 0 { 0.0 } else { face.advance(g[c]) ?? 0.0 }
             if !given { f.widths[c] = (font.standard_width(name, if names[c].is_empty() || names[c] == ".notdef" { "space" } else { names[c] }) ?? a * 1000.0) / 1000.0 }
-            else if a > 0.0 && f.widths[c] > 0.0 && f.widths[c] < a * 0.98 { f.squeeze[c] = f.widths[c] / a }
+            else if a > 0.0 && f.widths[c] > 0.0 && f.widths[c] < a * 0.98 && !own { f.squeeze[c] = f.widths[c] / a }
             if g[c] == 0 && !names[c].is_empty() && names[c] != "space" && names[c] != ".notdef" && font.name_to_unicode(names[c]) is .Some(_) { lacks = true }
         }
     }
