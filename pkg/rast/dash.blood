@@ -20,6 +20,9 @@ const MANY_DASHES: f64 = 1.0e6
 /// Dashes cut before giving up and drawing the rest solid, a guard against hostile files.
 const MAX_DASHES: u64 = 8_000_000
 
+/// Lines of more periods than this are not measured from their start, as there would be few digits left for the dashes.
+const FAR_AWAY: f64 = 4.0e12
+
 /// Reads a dash array. Arrays that ISO 32000 does not allow (negative numbers, all zeros) mean a solid line.
 fn Dash.new(s: Stroke, pen: Pen, m: geo.Mat) -> Dash {
     let d = Dash {}
@@ -173,6 +176,21 @@ fn Stroker.dashes(mut t: Stroker, closed: bool, d: Dash) {
             left = d.parts[k]
             inked = k % 2 == 0
             let goal = if x < from { from } else if x > to { len } else { x }
+            if x < from && len > d.period * FAR_AWAY {
+                // From so far away a dash is lost in rounding: go on from a point beside the page.
+                let ahead = x + (std.f64.floor((from - x - len * 1.0e-15) / d.period) - 1.0) * d.period
+                if ahead > x {
+                    f = ahead / len
+                    a = Node { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, smooth: false }
+                    if inked { cur.push(a) }
+                    len = t.pen.length(b.x - a.x, b.y - a.y)
+                    x = 0.0
+                    from = std.f64.max(from - ahead, 0.0)
+                    to = std.f64.max(to - ahead, 0.0)
+                    cuts += 1
+                    continue
+                }
+            }
             let skip = std.f64.floor((goal - x) / d.period) - 1.0
             if skip > 0.0 {
                 x += skip * d.period

@@ -191,6 +191,23 @@ test "a pattern that starts with a dash of no length starts with a dot" {
     assert close(stroke_area(ring, Stroke { width: 10.0, cap: .Round, dash: [0.0, 40.0] }), 4.0 * round, 0.6)
 }
 
+test "a dashed line so long that its dashes are lost in rounding still shows them" {
+    // At 1e16 numbers are 2 apart, so where the pattern starts is anyone's guess, but not how much of it is ink.
+    for far in [1.0e13f64, 1.0e15, 1.0e16, 1.0e18] {
+        for on in [0.5f64, 3.0] {
+            let off = if on < 1.0 { 0.5 } else { 5.0 }
+            for back in [false, true] {
+                let line = if back { segment(far, 50.0, -far, 50.0) } else { segment(-far, 50.0, far, 50.0) }
+                let area = stroke_area(line, Stroke { width: 2.0, dash: [on, off] })
+                assert close(area, 200.0 * on / (on + off), 5.0)
+            }
+        }
+    }
+    // One end on the page: the pattern starts there, exactly.
+    let half = stroke_area(segment(20.0, 50.0, 1.0e16, 50.0), Stroke { width: 2.0, dash: [10.0, 30.0] })
+    assert close(half, 40.0, 0.1)
+}
+
 test "a dashed line far longer than the page only cuts what shows" {
     let line = segment(-1.0e9, 50.5, 1.0e9, 50.5)
     let st = Stroke { dash: [3.0, 5.0], phase: 1.0 }
