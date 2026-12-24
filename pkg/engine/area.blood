@@ -9,7 +9,7 @@ namespace engine
 /// Page pixels as intervals of samples. Column `i` takes the samples from `xs[i]` to `xs[i + 1]`, in units of
 /// `1 / 2^bits`; rows go by `ys`. `swap`: the rows of the image are columns of the page. `flip_x`, `flip_y`: the page
 /// runs against the columns, or the rows, of the image.
-struct Grid { xs: Vec<u64>, ys: Vec<u64>, bits: u32, swap: bool, flip_x: bool, flip_y: bool, w: u64, h: u64 }
+struct Grid { xs: Vec<u64>, ys: Vec<u64>, bits: u32, swap: bool, flip_x: bool, flip_y: bool, w: u64, h: u64, out_w: u64, out_h: u64 }
 
 /// Most page pixels in one exact picture, and samples in one: past these the ordinary way copes better.
 const AREA_CELLS: u64 = 1 << 22
@@ -50,7 +50,14 @@ fn grid_of(at: Place, w: u64, h: u64, rw: f64, rh: f64) -> Option<Grid> {
     let (y0, y1) = if straight { (b.y0, b.y1) } else { (b.x0, b.x1) }
     // A row of one pixel, 255 times the samples in it, has to fit 32 bits.
     let bits: u32 = if w.to_f64() / std.f64.abs(kx) < 4000.0 { 12 } else { 4 }
-    .Some(Grid { xs: cuts(ox, kx, rw, w, x0, x1, bits), ys: cuts(oy, ky, rh, h, y0, y1, bits), bits: bits, swap: turned, flip_x: kx < 0.0, flip_y: ky < 0.0, w: w, h: h })
+    .Some(Grid { xs: cuts(ox, kx, rw, w, x0, x1, bits), ys: cuts(oy, ky, rh, h, y0, y1, bits), bits: bits, swap: turned, flip_x: kx < 0.0, flip_y: ky < 0.0, w: w, h: h, out_w: nx, out_h: ny })
+}
+
+/// The same for `tw` x `th` blocks of whole samples, spread evenly.
+fn even_grid(w: u64, h: u64, tw: u64, th: u64) -> Option<Grid> {
+    if w == 0 || h == 0 || tw == 0 || th == 0 || tw > w || th > h || w > AREA_SPAN || h > AREA_SPAN || tw > AREA_CELLS * 4 / th { return .None }
+    let bits: u32 = if w / tw < 4000 { 12 } else { 4 }
+    .Some(Grid { xs: [(i * w / tw) << bits for i in 0..tw + 1], ys: [(i * h / th) << bits for i in 0..th + 1], bits: bits, swap: false, flip_x: false, flip_y: false, w: w, h: h, out_w: tw, out_h: th })
 }
 
 /// What a row of samples is: one bit each, `n` bytes each, or something that has to be turned into RGB bytes first.
@@ -254,13 +261,13 @@ fn line_rgb(d: [u8], xs: [u64], bits: u32, mut out: [u32]) {
 /// The averages as 0..1, `n` per page pixel, in the order of the page. `levels` holds what 0 and 1 stand for, two
 /// numbers per component. A page pixel that no sample reaches takes the value next to it.
 @overflow(wrap)
-fn Area.means(s: Area, g: Grid, levels: [f64], box: geo.IRect) -> Vec<f32> needs { std.tasks.Tasks } {
-    let w = box.w().to_u64()
+fn Area.means(s: Area, g: Grid, levels: [f64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let w = g.out_w
     let n = s.n
     let cols = s.xs.len() - 1
     let rows = s.ys.len() - 1
     let full = if s.form is .Bits { 1.0 } else { 255.0 }
-    let out: Vec<f32> = Vec.filled(w * box.h().to_u64() * n, 0.0f32)
+    let out: Vec<f32> = Vec.filled(w * g.out_h * n, 0.0f32)
     if s.sums.is_empty() { return out }
     let have = s.sums.len() / (cols * n)
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * n) { y, mut line =>
@@ -320,10 +327,10 @@ const STREAM_MIN: u64 = 4_000_000
 
 /// The averages of an image still in the file, decoded without ever holding it. For anything out of the ordinary, None.
 /// `kind`: 0 the colors, 1 an opacity plane, 2 a stencil's opacity.
-fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, at: Place, kind: u32) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
+fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, g: Grid, kind: u32) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
     if !(o is .Stream(_)) { return .None }
-    let w = std.num.clamp(image_int(mut d, o, "Width", "W", 0), 0, AREA_SPAN.to_i64()).to_u64()
-    let h = std.num.clamp(image_int(mut d, o, "Height", "H", 0), 0, AREA_SPAN.to_i64()).to_u64()
+    let w = g.w
+    let h = g.h
     if w * h < STREAM_MIN { return .None }
     let (from, len, plain) = d.stream_raw(o)
     if !plain { return .None }
@@ -332,7 +339,6 @@ fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, at: Place, kind: u32) -
     // Colors that count as holes have to be told apart one by one.
     let key = d.get(o, "Mask")
     if kind == 0 && key is .Arr(_) { return .None }
-    let .Some(g) = grid_of(at, w, h, w.to_f64(), h.to_f64()) else { return .None }
     let space: color.Space = .Gray
     if kind != 2 {
         let cs = image_key(mut d, o, "ColorSpace", "CS")
@@ -386,7 +392,7 @@ fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, at: Place, kind: u32) -
     let (a, seen, _) = codec.inflate_rows(d.data[from..from + len], plan, Area.of(g, move form, n))
     let all = move a
     if seen < plan.rows { all.rows(seen, plan.rows, Vec.filled(stride, pad)) }
-    let v = all.means(g, lo_hi, at.box)
+    let v = all.means(g, lo_hi)
     if after is .Some(s) {
         let rgb: Vec<f32> = []
         s.rgb_many(v, v.len() / n, mut rgb)
@@ -405,7 +411,7 @@ fn area_memory(mut d: cos.Doc, o: cos.Obj, mut s: Samples, at: Place, kind: u32)
     if kind == 2 {
         let flip = decode.len() >= 2 && decode[0] > decode[1]
         let a = area_rows(Area.of(g, .Bits, 1), g, s.data, (s.w + 7) / 8, if flip { 0 } else { 255 })
-        return .Some(a.means(g, if flip { [0.0, 1.0] } else { [1.0, 0.0] }, at.box))
+        return .Some(a.means(g, if flip { [0.0, 1.0] } else { [1.0, 0.0] }))
     }
     let key = d.get(o, "Mask")
     if kind == 0 && key is .Arr(_) { return .None }
@@ -414,16 +420,16 @@ fn area_memory(mut d: cos.Doc, o: cos.Obj, mut s: Samples, at: Place, kind: u32)
     let lo_hi: Vec<f64> = []
     for i in 0..n * 2 { lo_hi.push(if decode.len() >= n * 2 { std.f64.clamp(decode[i], 0.0, 1.0) } else { (i % 2).to_f64() }) }
     let stride = (s.w * n * s.bpc + 7) / 8
-    if space is .Gray && s.bpc == 1 { return .Some(area_rows(Area.of(g, .Bits, 1), g, s.data, stride, if lo_hi[0] > lo_hi[1] { 255 } else { 0 }).means(g, lo_hi, at.box)) }
-    if s.bpc == 8 && ((space is .Gray && n == 1) || (space is .Rgb && n == 3)) { return .Some(area_rows(Area.of(g, .Bytes, n), g, s.data, stride, 0).means(g, lo_hi, at.box)) }
+    if space is .Gray && s.bpc == 1 { return .Some(area_rows(Area.of(g, .Bits, 1), g, s.data, stride, if lo_hi[0] > lo_hi[1] { 255 } else { 0 }).means(g, lo_hi)) }
+    if s.bpc == 8 && ((space is .Gray && n == 1) || (space is .Rgb && n == 3)) { return .Some(area_rows(Area.of(g, .Bytes, n), g, s.data, stride, 0).means(g, lo_hi)) }
     let w = s.w
     if kind == 1 {
         let v = to_plane(mut d, o, std.mem.replace(mut s, no_samples()), false)
-        return .Some(area_rows(Area.of(g, .Bytes, 1), g, v, w, 0).means(g, [0.0, 1.0], at.box))
+        return .Some(area_rows(Area.of(g, .Bytes, 1), g, v, w, 0).means(g, [0.0, 1.0]))
     }
     let p = to_pixels(mut d, o, std.mem.replace(mut s, no_samples()))
     let k: u64 = if p.gray { 1 } else { 3 }
-    .Some(area_rows(Area.of(g, .Bytes, k), g, p.rgb, w * k, 0).means(g, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], at.box))
+    .Some(area_rows(Area.of(g, .Bytes, k), g, p.rgb, w * k, 0).means(g, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0]))
 }
 fn no_samples() -> Samples { Samples { w: 0, h: 0, comps: 1, bpc: 8, data: [], space: .None, alpha: [], rw: 0.0, rh: 0.0 } }
 
@@ -456,11 +462,7 @@ fn area_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: Option<cos.De
     let mask = if stencil { cos.Obj.Null } else if sm is .Stream(_) { sm } else if mk is .Stream(_) { mk } else { cos.Obj.Null }
     if mask is .Stream(_) && !numbers(mut d, mask, "Matte").is_empty() { return .None }
     let .Some(v) = area_plane(mut d, res, o, move src, at, if stencil { 2 } else { 0 }, dw, dh) else { return .None }
-    if stencil {
-        let px: Vec<f32> = Vec.with_capacity(count * 4)
-        for k in v { px.push(k * ink[0]); px.push(k * ink[1]); px.push(k * ink[2]); px.push(k) }
-        return .Some(move px)
-    }
+    if stencil { return .Some(inked(v, ink)) }
     let a: Vec<f32> = []
     if mask is .Stream(_) {
         // A /Mask that does not say it is a stencil is an opacity plane, which is how it is meant.
@@ -473,11 +475,32 @@ fn area_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: Option<cos.De
 fn area_plane(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: Option<cos.Decoded>, at: Place, kind: u32, dw: f64, dh: f64) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
     let w = std.num.max(1, image_int(mut d, o, "Width", "W", 0)).to_u64()
     let h = std.num.max(1, image_int(mut d, o, "Height", "H", 0)).to_u64()
-    if grid_of(at, w, h, w.to_f64(), h.to_f64()) is .None { return .None }
-    if src is .None { if area_stream(mut d, res, o, at, kind) is .Some(v) { return .Some(v.clone()) } }
+    let .Some(g) = grid_of(at, w, h, w.to_f64(), h.to_f64()) else { return .None }
+    if src is .None { if area_stream(mut d, res, o, g, kind) is .Some(v) { return .Some(v.clone()) } }
     let q = match move src { .Some(x) => move x, .None => image_data(mut d, o) }
     let .Some(s) = samples(mut d, res, o, move q, kind == 2, std.num.min(block(w, dw), block(h, dh))) else { return .None }
     area_memory(mut d, o, mut s, at, kind)
+}
+/// Big images that go the ordinary way, turned ones above all, in blocks for about `dw` x `dh` pixels and straight from the
+/// file. None for the rest, and for those with masks.
+fn area_blocks(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, dw: f64, dh: f64, ink: [f32; 3], stencil: bool) -> Option<Raster> needs { std.tasks.Tasks } {
+    let sm = d.get(o, "SMask")
+    let mk = d.get(o, "Mask")
+    if !stencil && (!(sm is .Null) || !(mk is .Null) || int_of(mut d, o, "SMaskInData", 0) != 0) { return .None }
+    let w = std.num.clamp(image_int(mut d, o, "Width", "W", 0), 1, AREA_SPAN.to_i64() + 1).to_u64()
+    let h = std.num.clamp(image_int(mut d, o, "Height", "H", 0), 1, AREA_SPAN.to_i64() + 1).to_u64()
+    if w * h < STREAM_MIN { return .None }
+    let .Some(g) = even_grid(w, h, std.num.max(1, w / block(w, dw)), std.num.max(1, h / block(h, dh))) else { return .None }
+    let .Some(v) = area_stream(mut d, res, o, g, if stencil { 2 } else { 0 }) else { return .None }
+    let iv = image_key(mut d, o, "Interpolate", "I")
+    let count = g.out_w * g.out_h
+    let ratio = std.f64.max(g.out_w.to_f64() / std.f64.max(1.0, dw), g.out_h.to_f64() / std.f64.max(1.0, dh))
+    .Some(Raster { w: g.out_w, h: g.out_h, px: if stencil { inked(v, ink) } else { texels_of(v, [], count) }, smooth: iv is .Bool(true), ratio: ratio })
+}
+fn inked(v: [f32], ink: [f32; 3]) -> Vec<f32> {
+    let px: Vec<f32> = Vec.with_capacity(v.len() * 4)
+    for k in v { px.push(k * ink[0]); px.push(k * ink[1]); px.push(k * ink[2]); px.push(k) }
+    px
 }
 /// An image says how big it is, so its own size is the limit, however well it packs.
 fn image_data(mut d: cos.Doc, o: cos.Obj) -> cos.Decoded needs { std.tasks.Tasks } {

@@ -587,8 +587,9 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     if at == NONE { source = c.exact_image(mut d, res, o, data, m, box, ink, id) }
     if source == NONE {
     if at == NONE {
-        let src = if data is .Some(x) { x.clone() } else { image_data(mut d, o) }
-        let .Some(r) = load_raster(mut d, res, o, move src, dw, dh, ink) else { return }
+        let big: Option<Raster> = if data is .None { area_blocks(mut d, res, o, dw, dh, ink, stencil) } else { .None }
+        let done = if big is .Some(_) { move big } else { load_raster(mut d, res, o, if data is .Some(x) { x.clone() } else { image_data(mut d, o) }, dw, dh, ink) }
+        let .Some(r) = move done else { return }
         c.book.sources.push(.Texture(Texture { w: r.w.to_u32(), h: r.h.to_u32(), px: std.mem.take(mut r.px), inv: geo.Mat.identity(), bilinear: r.smooth }))
         at = (c.book.sources.len() - 1).to_u32()
         if id != 0 { c.rasters.insert(key, at) }
