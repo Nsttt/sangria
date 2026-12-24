@@ -16,6 +16,8 @@ struct Grid {
     /// For every tile of the page, 0 or one more than its place in `px`.
     index: Vec<u32>,
     px: Vec<f32>,
+    /// Largest value of each tile, once measured.
+    peaks: Vec<f32> = [],
     /// A clear tile.
     clear: Vec<f32> = [],
     /// Tiles touched, as a box.
@@ -203,25 +205,36 @@ fn Grid.run_length(mut g: Grid, ax_: f64, ay_: f64, bx_: f64, by_: f64, w: f64, 
 /// The films of a painted path that grew over several stretches of content, and the width of its line in pixels.
 struct Web { parts: Vec<Grid>, width: f32 }
 
-/// Largest value anywhere in the sum of `parts`.
+/// Notes down the largest value of each tile.
 @overflow(wrap)
-fn thickest(parts: Vec<Grid>) -> f32 {
-    let most: f32 = 0.0
-    if parts.is_empty() { return most }
-    let n = parts[0].index.len()
-    let sum: [f32; 256] = [0.0f32; 256]
-    for k in 0..n {
-        let many: u64 = 0
-        for g in parts {
-            let t = if k < g.index.len() { g.index[k].to_u64() } else { 0u64 }
-            if t == 0 { continue }
-            let v = g.px.view_of()[(t - 1) * 256..t * 256]
-            if many == 0 { for i in 0..256u64 { sum[i] = v[i] } } else { for i in 0..256u64 { sum[i] += v[i] } }
-            many += 1
-        }
-        if many > 0 { for v in sum { most = std.f32.max(most, v) } }
+fn Grid.measure(mut g: Grid) {
+    g.peaks.clear()
+    for t in 0..g.px.len() / 256 {
+        let v = g.px.view_of()[t * 256..t * 256 + 256]
+        let most = std.simd.f32x4.splat(0.0)
+        for i in 0..64u64 { most = std.simd.f32x4.max(most, std.simd.f32x4.load_slice(v, i * 4)) }
+        g.peaks.push(std.simd.f32x4.reduce_max(most))
     }
-    most
+}
+
+/// Is the sum of `parts`, all of them measured, `most` or less everywhere?
+@overflow(wrap)
+fn thin_enough(parts: Vec<Grid>, most: f32) -> bool {
+    if parts.is_empty() { return true }
+    let n = parts[0].index.len()
+    let peak: Vec<f32> = Vec.filled(n, 0.0f32)
+    for g in parts { for k in 0..std.num.min(n, g.index.len()) { let t = g.index[k].to_u64(); if t != 0 { peak[k] += g.peaks[t - 1] } } }
+    for k in 0..n {
+        if peak[k] <= most { continue }
+        // The peaks may be in different pixels.
+        let sum: [f32; 256] = [0.0f32; 256]
+        for g in parts {
+            let t = g.index[k].to_u64()
+            if t != 0 { let v = g.px.view_of()[(t - 1) * 256..t * 256]; for i in 0..256u64 { sum[i] += v[i] } }
+        }
+        for v in sum { if !(v <= most) { return false } }
+    }
+    true
 }
 
 /// Lays a film straight on a layer: what [[film_rows]] and a mask full of 255 would do, looking only at the tiles there are.

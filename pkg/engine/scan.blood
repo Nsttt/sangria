@@ -71,7 +71,20 @@ fn Known.over(k: Known, base: Known) -> Known {
     r
 }
 
-/// Simple fonts as tables: for each code its advance, area and centroid, in ems. A negative area is a glyph that needs its outline.
+/// A font as tables, for letters about the size of a pixel. For each letter its advance, area and centroid, in ems; a negative
+/// area is one whose contours overlap.
+struct Letters {
+    /// Codes of two bytes.
+    wide: bool = false,
+    /// For each code, 0 or one more than its letter.
+    slot: Vec<u16> = [],
+    table: Vec<f32> = [],
+    /// Outlines as lines (x0, y0, x1, y1), in ems, and where each letter's begin (one entry more than letters).
+    lines: Vec<f32> = [],
+    shapes: Vec<u32> = [],
+}
+
+/// What every stretch knows from the start.
 struct Plan {
     w: f64,
     h: f64,
@@ -82,10 +95,7 @@ struct Plan {
     start: Known,
     saved: Vec<Known>,
     names: Vec<Vec<u8>>,
-    fonts: Vec<Vec<f32>>,
-    /// Their outlines as lines (x0, y0, x1, y1), in ems; `shapes` has where each code's begin, with one entry more than codes.
-    lines: Vec<Vec<f32>>,
-    shapes: Vec<Vec<u32>>,
+    fonts: Vec<Letters>,
 }
 
 enum Part {
@@ -169,7 +179,7 @@ const FILM_MAX: u64 = 134_217_728
 const FILMS_MAX: u64 = 1_610_612_736
 
 fn Scan.new(plan: Plan) -> Scan {
-    Scan { plan: Plan { w: plan.w, h: plan.h, top: plan.top, lead: plan.lead, start: plan.start, saved: plan.saved.clone(), names: plan.names.clone(), fonts: plan.fonts.clone(), lines: plan.lines.clone(), shapes: plan.shapes.clone() },
+    Scan { plan: plan.clone(),
         slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
 }
 
@@ -774,6 +784,7 @@ fn Scan.stroke(mut m: Scan, s: [u8], i: u64) {
         m.close_film()
         m.harden()
         m.spill()
+        m.web.measure()
         let g = std.mem.replace(mut m.web, Grid.none())
         m.bytes += g.bytes()
         m.parts.push(.Web(move g, true))
@@ -782,9 +793,9 @@ fn Scan.stroke(mut m: Scan, s: [u8], i: u64) {
         return
     }
     let w = m.s.pen().to_f32()
-    let one: Vec<Grid> = [std.mem.replace(mut m.web, Grid.none())]
-    let most = thickest(one)
-    m.web = std.mem.replace(mut one[0], Grid.none())
+    m.web.measure()
+    let most: f32 = 0.0
+    for v in m.web.peaks { most = std.f32.max(most, v) }
     if !(m.s.dash == 0 && w > 0.0 && w.to_f64() <= THIN && most * w <= DENSE) { m.plain(s, i); return }
     m.lay_web(w)
     m.path = 0
@@ -1058,75 +1069,108 @@ const TINY: f64 = 0.5
 /// Up to this many, their outlines fit in the window and give their exact coverage.
 const SMALL_EM: f64 = 4.0
 
+/// What stays the same along one string.
+@derive(Copy)
+struct Line { u: geo.Mat, font: u64, wide: f64, area: f64, tiny: bool }
+
+/// Notes down one letter at `x` and moves on; false when it needs the ordinary interpreter.
+@inline(always) @overflow(wrap)
+fn Scan.letter(mut m: Scan, l: Line, mut x: f64, code: u64, space: bool) -> bool {
+    let f: view Letters = m.plan.fonts[l.font]
+    if code >= f.slot.len() { return false }
+    let n = f.slot[code].to_u64()
+    if n == 0 { return false }
+    let q = (n - 1) * 4
+    let t = f.table.view_of()[q..q + 4]
+    let ink = t[1].to_f64()
+    let step = (t[0].to_f64() * m.s.size + m.s.char_space + (if space { m.s.word_space } else { 0.0 })) * m.s.scale
+    if ink != 0.0 {
+        if ink < 0.0 { return false }
+        let u = l.u
+        if l.tiny {
+            let gx = x + t[2].to_f64() * l.wide
+            let gy = t[3].to_f64() * m.s.size + m.s.rise
+            let sx = std.f64.floor(u.a * gx + u.c * gy + u.e).to_f32()
+            let sy = std.f64.floor(u.b * gx + u.d * gy + u.f).to_f32()
+            let a = (ink * l.area).to_f32()
+            let z = m.specks.len()
+            // Letters of one color in one pixel, one after the other, are the same as this.
+            if z >= 3 && m.specks[z - 3] == sx && m.specks[z - 2] == sy { let o = m.specks[z - 1]; m.specks[z - 1] = o + a - o * a }
+            else { m.specks.push(sx); m.specks.push(sy); m.specks.push(a) }
+        } else {
+            let r = m.s.rise
+            if !m.glyph(l.font, n - 1, geo.Mat { a: u.a * l.wide, b: u.b * l.wide, c: u.c * m.s.size, d: u.d * m.s.size, e: u.a * x + u.c * r + u.e, f: u.b * x + u.d * r + u.f }) { return false }
+        }
+    }
+    x += step
+    true
+}
+
 /// Notes down the letters of the strings in `s`, the operands of Tj or TJ.
 @overflow(wrap)
 fn Scan.show(mut m: Scan, s: [u8], array: bool) {
     if !m.text || !m.text_ok { return }
     let k = m.s
     m.need |= S_TEXT & ~k.set
-    if (k.set & S_FONT) == 0 && !m.first || k.font == NONE || k.font.to_u64() >= m.plan.fonts.len() || k.mode != 0.0 { m.text_ok = false; return }
+    m.text_ok = false
+    if (k.set & S_FONT) == 0 && !m.first || k.font == NONE || k.font.to_u64() >= m.plan.fonts.len() || k.mode != 0.0 { return }
     let u = m.tm.then(k.ctm)
     let far = std.f64.abs(k.size) * std.f64.max(1.0, std.f64.abs(k.scale)) * (u.a * u.a + u.b * u.b + u.c * u.c + u.d * u.d).sqrt() * 0.7072
-    if !(far <= SMALL_EM) || !std.f64.is_finite(u.e + u.f) { m.text_ok = false; return }
-    let area = std.f64.abs(u.det() * k.size * k.size * k.scale)
+    if !(far <= SMALL_EM) || !std.f64.is_finite(u.e + u.f) { return }
+    let l = Line { u: u, font: k.font.to_u64(), wide: k.size * k.scale, area: std.f64.abs(u.det() * k.size * k.size * k.scale), tiny: far <= TINY }
+    let pairs = m.plan.fonts[l.font].wide
     let x = 0.0
     let n = s.len()
-    let t = m.plan.fonts[k.font.to_u64()].view_of()
-    if t.len() < 1024 { m.text_ok = false; return }
-    let wide = k.size * k.scale
-    let tiny = far <= TINY
     let i: u64 = 0
     while i < n {
         let c = s[i]
         if c == '(' {
+            if pairs { return }
             i += 1
             while i < n {
                 let b = s[i]
                 i += 1
                 if b == ')' { break }
-                if b == '(' || b == 92 || b == 13 { m.text_ok = false; return }
-                let q = b.to_u64() * 4
-                let ink = t[q + 1].to_f64()
-                if ink != 0.0 {
-                    if ink < 0.0 { m.text_ok = false; return }
-                    if !tiny {
-                        if !m.glyph(b.to_u64(), geo.Mat { a: u.a * wide, b: u.b * wide, c: u.c * k.size, d: u.d * k.size, e: u.a * x + u.c * k.rise + u.e, f: u.b * x + u.d * k.rise + u.f }) { m.text_ok = false; return }
-                        x += (t[q].to_f64() * k.size + k.char_space + (if b == 32 { k.word_space } else { 0.0 })) * k.scale
-                        continue
-                    }
-                    let gx = x + t[q + 2].to_f64() * wide
-                    let gy = t[q + 3].to_f64() * k.size + k.rise
-                    let sx = std.f64.floor(u.a * gx + u.c * gy + u.e).to_f32()
-                    let sy = std.f64.floor(u.b * gx + u.d * gy + u.f).to_f32()
-                    let a = (ink * area).to_f32()
-                    let z = m.specks.len()
-                    // Letters of one color in one pixel, one after the other, are the same as this.
-                    if z >= 3 && m.specks[z - 3] == sx && m.specks[z - 2] == sy { let o = m.specks[z - 1]; m.specks[z - 1] = o + a - o * a }
-                    else { m.specks.push(sx); m.specks.push(sy); m.specks.push(a) }
-                }
-                x += (t[q].to_f64() * k.size + k.char_space + (if b == 32 { k.word_space } else { 0.0 })) * k.scale
+                if b == '(' || b == 92 || b == 13 { return }
+                if !m.letter(l, mut x, b.to_u64(), b == 32) { return }
             }
             if !array { break }
             continue
         }
-        if c == '<' { m.text_ok = false; return }
-        if array && CLASS[c.to_u64()] == 4 { x -= number(s, mut i) / 1000.0 * wide; continue }
+        if c == '<' {
+            i += 1
+            let code: i32 = 0
+            let got: u64 = 0
+            let want: u64 = if pairs { 4 } else { 2 }
+            while i < n && s[i] != '>' {
+                let h = hex(s[i])
+                i += 1
+                if h < 0 { continue }
+                code = code * 16 + h
+                got += 1
+                if got == want { if !m.letter(l, mut x, code.to_u64(), !pairs && code == 32) { return }; got = 0; code = 0 }
+            }
+            if got != 0 { return }
+            if !array { break }
+            continue
+        }
+        if array && CLASS[c.to_u64()] == 4 { x -= number(s, mut i) / 1000.0 * l.wide; continue }
         i += 1
     }
+    m.text_ok = true
     m.tm = geo.Mat.translate(x, 0.0).then(m.tm)
 }
 
 /// Notes down the exact coverage of one small letter, `t` taking ems to pixels; false if it does not fit in the window.
 @overflow(wrap)
-fn Scan.glyph(mut m: Scan, code: u64, t: geo.Mat) -> bool {
-    let f = m.s.font.to_u64()
-    let a = m.plan.shapes[f][code].to_u64()
-    let b = m.plan.shapes[f][code + 1].to_u64()
+fn Scan.glyph(mut m: Scan, f: u64, k: u64, t: geo.Mat) -> bool {
+    let a = m.plan.fonts[f].shapes[k].to_u64()
+    let b = m.plan.fonts[f].shapes[k + 1].to_u64()
     let x0 = 1.0e30
     let y0 = 1.0e30
     let x1 = -1.0e30
     let y1 = -1.0e30
-    let l = m.plan.lines[f].view_of()[a..b]
+    let l = m.plan.fonts[f].lines.view_of()[a..b]
     let i: u64 = 0
     while i + 3 < l.len() {
         // Contours are closed, so one end of every line is enough.
@@ -1237,6 +1281,7 @@ fn Scan.join(mut m: Scan, move next: Scan) {
         if (b.loose & 1) != 0 { b.cur = if b.has_shut != 0 { m.start } else { m.cur } }
         if (b.loose & 2) != 0 { b.start = m.start }
         b.loose = b.loose & m.loose
+        m.web.measure()
         let g = std.mem.replace(mut m.web, Grid.none())
         m.bytes += g.bytes()
         m.parts.push(.Web(move g, false))

@@ -23,51 +23,79 @@ fn flood_ranges(mut d: cos.Doc, page: cos.Obj) -> Vec<(u64, u64)> {
     if all < FLOOD_MIN { [] } else { out }
 }
 
-/// A simple font as a table, or nothing when it needs more than outlines and widths.
-fn Ctx.font_table(mut c: Ctx, k: u64, mut lines: Vec<f32>, mut shapes: Vec<u32>) -> Vec<f32> {
-    let t: Vec<f32> = Vec.filled(1024, 0.0f32)
-    if c.fonts[k].composite || c.fonts[k].type3 || c.fonts[k].bold || c.fonts[k].slant || c.fonts[k].widths.len() < 256 { return [] }
+/// Most letters of a font with two-byte codes that get a table.
+const LETTERS: u64 = 4096
+
+/// Font `k` as tables, or nothing when it needs more than outlines and widths.
+fn Ctx.letters(mut c: Ctx, k: u64) -> Letters {
+    let out = Letters {}
+    if c.fonts[k].type3 || c.fonts[k].bold || c.fonts[k].slant || c.fonts[k].vertical { return out }
+    out.wide = c.fonts[k].composite
+    let codes: Vec<u32> = []
+    if out.wide {
+        // Two-byte codes that are the CIDs, and only those CIDs whose width is said.
+        let plain = if c.fonts[k].cmap is .Some(m) { m.ranges.len() == 1 && m.ranges[0] == font.CMapRange { bytes: 2, lo: 0, hi: 65535, cid: 0 } && m.spaces.len() == 1 && m.spaces[0].bytes == 2 } else { false }
+        if !plain || c.fonts[k].cid_widths.len() > LETTERS { return out }
+        let most: u32 = 0
+        for q in c.fonts[k].cid_widths.keys_view() { if q < 65536 { codes.push(q); most = std.num.max(most, q) } }
+        out.slot = Vec.filled(most.to_u64() + 1, 0u16)
+    } else {
+        if c.fonts[k].widths.len() < 256 { return out }
+        for q in 0..256u32 { codes.push(q) }
+        out.slot = Vec.filled(256, 0u16)
+    }
     let s = rast.Scratch.new()
     let mask = rast.Mask.new()
-    for i in 0..256u64 {
-        t[i * 4] = c.fonts[k].widths[i].to_f32()
-        shapes.push(lines.len().to_u32())
-        let gid = if i < c.fonts[k].gids.len() { c.fonts[k].gids[i] } else { MISSING }
-        if gid == MISSING { continue }
-        let g = c.fonts[k].glyph(gid).to_u64()
-        if c.fonts[k].paths[g].is_empty() { continue }
-        let squeeze = if i < c.fonts[k].squeeze.len() { c.fonts[k].squeeze[i] } else { 1.0 }
-        // Area and centroid of the outline, 64 pixels to the em.
-        let e = rast.flatten(c.fonts[k].paths[g], geo.Mat { a: 64.0 * squeeze, d: 64.0 }, 0.5)
-        let a = 0.0
-        let x = 0.0
-        let y = 0.0
-        let j: u64 = 0
-        while j + 3 < e.lines.len() {
-            let x0 = e.lines[j].to_f64()
-            let y0 = e.lines[j + 1].to_f64()
-            let x1 = e.lines[j + 2].to_f64()
-            let y1 = e.lines[j + 3].to_f64()
-            let z = x0 * y1 - x1 * y0
-            a += z
-            x += (x0 + x1) * z
-            y += (y0 + y1) * z
-            j += 4
+    let n: u64 = 0
+    for q in codes {
+        let i = q.to_u64()
+        n += 1
+        out.slot[i] = n.to_u16()
+        out.shapes.push(out.lines.len().to_u32())
+        let gid = MISSING
+        let width = 0.0
+        let squeeze = 1.0
+        if out.wide { let (g, w, z) = c.fonts[k].cid_glyph(q, q); gid = g; width = w; squeeze = z }
+        else {
+            width = c.fonts[k].widths[i]
+            if i < c.fonts[k].gids.len() { gid = c.fonts[k].gids[i] }
+            if i < c.fonts[k].squeeze.len() { squeeze = c.fonts[k].squeeze[i] }
         }
-        if a == 0.0 { continue }
-        // Contours that overlap count once when painted, but twice in that sum.
-        for v in e.lines { lines.push(v / 64.0) }
-        rast.fill(e, .NonZero, e.box, true, mut s, mut mask)
-        let sum: u64 = 0
-        for v in mask.data { sum += v.to_u64() }
-        let real = sum.to_f64() / 255.0
-        let area = std.f64.abs(a) * 0.5
-        t[i * 4 + 1] = if std.f64.abs(real - area) > area * 0.03 + 1.0 { -1.0 } else { (area / 4096.0).to_f32() }
-        t[i * 4 + 2] = (x / (3.0 * a) / 64.0).to_f32()
-        t[i * 4 + 3] = (y / (3.0 * a) / 64.0).to_f32()
+        let row = [width.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+        let g = if gid == MISSING { 0u64 } else { c.fonts[k].glyph(gid).to_u64() }
+        if gid != MISSING && !c.fonts[k].paths[g].is_empty() {
+            // 64 pixels to the em: an eighth of a pixel there is nothing at the sizes that use this.
+            let e = rast.flatten(c.fonts[k].paths[g], geo.Mat { a: 64.0 * squeeze, d: 64.0 }, 0.12)
+            let a = 0.0
+            let x = 0.0
+            let y = 0.0
+            let j: u64 = 0
+            while j + 3 < e.lines.len() {
+                let x0 = e.lines[j].to_f64()
+                let y0 = e.lines[j + 1].to_f64()
+                let x1 = e.lines[j + 2].to_f64()
+                let y1 = e.lines[j + 3].to_f64()
+                let z = x0 * y1 - x1 * y0
+                a += z
+                x += (x0 + x1) * z
+                y += (y0 + y1) * z
+                j += 4
+            }
+            if a != 0.0 {
+                // Contours that overlap count once when painted, but twice in that sum.
+                for v in e.lines { out.lines.push(v / 64.0) }
+                rast.fill(e, .NonZero, e.box, true, mut s, mut mask)
+                let sum: u64 = 0
+                for v in mask.data { sum += v.to_u64() }
+                let real = sum.to_f64() / 255.0
+                let area = std.f64.abs(a) * 0.5
+                row = [row[0], if std.f64.abs(real - area) > area * 0.03 + 1.0 { -1.0 } else { (area / 4096.0).to_f32() }, (x / (3.0 * a) / 64.0).to_f32(), (y / (3.0 * a) / 64.0).to_f32()]
+            }
+        }
+        for v in row { out.table.push(v) }
     }
-    shapes.push(lines.len().to_u32())
-    t
+    out.shapes.push(out.lines.len().to_u32())
+    out
 }
 
 /// Draws the page's content in parallel. False if some of it did not let itself: then `c` has to be thrown away and the page
@@ -77,17 +105,13 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     let list = flood_ranges(mut d, p.obj)
     if list.is_empty() { return false }
     let top = Known { ctm: s.ctm, fill_ok: true, line_ok: true, fill_space: 0, line_space: 0, set: S_ALL }
-    let plan = Plan { w: c.size[0].to_f64(), h: c.size[1].to_f64(), top: top, lead: true, start: top, saved: [], names: [], fonts: [], lines: [], shapes: [] }
+    let plan = Plan { w: c.size[0].to_f64(), h: c.size[1].to_f64(), top: top, lead: true, start: top, saved: [], names: [], fonts: [] }
     let fl = d.get(p.resources, "Font")
     for i in 0..std.num.min(d.dict_len(fl), 32) {
         let (key, raw) = d.dict_at(fl, i)
         plan.names.push(std.bytes.of_str(key))
         let k = c.font_of(mut d, raw)
-        let lines: Vec<f32> = []
-        let shapes: Vec<u32> = []
-        plan.fonts.push(if k == NONE { [] } else { c.font_table(k.to_u64(), mut lines, mut shapes) })
-        plan.lines.push(move lines)
-        plan.shapes.push(move shapes)
+        plan.fonts.push(if k == NONE { Letters {} } else { c.letters(k.to_u64()) })
     }
     // The beginning says how things probably are all along.
     let some: Vec<u8> = []
@@ -143,7 +167,7 @@ fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s
                 let v = std.mem.take(mut webs)
                 let k = Known { ctm: f.s.ctm, width: f.s.width }
                 let w = k.pen()
-                if f.s.dash != NONE || !(w > 0.0 && w <= THIN) || !(f.s.line.pattern is .Null) || thickest(v) * w.to_f32() > DENSE { ok = false; continue }
+                if f.s.dash != NONE || !(w > 0.0 && w <= THIN) || !(f.s.line.pattern is .Null) || !thin_enough(v, DENSE / w.to_f32()) { ok = false; continue }
                 if c.hidden > 0 || f.s.line.none { continue }
                 let box = geo.IRect {}
                 for g in v { if !g.is_empty() { box = if box.is_empty() { g.box() } else { join_box(box, g.box()) } } }
