@@ -76,7 +76,8 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
             if m.path != 0 { m.plain(s, i) }
             m.clipping = false
         },
-        .Clip | .EoClip => { if m.path == 3 && !m.kept { m.bad = 12 }; m.clipping = m.path != 0 },
+        // Without a path it waits for the next one, whose source would not have it.
+        .Clip | .EoClip => { if m.path == 0 || m.path == 3 && !m.kept { m.bad = 12 }; m.clipping = m.path != 0 },
         .Save => {
             if m.text || m.path != 0 { m.bad = 13; return }
             if m.saved.len() >= MAX_STATES / 2 { m.bad = 14; return }
@@ -196,7 +197,11 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
         .ShowText => m.show(s[from..a], false),
         .ShowArray => m.show(s[from..a], true),
         .QuoteText => { m.next_line(); m.show(s[from..a], false) },
-        .QuoteSpaced => m.text_ok = false,
+        .QuoteSpaced => {
+            // Its spacings stay for the texts that follow.
+            if have >= 2 { m.need |= S_TEXT & ~m.s.set; m.s.word_space = num[(have - 2) & 15]; m.s.char_space = num[(have - 1) & 15]; m.s.set |= S_TEXT }
+            m.text_ok = false
+        },
         .State => {
             // It can set any of these.
             m.s.width = 0.0

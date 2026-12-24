@@ -43,3 +43,23 @@ test "many lines of fine dashes are blurred together, a few are cut, and seen da
     tame_dashes(mut fine, 8.0)
     assert blurred(fine)
 }
+
+test "a clip operator without a path is for the ordinary interpreter" {
+    assert scanned(std.bytes.of_str("W 9 9 20 20 re f 0 0 48 48 re f\n")).bad == 12
+    assert scanned(std.bytes.of_str("9 9 20 20 re W f 0 0 48 48 re f\n")).bad == 0
+}
+
+test "the spacings of the operator that sets them and shows a text stay" {
+    let m = scanned(std.bytes.of_str("BT 1 2 (a) \" ET\n"))
+    assert m.bad == 0
+    assert m.s.word_space == 1.0
+    assert m.s.char_space == 2.0
+}
+
+test "a tape says when its text ends with operands but no operator" {
+    for (s, want) in [("1 0 0 rg 5 6 m 7 8 l S 1 2\n", true), ("1 0 0 rg 5 6 m 7 8 l S /A\n", true), ("1 0 0 rg 5 6 m 7 8 l S % 1\n", false)] {
+        let t = Tape.at(0)
+        t.fill(std.bytes.of_str(s), s.len(), 0)
+        assert t.dangling == want
+    }
+}

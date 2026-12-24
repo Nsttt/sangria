@@ -63,6 +63,8 @@ pub struct Tape {
     /// The last [[Tape.fill]] stopped at the end of an operator, not of the text; and it met an inline image.
     pub whole: bool,
     pub inline: bool,
+    /// It ended with operands that wait for an operator.
+    pub dangling: bool = false,
 }
 fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [], bounds: [], marches: [], peels: [], peel_runs: [], outlines: [], text: [], whole: false, inline: false } }
 
@@ -276,7 +278,8 @@ fn Tape.fill(mut t: Tape, all: [u8], stop: u64, look: u64) {
         t.end = i
         if i >= stop { t.whole = true; return }
     }
-    // Operands with no operator at the end of the stream mean nothing.
+    // Operands with no operator at the end of the content mean nothing.
+    t.dangling = have > 0 || !plain
     t.end = if n < full { begin } else { full }
 }
 

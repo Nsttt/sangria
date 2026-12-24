@@ -123,6 +123,8 @@ fn reels(mut d: cos.Doc, page: cos.Obj) -> Vec<Tape> needs { std.tasks.Tasks } {
         let rest = std.mem.take(mut r.rest)
         let t = Tape.at(0)
         t.fill(rest, rest.len(), 0)
+        // The operator of these operands may be in the next stream (ISO 32000-1, 7.8.2).
+        if t.dangling && list.len() > 1 { return [] }
         r.keep(move t, rest)
         if r.bad { return [] }
         out.append_move(std.mem.take(mut r.tapes))
