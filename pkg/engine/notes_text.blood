@@ -1,0 +1,392 @@
+/// Text of form fields and free text annotations without an appearance stream.
+namespace engine
+
+/// A text string of the document as Unicode (ISO 32000-1, 7.9.2.2).
+@overflow(wrap)
+fn note_unicode(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    if n >= 2 && ((s[0] == 254 && s[1] == 255) || (s[0] == 255 && s[1] == 254)) {
+        let hi: u64 = if s[0] == 254 { 0 } else { 1 }
+        let i: u64 = 2
+        let high: u32 = 0
+        while i + 1 < n {
+            let u = s[i + hi].to_u32() * 256 + s[i + 1 - hi].to_u32()
+            i += 2
+            if u >= 0xD800 && u < 0xDC00 { high = u; continue }
+            if u >= 0xDC00 && u < 0xE000 { if high != 0 { out.push(0x10000 + ((high - 0xD800) << 10) + (u - 0xDC00)) }; high = 0; continue }
+            // An escape marks the language of what follows.
+            if u == 27 { while i + 1 < n && !(s[i + hi] == 0 && s[i + 1 - hi] == 27) { i += 2 }; i += 2; continue }
+            out.push(u)
+        }
+        return out
+    }
+    if n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+        let t = std.text.from_utf8_lossy(s[3..n])
+        for u in t.chars() { let v: u32 = u; out.push(v) }
+        return out
+    }
+    for b in s {
+        if b < 24 { out.push(b.to_u32()); continue }
+        let name = font.encoding_name(.PdfDoc, b)
+        out.push(if name.is_empty() { b.to_u32() } else { font.name_to_unicode(name) ?? b.to_u32() })
+    }
+    out
+}
+
+/// Shapes each Arabic letter from U+0621 to U+064A has: alone, at the end, at the beginning, in the middle.
+const NOTE_FORMS: [u8; 42] = [1, 2, 2, 2, 2, 4, 2, 4, 2, 4, 4, 4, 4, 4, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 2, 2, 4]
+fn note_forms(u: u32) -> u8 { if u >= 0x621 && u <= 0x64A { NOTE_FORMS[(u - 0x621).to_u64()] } else { 0 } }
+
+/// Arabic letters joined with their neighbors, as the presentation forms that Unicode has for them.
+fn note_joined(t: Vec<u32>) -> Vec<u32> {
+    let any = false
+    for u in t { if note_forms(u) > 0 { any = true } }
+    if !any { return t.clone() }
+    // Vowel marks have no place of their own, and joining goes on over them.
+    let v: Vec<u32> = [u for u in t if !(u >= 0x64B && u <= 0x65F)]
+    let start: Vec<u32> = []
+    let at: u32 = 0xFE80
+    for k in NOTE_FORMS { start.push(at); at += k.to_u32() }
+    let out: Vec<u32> = []
+    let before = false
+    let i: u64 = 0
+    while i < v.len() {
+        let u = v[i]
+        let k = note_forms(u)
+        if k == 0 { before = u == 0x640; out.push(u); i += 1; continue }
+        let after: u32 = if i + 1 < v.len() { v[i + 1] } else { 0 }
+        // Lam and alef are one shape.
+        let pair: u32 = if u != 0x644 { 0 } else { match after { 0x622 => 0xFEF5, 0x623 => 0xFEF7, 0x625 => 0xFEF9, 0x627 => 0xFEFB, _ => 0 } }
+        if pair != 0 { out.push(if before { pair + 1 } else { pair }); before = false; i += 2; continue }
+        let on = k == 4 && (note_forms(after) >= 2 || after == 0x640)
+        let shape: u32 = if before && k >= 2 { if on { 3 } else { 1 } } else if on { 2 } else { 0 }
+        out.push(start[(u - 0x621).to_u64()] + shape)
+        before = on
+        i += 1
+    }
+    out
+}
+
+/// A value of the field that `a` belongs to: its own or the one it inherits.
+fn note_value(mut d: cos.Doc, form: NoteForm, a: cos.Obj, key: str) -> cos.Obj {
+    let o = a
+    for _ in 0..32u32 {
+        let v = d.get(o, key)
+        if !(v is .Null) { return v }
+        o = d.get(o, "Parent")
+        if !is_dict(o) { break }
+    }
+    if key == "DA" || key == "Q" { d.get(form.dict, key) } else { cos.Obj.Null }
+}
+
+/// What a default appearance string asks for.
+struct NoteStyle { name: str = "", size: f64 = 0.0, color: std.bytes.Bytes }
+fn note_style(mut d: cos.Doc, da: [u8]) -> NoteStyle {
+    let out = NoteStyle { color: std.bytes.Bytes.new() }
+    let text: Vec<u8> = []
+    let num: Vec<f64> = []
+    let name: (u64, u64) = (0, 0)
+    let at: u64 = 0
+    for _ in 0..256u32 {
+        match next(mut d, da, mut at, mut text) {
+            .End => break,
+            .Num(x) => num.push(x),
+            .Name { a, b } => name = (a, b),
+            .Verb(v) => {
+                let n = num.len()
+                if v is .Font { out.name = cos.name_text(da[name.0..name.1]); if n > 0 { out.size = std.f64.abs(num[n - 1]) } }
+                let op = if v is .FillGray && n == 1 { "g" } else if v is .FillRgb && n == 3 { "rg" } else if v is .FillCmyk && n == 4 { "k" } else { "" }
+                if !op.is_empty() { out.color.clear(); note_op(mut out.color, num, op) }
+                num.clear()
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// A font of the page and the code of each character in it.
+struct NoteFont { id: u32, codes: Map<u32, u8> }
+
+/// The names Acrobat gives to the standard fonts in forms.
+fn note_base(name: str) -> str {
+    match name {
+        "" | "Helv" | "Helvetica" => "Helvetica", "HeBo" => "Helvetica-Bold", "HeOb" => "Helvetica-Oblique", "HeBO" => "Helvetica-BoldOblique",
+        "TiRo" => "Times-Roman", "TiBo" => "Times-Bold", "TiIt" => "Times-Italic", "TiBI" => "Times-BoldItalic",
+        "Cour" => "Courier", "CoBo" => "Courier-Bold", "CoOb" => "Courier-Oblique", "CoBO" => "Courier-BoldOblique",
+        "ZaDb" => "ZapfDingbats", "Symb" => "Symbol",
+        _ => name.clone(),
+    }
+}
+
+fn Ctx.note_font(mut c: Ctx, mut d: cos.Doc, form: NoteForm, name: str, text: Vec<u32>) -> NoteFont needs { std.tasks.Tasks, std.sys.Fs } {
+    let codes: Map<u32, u8> = Map.new()
+    let raw = d.get_raw(form.fonts, name)
+    let own = d.resolve(raw)
+    let base = note_base(name)
+    if is_dict(own) {
+        let bf = d.get(own, "BaseFont")
+        let n = d.name(bf)
+        if !n.is_empty() { base = n }
+        // An embedded font serves if it has all the letters, under their usual codes.
+        let fd = d.get(own, "FontDescriptor")
+        let kind = d.get(own, "Subtype")
+        let k = d.name(kind)
+        if is_dict(fd) && (k == "TrueType" || k == "Type1") {
+            let id = c.font_of(mut d, raw)
+            if id != NONE && !c.fonts[id.to_u64()].substitute {
+                let ok = true
+                for u in text { if u >= 127 { ok = false } else if u > 32 { let g = c.fonts[id.to_u64()].gids[u.to_u64()]; if g == MISSING || g == 0 { ok = false } } }
+                if ok { for u in text { if u < 127 { codes.insert(u, u.to_u8()) } }; return NoteFont { id, codes } }
+            }
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<</Type/Font/Subtype/Type1/BaseFont/")
+    for q in std.bytes.of_str(base) { if CLASS[q.to_u64()] == 0 && q != '#' || q >= '0' && q <= '9' || q == '-' || q == '+' { b.push_byte(q) } else { b.push_byte('#'); note_hex(mut b, q) } }
+    let pi = base == "ZapfDingbats" || base == "Symbol"
+    if !pi { b.push_str("/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[0") }
+    let next_code: u32 = 0
+    codes.insert(32, 32)
+    for u in text {
+        if u < 32 || codes.contains(u) { continue }
+        if pi { if u < 256 { codes.insert(u, u.to_u8()) }; continue }
+        if next_code == 32 { b.push_str("/space"); next_code = 33 }
+        if next_code > 255 { break }
+        let known = font.unicode_to_name(u)
+        // Beyond the first plane there are only pictures.
+        if !known.is_empty() { b.push_byte('/'); b.push_str(known) } else { b.push_str("/uni"); note_hex(mut b, (if u > 65535 { 0u32 } else { u >> 8 }).to_u8()); note_hex(mut b, (u & 255).to_u8()) }
+        codes.insert(u, next_code.to_u8())
+        next_code += 1
+    }
+    if !pi { b.push_str("]>>") }
+    b.push_str(">>")
+    let (o, _) = d.parse_inline(b, 0)
+    NoteFont { id: c.font_of(mut d, o), codes }
+}
+fn note_hex(mut b: std.bytes.Bytes, v: u8) { for h in [v >> 4, v & 15] { b.push_byte(if h < 10 { '0' + h } else { 'A' + (h - 10) }) } }
+
+/// Width in ems.
+fn Ctx.note_wide(c: Ctx, f: NoteFont, t: [u32]) -> f64 {
+    let w = 0.0
+    if f.id == NONE { return w }
+    for u in t { if f.codes.get_cloned(u) is .Some(k) { w += std.f64.max(0.0, c.fonts[f.id.to_u64()].widths[k.to_u64()]) } }
+    w
+}
+
+/// Breaks at line ends and, if `wide` ems are not enough, at spaces.
+fn Ctx.note_lines(c: Ctx, f: NoteFont, t: Vec<u32>, wide: f64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = t.len()
+    let from: u64 = 0
+    let gap: u64 = 0
+    let w: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let u = t[i]
+        if u == 13 || u == 10 {
+            out.push((from, i))
+            if u == 13 && i + 1 < n && t[i + 1] == 10 { i += 1 }
+            i += 1
+            from = i
+            gap = i
+            w = 0.0
+            continue
+        }
+        if u == 32 { gap = i + 1 }
+        w += c.note_wide(f, t[i..i + 1])
+        if w > wide && u != 32 && i > from {
+            let cut = if gap > from { gap } else { i }
+            out.push((from, cut))
+            from = cut
+            gap = cut
+            w = c.note_wide(f, t[from..i + 1])
+        }
+        i += 1
+    }
+    out.push((from, n))
+    out
+}
+
+fn note_show(mut b: std.bytes.Bytes, f: NoteFont, t: [u32], x: f64, y: f64) {
+    b.push_str("1 0 0 1 ")
+    note_op(mut b, [x, y], "Tm")
+    b.push_byte('<')
+    // Right to left: only what has no letters that join.
+    let back = false
+    for u in t { if u >= 0x590 && u < 0x900 || u >= 0xFB1D && u < 0xFF00 { back = true } }
+    let n = t.len()
+    for i in 0..n { if f.codes.get_cloned(t[if back { n - 1 - i } else { i }]) is .Some(k) { note_hex(mut b, k) } }
+    b.push_str("> Tj\n")
+}
+
+/// From the baseline to the foot of the line, and the height of a line, in ems of Helvetica.
+const NOTE_FOOT: f64 = 0.207
+const NOTE_LINE: f64 = 1.156
+
+/// A field or a free text annotation.
+fn Ctx.note_field(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, kind: str, r: geo.Rect, s0: State) needs { std.tasks.Tasks, std.sys.Fs } {
+    form.look(mut d)
+    let free = kind == "FreeText"
+    let ft = note_value(mut d, form, a, "FT")
+    let what = if free { "Tx" } else { d.name(ft) }
+    let ff = note_value(mut d, form, a, "Ff")
+    let flags = d.int(ff) ?? 0
+    let mk = d.get(a, "MK")
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let s = s0.clone()
+    s.ctm = geo.Mat.translate(r.x0, r.y0).then(s.ctm)
+    let turn = int_of(mut d, if free { a } else { mk }, if free { "Rotate" } else { "R" }, 0)
+    let turned: geo.Mat = match ((turn % 360) + 360) % 360 {
+        90 => geo.Mat { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: w },
+        180 => geo.Mat { a: -1.0, d: -1.0, e: w, f: h },
+        270 => geo.Mat { a: 0.0, b: -1.0, c: 1.0, d: 0.0, f: h },
+        _ => geo.Mat.identity(),
+    }
+    if turned.b != 0.0 { let z = w; w = h; h = z }
+    s.ctm = turned.then(s.ctm)
+    if free { let ca = std.f64.clamp(number_of(mut d, a, "CA", 1.0), 0.0, 1.0).to_f32(); s.fill_alpha = ca; s.line_alpha = ca }
+    let b = std.bytes.Bytes.new()
+    let (pen, dash) = note_border(mut d, a)
+    // Backgrounds and borders.
+    let round = what == "Btn" && (flags & 0x8000) != 0
+    let back = note_color(mut d, mut b, if free { a } else { mk }, if free { "C" } else { "BG" }, false)
+    if back { if round { note_ellipse(mut b, geo.Rect { x0: 0.0, y0: 0.0, x1: w, y1: h }) } else { note_op(mut b, [0.0, 0.0, w, h], "re") }; b.push_str("f\n") }
+    let edge = !free && note_color(mut d, mut b, mk, "BC", true) && pen > 0.0 && pen * 2.0 < std.f64.min(w, h)
+    if edge {
+        note_pen(mut b, pen, dash)
+        let k = pen / 2.0
+        if round { note_ellipse(mut b, geo.Rect { x0: k, y0: k, x1: w - k, y1: h - k }) } else { note_op(mut b, [k, k, w - pen, h - pen], "re") }
+        b.push_str("S\n")
+    }
+    c.note_words(mut d, mut form, mut b, mut s, a, what, flags, w, h, if free { 0.0 } else { std.f64.max(1.0, pen) }, free)
+    if !b.is_empty() { c.run(mut d, .Null, b, s, 1) }
+}
+
+/// The words of a field `w` by `h`, with a border `pen` wide.
+fn Ctx.note_words(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, mut b: std.bytes.Bytes, mut s: State, a: cos.Obj, what: str, flags: i64, w: f64, h: f64, pen: f64, free: bool) needs { std.tasks.Tasks, std.sys.Fs } {
+    let mk = d.get(a, "MK")
+    let vo = if free { d.get(a, "Contents") } else { note_value(mut d, form, a, "V") }
+    let text: Vec<u32> = []
+    let chosen: Vec<u64> = []
+    let list: Vec<Vec<u32>> = []
+    let multi = free || what == "Tx" && (flags & 0x1000) != 0
+    let button = what == "Btn" && (flags & 0x10000) != 0
+    if what == "Btn" && !button {
+        let on = d.get(a, "AS")
+        if !(on is .Name(_)) { on = vo }
+        let n = d.name(on)
+        if n.is_empty() || n == "Off" { return }
+        let ca = d.get(mk, "CA")
+        let cs = d.string(ca)
+        text = [if cs.is_empty() { if (flags & 0x8000) != 0 { 108u32 } else { 52u32 } } else { cs[0].to_u32() }]
+    } else if button { let ca = d.get(mk, "CA"); let cs = d.string(ca); text = note_unicode(cs) }
+    else if what == "Ch" { c.note_choices(mut d, form, a, vo, mut text, mut list, mut chosen) }
+    else if what == "Tx" {
+        if vo is .Stream(_) { let q = read(mut d, vo, 1_048_576); text = note_unicode(q.data) } else { let q = d.string(vo); text = note_unicode(q) }
+        // A password shows as dots.
+        if (flags & 0x2000) != 0 { for i in 0..text.len() { text[i] = 0x2A } }
+    }
+    let rows = what == "Ch" && (flags & 0x20000) == 0
+    if rows { text.clear(); for l in list { for u in l { text.push(u) } } }
+    if !rows { text = note_joined(text) }
+    if text.is_empty() || text.len() > form.left { return }
+    form.left -= text.len()
+    let da = note_value(mut d, form, a, "DA")
+    let ds = d.string(da)
+    let style = note_style(mut d, ds)
+    let f = c.note_font(mut d, form, if what == "Btn" && !button { "ZaDb" } else { style.name }, text)
+    if f.id == NONE { return }
+    let q = note_value(mut d, form, a, "Q")
+    let align = d.int(q) ?? 0
+    if button { align = 1 }
+    let inset = pen * 2.0
+    let room = std.f64.max(1.0, w - inset * 2.0)
+    let size = style.size
+    if what == "Btn" && !button {
+        if !(size > 0.0) { size = std.f64.min(w, h) * 0.8 }
+        align = 1
+    } else if !(size > 0.0) {
+        // Automatic: as tall as the field allows, and for several lines, up to 12 points as long as they fit.
+        size = if multi { 12.0 } else if rows { 12.0 } else { std.f64.clamp((h - inset) / NOTE_LINE, 4.0, 144.0) }
+        if multi { while size > 4.0 && c.note_lines(f, text, room / size).len().to_f64() * NOTE_LINE * size > h - inset { size -= 1.0 } }
+        else if !rows { let l = c.note_wide(f, text); if l * size > room { size = std.f64.max(4.0, room / l) } }
+    }
+    s.font = f.id
+    s.size = size
+    let color = style.color.clone()
+    b.push_str("q\n")
+    note_op(mut b, [pen, pen, w - pen * 2.0, h - pen * 2.0], "re")
+    b.push_str("W n\n")
+    if rows {
+        let top = std.num.clamp(int_of(mut d, a, "TI", 0), 0, 1_000_000).to_u64()
+        let line = size * NOTE_LINE
+        let y = h - pen
+        for i in std.num.min(top, list.len())..list.len() {
+            if y < 0.0 { break }
+            y -= line
+            if chosen.contains(i) { b.push_str("0.6 0.757 0.855 rg\n"); note_op(mut b, [pen, y, w - pen * 2.0, line], "re"); b.push_str("f\n") }
+            b.push_str("0 g\n")
+            b.push_bytes(color)
+            b.push_str("BT\n")
+            note_show(mut b, f, list[i], inset, y + NOTE_FOOT * size)
+            b.push_str("ET\n")
+        }
+        b.push_str("Q\n")
+        return
+    }
+    b.push_str("0 g\n")
+    b.push_bytes(color)
+    b.push_str("BT\n")
+    let cells = note_value(mut d, form, a, "MaxLen")
+    let most = std.num.clamp(d.int(cells) ?? 0, 0, 10_000).to_u64()
+    let middle = (h - NOTE_LINE * size) / 2.0 + NOTE_FOOT * size
+    if what == "Btn" && !button { middle = h / 2.0 - size * 0.35 }
+    if !free && what == "Tx" && (flags & 0x1000000) != 0 && !multi && most > 0 {
+        let cell = w / most.to_f64()
+        let n = std.num.min(text.len(), most)
+        let skip = if align == 2 { most - n } else if align == 1 { (most - n) / 2 } else { 0u64 }
+        for i in 0..n { note_show(mut b, f, text[i..i + 1], cell * ((i + skip).to_f64() + 0.5) - c.note_wide(f, text[i..i + 1]) * size / 2.0, middle) }
+    } else {
+        let lines: Vec<(u64, u64)> = [(0, text.len())]
+        if multi { lines = c.note_lines(f, text, room / size) }
+        let y = if multi { h - pen - (NOTE_LINE - NOTE_FOOT) * size } else { middle }
+        for (from, to) in lines {
+            if y < -size * NOTE_LINE { break }
+            let e = to
+            while multi && e > from && text[e - 1] == 32 { e -= 1 }
+            let l = c.note_wide(f, text[from..e]) * size
+            note_show(mut b, f, text[from..e], if align == 1 { (w - l) / 2.0 } else if align == 2 { w - inset - l } else { inset }, y)
+            y -= size * NOTE_LINE
+        }
+    }
+    b.push_str("ET\nQ\n")
+}
+
+/// The options of a choice field, the ones chosen, and what a combo box shows.
+fn Ctx.note_choices(mut c: Ctx, mut d: cos.Doc, form: NoteForm, a: cos.Obj, v: cos.Obj, mut text: Vec<u32>, mut list: Vec<Vec<u32>>, mut chosen: Vec<u64>) {
+    let want: Vec<Vec<u8>> = []
+    if v is .Arr(_) { for i in 0..std.num.min(d.arr_len(v), 1000) { let o = d.at(v, i); want.push(d.string(o)) } } else if v is .Str(_) { want.push(d.string(v)) }
+    let opt = note_value(mut d, form, a, "Opt")
+    let io = note_value(mut d, form, a, "I")
+    for x in d.nums(io) { if x >= 0.0 && x < 1.0e6 { chosen.push(x.to_u64()) } }
+    let given = !chosen.is_empty()
+    let found: Vec<bool> = Vec.filled(want.len(), false)
+    for i in 0..std.num.min(d.arr_len(opt), 5000) {
+        if c.stopped { return }
+        let o = d.at(opt, i)
+        let key = o
+        let shown = o
+        if o is .Arr(_) { key = d.at(o, 0); shown = d.at(o, 1); if shown is .Null { shown = key } }
+        let k = d.string(key)
+        let t = d.string(shown)
+        // Of several options with the same value, the first.
+        if !given { for j in 0..want.len() { if !found[j] && (std.bytes.eq(want[j], k) || std.bytes.eq(want[j], t)) { found[j] = true; chosen.push(i); break } } }
+        list.push(note_unicode(t))
+    }
+    if chosen.len() > 0 && chosen[0] < list.len() && !want.is_empty() { text = list[chosen[0]].clone() }
+    else if !want.is_empty() { text = note_unicode(want[0]) }
+}

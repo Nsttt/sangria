@@ -1,0 +1,56 @@
+/// Annotations and fields without an appearance stream.
+namespace engine
+
+fn dark(v: Vec<u8>, x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+    let n: u64 = 0
+    for y in y0..y1 { for x in x0..x1 { if at(v, x, y)[1] < 128 { n += 1 } } }
+    n
+}
+
+test "highlights multiply, squares and circles take their colors" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let v = shot("/Annots[<</Subtype/Highlight/Rect[0 0 50 50]/C[1 1 0]/QuadPoints[0 50 50 50 0 0 50 0]>><</Subtype/Square/Rect[50 50 100 100]/C[1 0 0]/IC[0 0 1]/BS<</W 10>>>><</Subtype/Circle/Rect[0 50 50 100]/IC[0 1 0]>>]", "", "0 1 1 rg 0 0 25 50 re f", "")
+        assert at(v, 10, 75) == [0u8, 255, 0]
+        assert at(v, 40, 75) == [255u8, 255, 0]
+        assert at(v, 53, 25) == [255u8, 0, 0]
+        assert at(v, 75, 25) == [0u8, 0, 255]
+        assert at(v, 25, 25) == [0u8, 255, 0]
+        assert at(v, 2, 2) == [255u8, 255, 255]
+    }
+}
+
+test "lines, ink, hidden notes and links" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let v = shot("/Annots[<</Subtype/Line/Rect[0 0 100 100]/C[0 0 1]/BS<</W 10>>/L[0 90 100 90]>><</Subtype/Ink/Rect[0 0 100 100]/C[1 0 0]/BS<</W 10>>/InkList[[0 50 100 50]]>><</Subtype/Square/F 2/Rect[0 0 100 40]/IC[0 0 0]>><</Subtype/Link/Rect[0 0 100 40]/C[0 0 0]>>]", "", "", "")
+        assert at(v, 50, 10) == [0u8, 0, 255]
+        assert at(v, 50, 50) == [255u8, 0, 0]
+        assert dark(v, 0, 60, 100, 100) == 0
+    }
+}
+
+test "a text field shows its value, clipped to its box, and a check box its mark" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let v = shot("/Annots[<</Subtype/Widget/FT/Tx/Rect[0 50 40 80]/V(HHHHHHHHHHHH)/DA(/Helv 20 Tf 0 g)>><</Subtype/Widget/FT/Btn/AS/On/Rect[60 50 90 80]>><</Subtype/Widget/FT/Btn/AS/Off/Rect[60 0 90 30]>>]", "", "", "")
+        assert dark(v, 0, 20, 40, 50) > 100
+        assert dark(v, 41, 0, 58, 100) == 0
+        assert dark(v, 60, 20, 90, 50) > 50
+        assert dark(v, 60, 70, 90, 100) == 0
+    }
+}
+
+test "damaged annotations draw nothing and stop nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let v = shot("/Annots[<</Subtype/Ink/InkList 3>><</Subtype/Line/L[1]>><</Subtype/Polygon/Vertices[1 (a)]>><</Subtype/Widget/FT/Ch/Opt[[]]/V[3]>><</Subtype/Widget/FT/Tx/V(a)/MaxLen 1E9/Ff 16777216/Rect[0 0 1 1]/DA(/ Tf)>><</Subtype/FreeText/Contents(a)/Rect[5 5 5 5]>><</Subtype/Highlight>><</Subtype/Squiggly/QuadPoints[0 1E30 1E30 0 0 0 1E-30 0]>>]", "", "1 0 0 rg 0 0 100 100 re f", "")
+        assert at(v, 50, 50) == [255u8, 0, 0]
+    }
+}
+
+test "Arabic letters take the shape their neighbors ask for" {
+    // beh, alef: joined; lam and alef: one shape; a lone beh; noon after alef does not join it.
+    assert note_joined([0x628u32, 0x627]) == [0xFE91u32, 0xFE8E]
+    assert note_joined([0x644u32, 0x627, 0x20, 0x628]) == [0xFEFBu32, 0x20, 0xFE8F]
+    assert note_joined([0x627u32, 0x646]) == [0xFE8Du32, 0xFEE5]
+    assert note_joined([0x628u32, 0x628, 0x64A]) == [0xFE91u32, 0xFE92, 0xFEF2]
+    assert note_unicode(b"\xFE\xFF\x01\x42\xD8\x3D\xDE\x00") == [0x142u32, 0x1F600]
+    assert note_unicode(b"a\x8D") == [97u32, 0x201C]
+}

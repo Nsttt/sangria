@@ -60,6 +60,8 @@ fn Scan.show(mut m: Scan, s: [u8], array: bool) {
     let x = 0.0
     let n = s.len()
     let i: u64 = 0
+    // An array torn by an operator inside it goes to the ordinary interpreter.
+    if array { while i < n && CLASS[s[i].to_u64()] == 1 { i += 1 }; if i < n && s[i] != '[' { return } }
     while i < n {
         let c = s[i]
         if c == '(' {
