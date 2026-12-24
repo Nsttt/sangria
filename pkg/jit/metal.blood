@@ -157,3 +157,5 @@ priv fn metal_poll(g: u64, job: u64, wait: bool) -> u32 needs { Metal } {
 priv fn metal_release(g: u64, o: u64) needs { Metal } {
     if std.os.macos() && o != 0 { let _ = tell(o, c"release", 0, 0, 0) }
 }
+priv fn metal_put(to: u64, from: [u32]) needs { Metal } { if std.os.macos() && to != 0 && !from.is_empty() { let _ = Metal.put(to, from, from.len() * 4) } }
+priv fn metal_take(from: u64, mut to: [u32]) needs { Metal } { if std.os.macos() && from != 0 && !to.is_empty() { let _ = Metal.take(mut to, from, to.len() * 4) } }

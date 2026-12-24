@@ -76,7 +76,7 @@ priv fn cuts_of(src: [u8], pieces: u64) -> Vec<u64> {
 /// The compiler for a program that begins in state `first`, not yet run.
 pub fn Compiler.starting(move t: Tokens) -> Compiler {
     Compiler {
-        t: move t, g: Graph.new(), stack: [], code: [], frags: [], index: Map.new(), states: [], state_index: Map.new(), items: [], memo: [],
+        t: move t, g: Graph.new(), stack: [], code: [], frags: [], index: Map.new(), states: [], state_index: Map.new(), items: [], memo: [], quick: Map.new(),
         narrow: Narrow.new(), turns: Recur.new(), complex: false, broken: false, final: 0, marks: [], work: [],
     }
 }
