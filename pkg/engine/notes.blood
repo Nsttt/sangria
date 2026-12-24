@@ -4,9 +4,11 @@ namespace engine
 
 /// Characters all the fields of a page may show.
 const NOTE_TEXT: u64 = 200_000
+/// Bytes of content one of them may take: a file can name the same long list again and again.
+const NOTE_CONTENT: u64 = 4_194_304
 
 /// What the interactive form of the document lends to its fields.
-struct NoteForm { looked: bool = false, dict: cos.Obj = .Null, fonts: cos.Obj = .Null, again: bool = false, left: u64 = NOTE_TEXT }
+struct NoteForm { looked: bool = false, dict: cos.Obj = .Null, fonts: cos.Obj = .Null, again: bool = false, left: u64 = NOTE_TEXT, written: u64 = 0 }
 
 fn NoteForm.look(mut n: NoteForm, mut d: cos.Doc) {
     if n.looked { return }
@@ -144,9 +146,11 @@ fn note_endings(mut d: cos.Doc, mut b: std.bytes.Bytes, a: cos.Obj, v: Vec<f64>,
 
 /// Draws annotation `a`, of subtype `kind`, that has no appearance to draw; `r` is its /Rect and `s0` the state of the page.
 fn Ctx.note(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, kind: str, r: geo.Rect, s0: State) needs { std.tasks.Tasks, std.sys.Fs } {
+    // All of them together may take a few times what the file has.
+    if c.late() || form.written > NOTE_CONTENT * 4 + d.data.len() * 2 { return }
     if kind == "Widget" || kind == "FreeText" { c.note_field(mut d, mut form, a, kind, r, s0); return }
     let b = std.bytes.Bytes.new()
-    let s = s0.clone()
+    let s = s0
     let ca = std.f64.clamp(number_of(mut d, a, "CA", 1.0), 0.0, 1.0).to_f32()
     s.fill_alpha = ca
     s.line_alpha = ca
@@ -203,7 +207,7 @@ fn Ctx.note(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, kind: st
         if w == 0.0 { lines = false }
         note_pen(mut b, w, dash)
         let i: u64 = 0
-        while i + 1 < v.len() { note_op(mut b, [v[i], v[i + 1]], if i == 0 { "m" } else { "l" }); i += 2 }
+        while i + 1 < v.len() && b.len() < NOTE_CONTENT { note_op(mut b, [v[i], v[i + 1]], if i == 0 { "m" } else { "l" }); i += 2 }
         if kind == "Polygon" { b.push_str("h ") }
         b.push_str(if lines && fills { "B\n" } else if fills { "f\n" } else if lines { "S\n" } else { "n\n" })
         if kind != "Polygon" && lines { note_endings(mut d, mut b, a, v, w) }
@@ -213,10 +217,11 @@ fn Ctx.note(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, kind: st
         note_pen(mut b, w, dash)
         let list = d.get(a, "InkList")
         for i in 0..std.num.min(d.arr_len(list), 100_000) {
+            if b.len() >= NOTE_CONTENT || c.late() { break }
             let one = d.at(list, i)
             let v = d.nums(one)
             let k: u64 = 0
-            while k + 1 < v.len() { note_op(mut b, [v[k], v[k + 1]], if k == 0 { "m" } else { "l" }); k += 2 }
+            while k + 1 < v.len() && b.len() < NOTE_CONTENT { note_op(mut b, [v[k], v[k + 1]], if k == 0 { "m" } else { "l" }); k += 2 }
             // A single point is a dot.
             if v.len() == 2 { note_op(mut b, v, "l") }
         }
@@ -231,5 +236,6 @@ fn Ctx.note(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, kind: st
         for i in 0..4u64 { note_op(mut b, [x + 5.0, y - 6.0 - i.to_f64() * 2.75], "m"); note_op(mut b, [x + 15.0, y - 6.0 - i.to_f64() * 2.75], "l") }
         b.push_str("S\n")
     }
+    form.written += b.len()
     if !b.is_empty() { c.run(mut d, .Null, b, s, 1) }
 }

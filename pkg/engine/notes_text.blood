@@ -27,7 +27,7 @@ fn note_unicode(s: [u8]) -> Vec<u32> {
         return out
     }
     for b in s {
-        if b < 24 { out.push(b.to_u32()); continue }
+        if b < 24 || b >= 32 && b < 127 { out.push(b.to_u32()); continue }
         let name = font.encoding_name(.PdfDoc, b)
         out.push(if name.is_empty() { b.to_u32() } else { font.name_to_unicode(name) ?? b.to_u32() })
     }
@@ -237,7 +237,7 @@ fn Ctx.note_field(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, ki
     let w = r.x1 - r.x0
     let h = r.y1 - r.y0
     if !(w > 0.0) || !(h > 0.0) { return }
-    let s = s0.clone()
+    let s = s0
     s.ctm = geo.Mat.translate(r.x0, r.y0).then(s.ctm)
     let turn = int_of(mut d, if free { a } else { mk }, if free { "Rotate" } else { "R" }, 0)
     let turned: geo.Mat = match ((turn % 360) + 360) % 360 {
@@ -263,6 +263,7 @@ fn Ctx.note_field(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, ki
         b.push_str("S\n")
     }
     c.note_words(mut d, mut form, mut b, mut s, a, what, flags, w, h, if free { 0.0 } else { std.f64.max(1.0, pen) }, free)
+    form.written += b.len()
     if !b.is_empty() { c.run(mut d, .Null, b, s, 1) }
 }
 
@@ -292,6 +293,8 @@ fn Ctx.note_words(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, mut b: std.byt
     }
     let rows = what == "Ch" && (flags & 0x20000) == 0
     if rows { text.clear(); for l in list { for u in l { text.push(u) } } }
+    form.written += text.len()
+    for l in list { form.written += l.len() }
     if !rows { text = note_joined(text) }
     if text.is_empty() || text.len() > form.left { return }
     form.left -= text.len()
@@ -369,20 +372,23 @@ fn Ctx.note_words(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, mut b: std.byt
 /// The options of a choice field, the ones chosen, and what a combo box shows.
 fn Ctx.note_choices(mut c: Ctx, mut d: cos.Doc, form: NoteForm, a: cos.Obj, v: cos.Obj, mut text: Vec<u32>, mut list: Vec<Vec<u32>>, mut chosen: Vec<u64>) {
     let want: Vec<Vec<u8>> = []
-    if v is .Arr(_) { for i in 0..std.num.min(d.arr_len(v), 1000) { let o = d.at(v, i); want.push(d.string(o)) } } else if v is .Str(_) { want.push(d.string(v)) }
+    // What was read so far: the same long string can be named many times.
+    let size: u64 = 0
+    if v is .Arr(_) { for i in 0..std.num.min(d.arr_len(v), 1000) { if size > NOTE_TEXT { break }; let o = d.at(v, i); let t = d.string(o); size += t.len(); want.push(move t) } } else if v is .Str(_) { want.push(d.string(v)) }
     let opt = note_value(mut d, form, a, "Opt")
     let io = note_value(mut d, form, a, "I")
     for x in d.nums(io) { if x >= 0.0 && x < 1.0e6 { chosen.push(x.to_u64()) } }
     let given = !chosen.is_empty()
     let found: Vec<bool> = Vec.filled(want.len(), false)
     for i in 0..std.num.min(d.arr_len(opt), 5000) {
-        if c.stopped { return }
+        if size > NOTE_TEXT * 4 || c.late() { return }
         let o = d.at(opt, i)
         let key = o
         let shown = o
         if o is .Arr(_) { key = d.at(o, 0); shown = d.at(o, 1); if shown is .Null { shown = key } }
         let k = d.string(key)
         let t = d.string(shown)
+        size += k.len() + t.len()
         // Of several options with the same value, the first.
         if !given { for j in 0..want.len() { if !found[j] && (std.bytes.eq(want[j], k) || std.bytes.eq(want[j], t)) { found[j] = true; chosen.push(i); break } } }
         list.push(note_unicode(t))
