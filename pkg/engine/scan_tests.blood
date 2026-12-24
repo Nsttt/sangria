@@ -101,7 +101,9 @@ fn words(m: Scan) -> str {
 
 test "a cut inside a long wide path gives the same text" {
     let s: Vec<u8> = std.bytes.of_str("0 1 0 rg 1 1 2 2 re f 4 w 1 J 1 0 0 RG\n")
-    for i in 0..300u64 { let x = i % 22; let y = i / 22; s.push_str("${x * 2}.5 ${y * 2}.250 m ${x * 2 + 1}.7 ${y * 2}.25 l ${x * 2 + 1}.7 ${y * 2 + 1}.5 l h\n") }
+    for i in 0..300u64 { let x = i % 22; let y = i / 22; s.push_str("${x * 2}.5 ${y * 2}.250 m ${x * 2 + 1}.7 ${y * 2}.25 l ${x * 2 + 1}.7 ${y * 2 + 1}.5 l h\n")
+        if i % 3 != 0 { s.push_str("$x $y m $x ${y + 3} ${x + 3} $y ${x + 3} ${y + 3} c ${x + 9} $y ${x + 5} 7 v 1 2 $x 4 y\n") }
+    }
     s.push_str("S\n")
     s.push_bytes(buildings(40))
     let whole = scanned(s)
@@ -113,6 +115,9 @@ test "a cut inside a long wide path gives the same text" {
         let m = in_stretches(s, [at], 1000)
         std.r#test.assert_eq("bad ${m.bad} at $at", m.bad, 0)
         assert(words(m) == want)
+        let k = in_stretches(s, [at, std.num.min(at + 2500, s.len() - 1), std.num.min(at + 5000, s.len() - 1)], 1000)
+        std.r#test.assert_eq("bad ${k.bad} after $at", k.bad, 0)
+        assert(words(k) == want)
         at += 173
     }
 }

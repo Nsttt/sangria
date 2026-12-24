@@ -64,7 +64,13 @@ fn Scan.close_path(mut m: Scan) {
 @overflow(wrap)
 fn Scan.curve_to(mut m: Scan, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
     if m.path == 2 { m.cur = [x3, y3]; return }
-    if (m.loose & 1) != 0 { m.bad = 6; return }
+    if (m.loose & 1) != 0 {
+        if !m.opens { m.bad = 6; return }
+        m.vague = true
+        m.loose &= 2
+        m.cur = [x3, y3]
+        return
+    }
     let x0 = m.cur[0]
     let y0 = m.cur[1]
     let d = std.f64.max(std.f64.max(std.f64.abs(x0 - 2.0 * x1 + x2), std.f64.abs(y0 - 2.0 * y1 + y2)), std.f64.max(std.f64.abs(x1 - 2.0 * x2 + x3), std.f64.abs(y1 - 2.0 * y2 + y3)))

@@ -183,6 +183,8 @@ struct Scan {
     /// and all, for when its pen turns out to be too wide for lengths. Empty when that is too long.
     opens: bool = false,
     opening: Vec<u8> = [],
+    /// Its lengths here are not known, as it goes on with a curve from nobody knows where: only its source is good.
+    vague: bool = false,
     text: bool = false,
     text_ok: bool = false,
     tm: geo.Mat,
@@ -353,13 +355,14 @@ fn Scan.run(mut m: Scan, data: [u8]) {
 }
 
 /// Where to begin in `s`: just after the first operator that ends an object, or, if the start is deep inside a long path,
-/// after a path operator. (0, _) when there is no such place yet. A `Q` close by is better: objects often come with their own
+/// after a path operator, rather one that ends a subpath: what follows does not need to know where it was. (0, _) when there is no such place yet. A `Q` close by is better: objects often come with their own
 /// `q cm ... Q`, and the state outside is the one to guess.
 @overflow(wrap)
 fn find_start(s: [u8]) -> (u64, bool) {
     let n = s.len()
     let i: u64 = 0
     let mid: u64 = 0
+    let whole = false
     let first: u64 = 0
     let outside: u64 = 0
     // A new line, if there is one near, is not inside a comment.
@@ -375,7 +378,7 @@ fn find_start(s: [u8]) -> (u64, bool) {
         if k == 4 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
         if k == 2 {
             // The start was inside a string.
-            if c == ')' { mid = 0; first = 0; outside = 0; i += 1; continue }
+            if c == ')' { mid = 0; whole = false; first = 0; outside = 0; i += 1; continue }
             if c == '(' { i = skip_group(s, i); continue }
             if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
             if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
@@ -393,11 +396,12 @@ fn find_start(s: [u8]) -> (u64, bool) {
             // A closing parenthesis before any opening one: this was text, not an operator.
             let q = i
             while q < n && q < i + 512 && s[q] != '(' && s[q] != ')' { q += 1 }
-            if q < n && s[q] == ')' { i = q + 1; mid = 0; continue }
+            if q < n && s[q] == ')' { i = q + 1; mid = 0; whole = false; continue }
             first = i
             continue
         }
-        if mid == 0 && (w == 'l' || w == 'h' || w == 'c' || w == 0x7265) { mid = i }
+        let ends = w == 'h' || w == 0x7265
+        if ends && !whole || mid == 0 && (w == 'l' || w == 'c') { mid = i; whole = ends }
     }
     // Not sure yet: what comes next may say more.
     (0, false)
@@ -670,8 +674,21 @@ fn Scan.join(mut m: Scan, move next: Scan) {
         b.parts[0] = .Text([])
         b.mid = false
     }
+    if b.mid && m.path == 2 && m.kept && b.opens && b.kept && !m.opens {
+        // And it goes on after that stretch.
+        m.raw.push(32)
+        m.raw.push_bytes(b.raw)
+        b.raw = std.mem.take(mut m.raw)
+        b.web = Grid.none()
+        b.path = 2
+        b.outer = false
+        b.opens = false
+        b.loose = 0
+        b.mid = false
+    }
     if b.mid {
         if m.path != 3 { m.bad = 23; return }
+        if b.vague { m.bad = 6; return }
         if (m.loose & 1) != 0 && (b.has_entry || b.has_shut == 1) || (m.loose & 2) != 0 && b.has_shut != 0 { m.bad = 26; return }
         if b.has_entry { m.web.run_length(m.cur[0], m.cur[1], b.entry[0], b.entry[1], m.plan.w, m.plan.h) }
         if b.has_shut == 1 { b.shut = m.cur }
@@ -721,6 +738,7 @@ fn Scan.join(mut m: Scan, move next: Scan) {
     b.synced = true
     b.opening = if m.opens { [] } else { std.mem.take(mut m.opening) }
     b.mid = m.mid
+    b.vague = m.vague
     b.entry = m.entry
     b.has_entry = m.has_entry
     b.shut = m.shut
