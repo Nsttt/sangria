@@ -147,7 +147,7 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
         for c in 0..256u64 {
             f.gids[c] = if g[c] == 0 { MISSING } else { g[c] }
             let a = if g[c] == 0 { 0.0 } else { face.advance(g[c]) ?? 0.0 }
-            if !given { f.widths[c] = (font.standard_width(name, names[c]) ?? a * 1000.0) / 1000.0 }
+            if !given { f.widths[c] = (font.standard_width(name, if names[c].is_empty() || names[c] == ".notdef" { "space" } else { names[c] }) ?? a * 1000.0) / 1000.0 }
             else if a > 0.0 && f.widths[c] > 0.0 && f.widths[c] < a * 0.98 { f.squeeze[c] = f.widths[c] / a }
             if g[c] == 0 && !names[c].is_empty() && names[c] != "space" && names[c] != ".notdef" && font.name_to_unicode(names[c]) is .Some(_) { lacks = true }
         }

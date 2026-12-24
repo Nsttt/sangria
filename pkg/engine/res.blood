@@ -143,6 +143,14 @@ pub fn load_space(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, depth: u32) -> Optio
     load_space(mut d, res, head, depth + 1)
 }
 
+/// How many inputs a function takes; 0 when any will do.
+fn inputs_of(f: color.Func) -> u64 {
+    match f {
+        .Sampled { domain, .. } | .Expo { domain, .. } | .Stitch { domain, .. } | .Calc { domain, .. } => domain.len() / 2,
+        .Many { funcs } => if funcs.is_empty() { 0 } else { inputs_of(funcs[0]) },
+        .Identity => 0,
+    }
+}
 fn four(v: Vec<f64>, other: [f64; 4]) -> [f64; 4] { if v.len() >= 4 { [v[0], v[1], v[2], v[3]] } else { other } }
 
 /// `tol` is the patch flattening tolerance in shading units.
@@ -159,6 +167,8 @@ pub fn load_shading(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, tol: f64) -> Optio
         let .Some(f) = load_func(mut d, fo, if kind == 1 { 2u32 } else { 1u32 }, 0) else { return .None }
         func = move f
     }
+    // Axial, radial and mesh shadings have one parameter; a function with any other number of inputs paints nothing.
+    if kind != 1 && inputs_of(func) > 1 { return .None }
     let bg = numbers(mut d, s, "Background")
     let bb = numbers(mut d, s, "BBox")
     let ext = d.get(s, "Extend")

@@ -137,6 +137,8 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
             }
         },
         .Jbig2 { globals } => {
+            // Embedded streams must not carry the file header (ISO 32000-1, 7.4.7); other readers refuse them too.
+            if src.data.len() > 4 && src.data[0] == 151 && src.data[1] == 'J' && src.data[2] == 'B' && src.data[3] == '2' { return .None }
             let r = try jbig2.decode(src.data, globals, w, h)
             let .Ok(v) = move r else { return .None }
             out.data = move v
@@ -309,7 +311,9 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
         let a: Vec<f32> = []
         let grid: (u64, u64) = (0, 0)
         if mask is .Stream(_) {
-            let hard = !(sm is .Stream(_))
+            // A /Mask that does not say it is a stencil is an opacity plane, which is how it is meant.
+            let im = d.get(mask, "ImageMask")
+            let hard = !(sm is .Stream(_)) && im is .Bool(true)
             let ms = read(mut d, mask, MAX_STREAM)
             if samples(mut d, res, mask, move ms, hard) is .Some(q) {
                 let mw = q.w

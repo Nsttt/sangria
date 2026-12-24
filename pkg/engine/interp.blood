@@ -583,7 +583,9 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     c.book.sources.push(.Tile(TileUse { texture: at, inv: texels(m, tw, th), taps: taps_for(ratio), bilinear: smooth && ratio < 1.0 }))
     let source = (c.book.sources.len() - 1).to_u32()
     let shape = c.shape(move e)
-    let it = Item { op: .Image, blend: s.blend, shape: shape, clip: s.clip, smask: s.smask, alpha: s.fill_alpha, source: source, box: box }
+    // An image's own soft mask takes the place of the one in the graphics state (ISO 32000-1, 11.6.5.3).
+    let own = d.get(o, "SMask")
+    let it = Item { op: .Image, blend: s.blend, shape: shape, clip: s.clip, smask: if own is .Stream(_) { NONE } else { s.smask }, alpha: s.fill_alpha, source: source, box: box }
     if s.fill.pattern is .Null || !stencil { c.push(it); return }
     // A stencil painted with a pattern: the pattern under a soft mask made of the stencil.
     c.book.scenes.push(Scene { items: [Item { op: .Image, shape: shape, source: source, box: box }] })
@@ -948,7 +950,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .Dash => { let a: Vec<f64> = []; for q in f.list { if q is .Num(x) { a.push(x) } }; c.set_dash(mut f.s, move a, if n >= 1 { f.num[n - 1] } else { 0.0 }) },
         .State => {
             let gs = d.get(res, "ExtGState")
-            let o = d.get(gs, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            let o = d.get(gs, cos.name_text(src[f.name.0..f.name.1]))
             if is_dict(o) { c.set_state(mut d, res, o, mut f.s, depth) }
         },
         .Clip => f.pending = 1,
@@ -991,7 +993,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         },
         .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() {
             let sh = d.get(res, "Shading")
-            let o = d.get(sh, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            let o = d.get(sh, cos.name_text(src[f.name.0..f.name.1]))
             if f.s.ctm.invert() is .Some(inv) {
                 if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
                     let q = g.clone()
@@ -1008,12 +1010,12 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .FillCmyk => if n >= 4 && !c.locked { f.s.fill = device_ink(c, 2, f.num[n - 4..n]) },
         .StrokeCmyk => if n >= 4 && !c.locked { f.s.line = device_ink(c, 2, f.num[n - 4..n]) },
         .FillSpace | .StrokeSpace => if !c.locked {
-            let k = c.pick_space(mut d, res, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            let k = c.pick_space(mut d, res, cos.name_text(src[f.name.0..f.name.1]))
             if k != NONE { let i = c.ink_in(k); if v is .FillSpace { f.s.fill = i } else { f.s.line = i } }
         },
-        .FillColor => if !c.locked { f.s.fill = c.set_color(mut d, res, f.s.fill, f.num, std.text.from_utf8_lossy(src[f.name.0..f.name.1])) },
-        .StrokeColor => if !c.locked { f.s.line = c.set_color(mut d, res, f.s.line, f.num, std.text.from_utf8_lossy(src[f.name.0..f.name.1])) },
-        .Do => c.xobject(mut d, res, std.text.from_utf8_lossy(src[f.name.0..f.name.1]), f.s, depth),
+        .FillColor => if !c.locked { f.s.fill = c.set_color(mut d, res, f.s.fill, f.num, cos.name_text(src[f.name.0..f.name.1])) },
+        .StrokeColor => if !c.locked { f.s.line = c.set_color(mut d, res, f.s.line, f.num, cos.name_text(src[f.name.0..f.name.1])) },
+        .Do => c.xobject(mut d, res, cos.name_text(src[f.name.0..f.name.1]), f.s, depth),
         .Inline => {},
         .BeginText => { f.t.tm = geo.Mat.identity(); f.t.lm = geo.Mat.identity(); f.t.clip.clear() },
         .EndText => if !f.t.clip.is_empty() {
@@ -1028,7 +1030,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .TextMode => if n >= 1 { f.s.mode = f.num[n - 1].to_i64() },
         .Font => {
             let fl = d.get(res, "Font")
-            let raw = d.get_raw(fl, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            let raw = d.get_raw(fl, cos.name_text(src[f.name.0..f.name.1]))
             f.s.font = c.font_of(mut d, raw)
             if n >= 1 { f.s.size = f.num[n - 1] }
         },
@@ -1057,7 +1059,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
             let hide = false
             if f.last is .Null {
                 let pl = d.get(res, "Properties")
-                let raw = d.get_raw(pl, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+                let raw = d.get_raw(pl, cos.name_text(src[f.name.0..f.name.1]))
                 if !(raw is .Null) { let o = d.resolve(raw); let ty = d.get(o, "Type"); let tn = d.name(ty); if tn == "OCG" || tn == "OCMD" { hide = !d.oc_visible(raw) } }
             }
             f.marks.push(hide)
