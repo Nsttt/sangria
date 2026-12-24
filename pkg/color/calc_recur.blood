@@ -192,6 +192,30 @@ priv fn Recur.fragment(mut r: Recur, g: Graph, outs: [u32]) -> bool {
     // Everything else that is used is part of a turn: both results have to be the last two values.
     if outs[0] == x && outs[1] == y { r.x = 0; r.y = 1; true } else if outs[0] == y && outs[1] == x { r.x = 1; r.y = 0; true } else { false }
 }
+/// Adds the rounds of the next piece of the program, whose items begin at `items` here.
+pub fn Recur.join(mut r: Recur, o: Recur, items: u64) {
+    // A recurrence that ended goes no further.
+    if r.state != RC_ON || r.end != items {
+        if o.state != RC_DONE || r.state != RC_ENDED { r.drop() }
+        return
+    }
+    if o.state != RC_ON && o.state != RC_ENDED { return r.drop() }
+    if o.first != 0 || o.x0 != r.x || o.y0 != r.y || !r.is_closed() { return r.drop() }
+    let rounds = r.count().to_u32()
+    r.rounds.append_copy(o.rounds)
+    let at = r.segs.len()
+    r.segs.append_copy(o.segs)
+    while at < r.segs.len() {
+        r.segs[at + 3] = r.segs[at + 3] + rounds
+        at += RC_SEG
+    }
+    r.end = items + o.end
+    r.x = o.x
+    r.y = o.y
+    r.cx = o.cx
+    r.cy = o.cy
+    r.state = o.state
+}
 /// Can the last segment end here? It leaves both values reduced, so both have to be of that segment, or fit.
 priv fn Recur.is_closed(r: Recur) -> bool {
     let at = r.segs.len()

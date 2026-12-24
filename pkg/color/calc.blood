@@ -37,6 +37,8 @@ pub struct Program {
     priv temp: u64, priv scratch: u64, priv size: u64
     /// The part of it that is a recurrence, which the GPU can do too.
     priv relay: Option<Relay>
+    /// The text and the domain of a program not compiled yet, and the GPU that is being prepared for it.
+    priv waiting: Vec<u8>, priv domain: Vec<f64>, priv gpu: u64
 }
 
 /// How to run a program: `Auto` writes native code when the program is long enough to repay it.
@@ -59,24 +61,17 @@ pub fn Program.compile_in(src: [u8], domain: [f64], outputs: u32) -> Program fai
 pub fn Program.compile_with(src: [u8], domain: [f64], outputs: u32, engine: Engine) -> Program fails { Error } {
     let inputs = domain.len() / 2
     if inputs > 64 || outputs > 64 { fail .Unsupported }
-    let c = Compiler {
-        t: lex(src)?, g: Graph.new(), stack: [], code: [], frags: [], index: Map.new(), states: [], state_index: Map.new(), items: [], memo: [],
-        narrow: Narrow.new(), turns: Recur.new(), complex: false, broken: false, final: 0, marks: [], work: [],
-    }
-    let first = State { vars: [], stack: [], ranged: false }
-    for i in 0..inputs {
-        let lo = domain[2 * i]
-        let hi = domain[2 * i + 1]
-        let ok = lo <= hi
-        first.vars.push(Var { kind: REAL, lo: if ok { lo } else { std.f64.NEG_INFINITY }, hi: if ok { hi } else { std.f64.INFINITY } })
-        first.stack.push(Entry { v: i.to_u32(), kind: REAL, k: 0.0 })
-    }
-    c.run(move first)
+    let c = Compiler.starting(lex(src)?)
+    c.run(first_state(domain))
     if c.broken { fail .Malformed }
     if !c.complex && c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
+    Program.of_compiler(c, inputs, outputs, engine)
+}
+/// The program of a compiler that has run without breaking.
+pub fn Program.of_compiler(move c: Compiler, inputs: u64, outputs: u32, engine: Engine) -> Program {
     let p = Program {
         code: [], regs: 0, outputs: outputs, inputs: inputs.to_u32(), tokens: .None, steps: [], kernels: [], loops: [], shapes: [], binds: [],
-        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD, relay: .None,
+        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD, relay: .None, waiting: [], domain: [], gpu: 0,
     }
     if c.complex {
         p.tokens = .Some(std.mem.replace(mut c.t, Tokens { op: [], val: [] }))
@@ -396,7 +391,7 @@ pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], sta
 /// Is this program run by native code, at least in part?
 pub fn Program.is_native(p: Program) -> bool { p.native != 0 }
 /// Is it long enough to have native code, installed or not?
-pub fn Program.is_long(p: Program) -> bool { p.native != 0 || !p.machine.is_empty() }
+pub fn Program.is_long(p: Program) -> bool { p.native != 0 || !p.machine.is_empty() || !p.waiting.is_empty() }
 /// Rounds of the longest loop found, for tests and reports; 0 without loops.
 pub fn Program.longest_loop(p: Program) -> u64 {
     let n: u64 = 0
@@ -434,8 +429,8 @@ pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64
     }
     if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
     ws.fast = p.native != 0 && Jit.on()
-    // Installed code has no links left to follow.
-    if p.native != 0 && !ws.fast {
+    // Installed code has no links left to follow, and a program may still be waiting for [[Program.wake]].
+    if (p.native != 0 && !ws.fast) || !p.waiting.is_empty() {
         for _ in 0..n * p.outputs.to_u64() { out.push(0.0) }
         return
     }

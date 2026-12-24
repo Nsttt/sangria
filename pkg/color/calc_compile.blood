@@ -353,6 +353,7 @@ pub fn Compiler.run(mut c: Compiler, move first: State) {
         }
         if c.complex || c.broken { return }
         let after = c.leave(mut outs)
+        c.narrow.exact = c.narrow.settle && at >= end
         if ranged && !short { c.turns.follow(c.g, c.states[state.to_u64()].vars, outs, c.items.len()) }
         if ranged && !short && c.lower_narrow(state, outs) {
             c.turns.narrowed(c.items.len())

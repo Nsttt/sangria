@@ -30,6 +30,10 @@ pub fn Shading.prepare(mut s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRec
         .Mesh(m) => { r.bins = .Some(Binned.new_par(m, s.space, s.func, fwd)) }
         _ => ()
     }
+    if s.geometry is .Plane { .. } && !s.func.wake(box.w().to_u64() * box.h().to_u64()) {
+        // A damaged function paints nothing.
+        s.geometry = .Plane { domain: [1.0, 0.0, 1.0, 0.0], m: geo.Mat.identity() }
+    }
     if s.geometry is .Plane { .. } && s.func.is_long() && !box.is_empty() && box.w().to_u64() * box.h().to_u64() <= MAX_IMAGE {
         s.func.install()
         r.box = box

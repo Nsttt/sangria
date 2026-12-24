@@ -314,7 +314,7 @@ pub fn Shading.plane_with_gpu(s: Shading, k: geo.Mat, box: geo.IRect, mut out: V
         let .Some(r) = prog.relay else { return false }
         let points = box.w().to_u64() * box.h().to_u64()
         if prog.native == 0 || r.turns.count() < SH_WORTH / std.num.max(points, 1) { return false }
-        let g = Jit.gpu_start(RC_SOURCE, RC_NAME)
+        let g = if prog.gpu != 0 { prog.gpu } else { Jit.gpu_start(RC_SOURCE, RC_NAME) }
         if g == 0 { return false }
         s.plane_shared(k, box, prog, r, domain, range, g, mut out)
         return true

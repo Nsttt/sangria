@@ -73,11 +73,14 @@ pub struct Narrow {
     /// Per node: a residue of it.
     residue: Vec<Residue>
     failed: bool
+    /// The last fragment has to leave exact values, because another program goes on from there.
+    settle: bool
+    exact: bool
 }
 pub fn Narrow.new() -> Narrow {
     Narrow {
         shapes: [], index: Map.new(), instances: [], consts: [], lists: [], reps: [], after: [], valid: false, code: [], elems: [],
-        keys: [], fulls: [], inputs: [], low: [], loose: [], eager: [], residue: [], failed: false,
+        keys: [], fulls: [], inputs: [], low: [], loose: [], eager: [], residue: [], failed: false, settle: false, exact: false,
     }
 }
 pub fn Narrow.emit(mut w: Narrow, op: u8, a: u32, b: u32, c: u32, imm: u32) -> u32 {
@@ -583,12 +586,18 @@ pub fn Narrow.build(mut w: Narrow, g: Graph, outs: Vec<u32>) -> bool {
     for o in outs {
         if w.failed { break }
         let n = g.node(o)
-        if n.op == G_IN {
+        if n.op == G_IN && !(w.exact && w.reps[n.a.to_u64()].form != EXACT) {
             next.push(w.reps[n.a.to_u64()])
             w.lists.push(n.a)
             continue
         }
         w.lists.push(NONE)
+        if w.exact {
+            if !is_narrow(n) { w.failed = true; break }
+            results.push(w.ring(g, o, 16, 0))
+            next.push(REP_EXACT)
+            continue
+        }
         if n.op == G_MOD {
             let r = w.modulo(g, o, 0)
             results.push(r.lane)

@@ -1,0 +1,298 @@
+/// Compiling long straight programs in pieces, on every core. A piece begins where the stack is as low as it gets, and supposes
+/// what its values are: whole numbers in the ranges that the operators just before it give to anything. When the pieces are
+/// joined, what the one before really left has to be exactly that, or the program is compiled from beginning to end instead.
+namespace color
+
+/// Bytes of text that are worth a piece.
+const WD_PIECE: u64 = 200_000
+/// Tokens looked at for a good place to begin, and those run before it to learn the ranges.
+const WD_LOOK: u64 = 80
+const WD_WARM: u64 = 120
+
+/// The tokens of a stretch of text without braces nor comments, how they move the stack, or nothing if there is something else.
+priv struct Piece { t: Tokens, moves: i64, good: bool }
+
+priv fn lex_piece(src: [u8], from: u64, to: u64) -> Piece {
+    let t = Tokens { op: [], val: [] }
+    t.op.reserve((to - from) / 4 + 8)
+    t.val.reserve((to - from) / 4 + 8)
+    let i = from
+    while i < to {
+        let c = src[i]
+        if is_space(c) {
+            i += 1
+        } else if c >= 'a' && c <= 'z' {
+            let key: u64 = 0
+            let at = i
+            while i < to && !is_break(src[i]) {
+                if i - at >= 8 { return Piece { t: move t, moves: 0, good: false } }
+                key = (key << 8) | src[i].to_u64()
+                i += 1
+            }
+            let op = op_of(key) ?? T_IF
+            if op == T_IF || op == T_IFELSE { return Piece { t: move t, moves: 0, good: false } }
+            t.op.push(op)
+            t.val.push(0.0)
+        } else {
+            // The slice ends the number where the piece ends, which is a space.
+            let n = try lex_number(src[0..to], i, mut t)
+            let .Ok(n) = n else { return Piece { t: move t, moves: 0, good: false } }
+            i = n
+        }
+    }
+    let moves: i64 = 0
+    for j in 0..t.op.len() { moves += move_of(t, j) ?? 1_000_000_000_000 }
+    Piece { t: move t, moves: moves, good: moves < 1_000_000_000 }
+}
+/// How token `i` changes the height of the stack; `.None` if that depends on a value.
+@inline priv fn move_of(t: Tokens, i: u64) -> Option<i64> {
+    let op = t.op[i]
+    if op <= T_REAL || op == T_DUP || op == T_TRUE || op == T_FALSE { return .Some(1) }
+    if op >= T_ADD || op == T_POP { return .Some(-1) }
+    if op == T_ROLL { return .Some(-2) }
+    if op == T_COPY { return if i > 0 && t.op[i - 1] == T_INT && t.val[i - 1] >= 0.0 && t.val[i - 1] < 256.0 { .Some(t.val[i - 1].to_i64() - 1) } else { .None } }
+    .Some(0)
+}
+
+/// Where the text can be cut: after spaces, about evenly. Empty when it is not one straight list of operators.
+priv fn cuts_of(src: [u8], pieces: u64) -> Vec<u64> {
+    let i: u64 = 0
+    while i < src.len() && is_space(src[i]) { i += 1 }
+    if i >= src.len() || src[i] != '{' { return [] }
+    let end = src.len()
+    // What follows the last brace does not matter, so there has to be one near the end.
+    while end > i + 1 && src[end - 1] != '}' { end -= 1 }
+    if end <= i + 1 { return [] }
+    let out: Vec<u64> = [i + 1]
+    for k in 1..pieces {
+        let at = i + 1 + (end - i) * k / pieces
+        while at < end - 1 && !is_space(src[at]) { at += 1 }
+        if at < end - 1 && at > out[out.len() - 1] { out.push(at) }
+    }
+    out.push(end - 1)
+    out
+}
+
+/// The compiler for a program that begins in state `first`, not yet run.
+pub fn Compiler.starting(move t: Tokens) -> Compiler {
+    Compiler {
+        t: move t, g: Graph.new(), stack: [], code: [], frags: [], index: Map.new(), states: [], state_index: Map.new(), items: [], memo: [],
+        narrow: Narrow.new(), turns: Recur.new(), complex: false, broken: false, final: 0, marks: [], work: [],
+    }
+}
+/// `n` whole values at the bottom of the stack, from 0 to `most`.
+priv fn whole_state(n: u64, most: f64) -> State {
+    let s = State { vars: [], stack: [], ranged: true }
+    for i in 0..n {
+        s.vars.push(Var { kind: INT, lo: 0.0, hi: most })
+        s.stack.push(Entry { v: i.to_u32(), kind: INT, k: 0.0 })
+    }
+    s
+}
+priv fn State.same(a: State, b: State) -> bool {
+    if a.vars.len() != b.vars.len() || a.stack.len() != b.stack.len() || a.ranged != b.ranged { return false }
+    for i in 0..a.vars.len() { if a.vars[i].kind != b.vars[i].kind || a.vars[i].lo != b.vars[i].lo || a.vars[i].hi != b.vars[i].hi { return false } }
+    for i in 0..a.stack.len() { if a.stack[i].v != b.stack[i].v || a.stack[i].kind != b.stack[i].kind || a.stack[i].k.to_bits() != b.stack[i].k.to_bits() { return false } }
+    true
+}
+/// Copies tokens from..to with the braces that `Compiler.run` expects around them.
+priv fn Tokens.part(t: Tokens, from: u64, to: u64) -> Tokens {
+    let p = Tokens { op: [], val: [] }
+    p.op.reserve(to - from + 2)
+    p.val.reserve(to - from + 2)
+    p.op.push(T_OPEN)
+    p.val.push(0.0)
+    p.op.append_copy(t.op.slice(from, to))
+    p.val.append_copy(t.val.slice(from, to))
+    p.op.push(T_CLOSE)
+    p.val.push(0.0)
+    p
+}
+
+/// Where a piece may begin (tokens before `at` belong to the one before) and what it supposes then.
+priv struct Cut { at: u64, state: State }
+
+/// Looks for the first place, some tokens into a piece whose stack begins `height` high, where the stack is as low as it gets
+/// and holds small whole numbers whatever there was before.
+priv fn find_cut(p: Piece, height: i64) -> Option<Cut> {
+    let t = p.t
+    // The tokens before the first operator that joins two values may need constants from before.
+    let from: u64 = 0
+    let h = height
+    while from < WD_LOOK {
+        h += move_of(t, from) ?? 0
+        from += 1
+        if t.op[from - 1] >= T_ADD { break }
+    }
+    if h <= 0 || h > 64 { return .None }
+    let start = h
+    let low = h
+    for j in from..WD_WARM + WD_LOOK {
+        h += move_of(t, j) ?? 0
+        if h < low { low = h }
+    }
+    if low <= 0 { return .None }
+    let c = Compiler.starting(t.part(from, WD_WARM + WD_LOOK))
+    c.states.push(whole_state(start.to_u64(), 4095.0))
+    c.enter(0)
+    let at: u64 = 1
+    let outs: Vec<u32> = []
+    while at < WD_WARM + WD_LOOK - from && !c.complex && !c.broken {
+        let op = c.t.op[at]
+        at = c.step(at, 0)
+        if op >= T_ADD && from + at - 1 >= WD_WARM && c.stack.len().to_i64() == low {
+            let s = c.leave(mut outs)
+            if s.ranged { return .Some(Cut { at: from + at - 1, state: move s }) }
+        }
+    }
+    .None
+}
+
+/// Part `k` of the program: from the cut of piece k to that of piece k + 1.
+priv fn compile_part(pieces: [Piece], cuts: [Cut], k: u64) -> Option<Compiler> {
+    let last = k + 1 == pieces.len()
+    let t = pieces[k].t.part(cuts[k].at, pieces[k].t.op.len())
+    if !last {
+        // The beginning of the next piece, up to where that one starts.
+        t.op.truncate(t.op.len() - 1)
+        t.val.truncate(t.val.len() - 1)
+        t.op.append_copy(pieces[k + 1].t.op.slice(0, cuts[k + 1].at))
+        t.val.append_copy(pieces[k + 1].t.val.slice(0, cuts[k + 1].at))
+        t.op.push(T_CLOSE)
+        t.val.push(0.0)
+    }
+    let c = Compiler.starting(move t)
+    c.narrow.settle = !last
+    c.run(cuts[k].state.clone())
+    if c.complex || c.broken { return .None }
+    .Some(move c)
+}
+pub fn first_state(domain: [f64]) -> State {
+    let first = State { vars: [], stack: [], ranged: false }
+    for i in 0..domain.len() / 2 {
+        let lo = domain[2 * i]
+        let hi = domain[2 * i + 1]
+        let ok = lo <= hi
+        first.vars.push(Var { kind: REAL, lo: if ok { lo } else { std.f64.NEG_INFINITY }, hi: if ok { hi } else { std.f64.INFINITY } })
+        first.stack.push(Entry { v: i.to_u32(), kind: REAL, k: 0.0 })
+    }
+    first
+}
+
+/// Adds what `o` compiled after what `c` did. False if `o` does not begin where `c` ends.
+priv fn Compiler.join(mut c: Compiler, move o: Compiler) -> bool {
+    if !c.states[c.final.to_u64()].same(o.states[0]) || !c.narrow.ends_exact(c.items) { return false }
+    let shape_of: Vec<u32> = []
+    for i in 0..o.narrow.shapes.len() { shape_of.push(c.narrow.adopt(o.narrow.shapes[i])) }
+    let instances = c.narrow.instances.len().to_u32()
+    let consts = c.narrow.consts.len().to_u32()
+    let lists = c.narrow.lists.len().to_u32()
+    for x in o.narrow.instances { c.narrow.instances.push(Instance { shape: shape_of[x.shape.to_u64()], at: x.at + consts, vars: x.vars, after: x.after + lists, count: x.count }) }
+    c.narrow.consts.append_copy(o.narrow.consts)
+    c.narrow.lists.append_copy(o.narrow.lists)
+    c.narrow.after.append_copy(o.narrow.after)
+    let states = c.states.len().to_u32()
+    let frags = c.frags.len().to_u32()
+    let code = c.code.len()
+    c.code.append_copy(o.code)
+    for f in o.frags { c.frags.push(Frag { at: f.at + code, len: f.len, nodes: f.nodes, hash: f.hash, ins: f.ins, outs: f.outs.clone(), state: f.state + states, before: f.before + states }) }
+    let items = c.items.len()
+    for x in o.items { c.items.push(Item { frag: x.frag + (if x.narrow { instances } else { frags }), narrow: x.narrow, from: x.from, to: x.to }) }
+    c.turns.join(o.turns, items)
+    for s in o.states { c.states.push(s.clone()) }
+    c.final = o.final + states
+    true
+}
+
+/// Text shorter than this is compiled when it is read.
+pub const LATER: u64 = 262_144
+
+/// A program that is compiled by [[Program.wake]], where there are cores and a GPU to do it with. Until then it only knows how
+/// many results it has.
+pub fn Program.later(move src: Vec<u8>, domain: [f64], outputs: u32) -> Program {
+    let c = Compiler.starting(Tokens { op: [], val: [] })
+    c.complex = true
+    let p = Program.of_compiler(move c, domain.len() / 2, outputs, .Interpret)
+    p.tokens = .None
+    p.waiting = move src
+    p.domain = domain.to_vec()
+    p
+}
+/// Compiles a program that was left for later, to run on some `points`. False if it is damaged.
+pub fn Program.wake(mut p: Program, points: u64) -> bool needs { std.tasks.Tasks, Jit } {
+    if p.waiting.is_empty() { return true }
+    let src = std.mem.take(mut p.waiting)
+    let domain = std.mem.take(mut p.domain)
+    // Straight integer code this long may want the GPU, which takes its time to get ready.
+    let gpu: u64 = if src.len() / 64 >= SH_WORTH / std.num.max(points, 1) && looks_straight(src) { Jit.gpu_start(RC_SOURCE, RC_NAME) } else { 0 }
+    let r = try Program.compile_wide(src, domain, p.outputs)
+    let .Ok(q) = move r else { return false }
+    p = move q
+    p.gpu = gpu
+    true
+}
+priv fn looks_straight(src: [u8]) -> bool {
+    let braces: u64 = 0
+    let mods = false
+    for i in 0..std.num.min(src.len(), 4096) - 3 {
+        if src[i] == '{' { braces += 1 }
+        if src[i] == 'm' && src[i + 1] == 'o' && src[i + 2] == 'd' || src[i] == 'a' && src[i + 1] == 'n' && src[i + 2] == 'd' { mods = true }
+    }
+    braces == 1 && mods
+}
+/// [[Program.compile_in]] for long programs, on every core when it can be done in pieces.
+pub fn Program.compile_wide(src: [u8], domain: [f64], outputs: u32) -> Program needs { std.tasks.Tasks } fails { Error } {
+    let pieces = std.num.min(std.tasks.Tasks.width(), src.len() / WD_PIECE)
+    if pieces >= 3 && domain.len() == 4 && outputs <= 64 {
+        if compile_parts(src, domain, pieces) is .Some(c) {
+            if c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
+            return Program.of_compiler(c, 2, outputs, .Auto)
+        }
+    }
+    Program.compile_with(src, domain, outputs, .Auto)?
+}
+priv fn compile_parts(src: [u8], domain: [f64], count: u64) -> Option<Compiler> needs { std.tasks.Tasks } {
+    let at = cuts_of(src, count)
+    if at.len() < 4 { return .None }
+    let numbers: Vec<u64> = []
+    for i in 0..at.len() - 1 { numbers.push(i) }
+    let pieces = std.tasks.par_map(numbers, { i => lex_piece(src, at[i], at[i + 1]) })
+    let heights: Vec<i64> = [(domain.len() / 2).to_i64()]
+    for p in pieces {
+        if !p.good || p.t.op.len() < 4 * WD_WARM { return .None }
+        heights.push(heights[heights.len() - 1] + p.moves)
+    }
+    let found = std.tasks.par_map(numbers, { k => if k == 0 { Option<Cut>.Some(Cut { at: 0, state: first_state(domain) }) } else { find_cut(pieces[k], heights[k]) } })
+    let cuts: Vec<Cut> = []
+    for f in move found {
+        let .Some(c) = move f else { return .None }
+        cuts.push(move c)
+    }
+    let parts = std.tasks.par_map(numbers, { k => compile_part(pieces, cuts, k) })
+    let all: Option<Compiler> = .None
+    for p in move parts {
+        let .Some(c) = move p else { return .None }
+        if all is .None { all = .Some(move c) } else {
+            let .Some(a) = std.mem.replace(mut all, Option<Compiler>.None) else { return .None }
+            if !a.join(move c) { return .None }
+            all = .Some(move a)
+        }
+    }
+    all
+}
+
+/// Are the values that the last item leaves exact? After f64 code they always are.
+priv fn Narrow.ends_exact(w: Narrow, items: [Item]) -> bool { !items.is_empty() && (w.exact || !items[items.len() - 1].narrow) }
+/// The number of a shape like `s`, which may be new here.
+priv fn Narrow.adopt(mut w: Narrow, s: Shape) -> u32 {
+    let h = stir(stir(stir(hash_words(s.code), s.elems.to_u64()), s.fulls.to_u64()), s.ins.to_u64())
+    for r in s.outs { h = stir(h, r.to_u64()) }
+    if w.index.lookup(h) is .Some(i) {
+        let o = i.to_u64()
+        if w.shapes[o].ins == s.ins && w.shapes[o].code.view_of().eq(s.code) && w.shapes[o].outs.view_of().eq(s.outs) && w.shapes[o].elems == s.elems && w.shapes[o].fulls == s.fulls { return i }
+    }
+    let id = w.shapes.len().to_u32()
+    w.index.insert(h, id)
+    w.shapes.push(s.clone())
+    id
+}
