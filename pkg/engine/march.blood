@@ -38,13 +38,19 @@ fn stride(v: [f64], k: u64) -> Option<(f64, f64)> {
     .Some((dx, dy))
 }
 
-/// Eight ASCII digits as a number, first digit in the lowest byte. The caller has checked that they are digits.
+/// `v` as eight decimal digits, one per byte, the last one lowest.
+fn bcd(v: u64) -> u64 {
+    let out: u64 = 0
+    let q = v
+    for k in 0..8u32 { out |= (q % 10) << (k * 8); q /= 10 }
+    out
+}
+/// Sum of two numbers in that form, without the carry out of the eighth digit.
 @inline @overflow(wrap)
-fn digits8(w0: u64) -> u64 {
-    let w = w0 & 0x0f0f0f0f0f0f0f0f
-    w = (w * 10 + (w >> 8)) & 0x00ff00ff00ff00ff
-    w = (w * 100 + (w >> 16)) & 0x0000ffff0000ffff
-    (w * 10000 + (w >> 32)) & 0xffffffff
+fn bcd_add(a: u64, b: u64) -> u64 {
+    // With 246 more in every byte, those that reach ten carry and end between 0 and 9; the others keep their high half set.
+    let t = a + (b + 0xf6f6f6f6f6f6f6f6)
+    (t - ((t >> 4) & 0x0606060606060606)) & 0x0f0f0f0f0f0f0f0f
 }
 
 /// How many more figures follow `s[b..c]` with the same step as from `s[a..b]` to it, none of them ending past `stop`.
@@ -58,8 +64,9 @@ fn follow(s: [u8], a: u64, b: u64, c: u64, stop: u64) -> u64 {
     let last: [u8; 176] = [0; 176]
     let place: [u64; 16] = [0; 16]
     let blank: [u32; 16] = [0; 16]
-    let value: [i64; 16] = [0; 16]
-    let step: [i64; 16] = [0; 16]
+    // The numbers and their steps as digits. A step back is a step forward of what is left to a hundred million.
+    let value: [u64; 16] = [0; 16]
+    let step: [u64; 16] = [0; 16]
     let moving: u64 = 0
     let i: u64 = 0
     while i < len {
@@ -77,8 +84,8 @@ fn follow(s: [u8], a: u64, b: u64, c: u64, stop: u64) -> u64 {
             for k in i..e { v = v * 10 + (s[b + k] - '0').to_i64(); u = u * 10 + (s[a + k] - '0').to_i64() }
             place[moving] = b + e - 8
             blank[moving] = ((8 - (e - i)) * 8).to_u32()
-            value[moving] = v
-            step[moving] = v - u
+            value[moving] = bcd(v.to_u64())
+            step[moving] = bcd((v - u + 100_000_000).to_u64() % 100_000_000)
             moving += 1
         }
         for k in i..e { keep[k] = if same { 255 } else { 0 }; last[k] = s[b + k] }
@@ -88,8 +95,7 @@ fn follow(s: [u8], a: u64, b: u64, c: u64, stop: u64) -> u64 {
     if moving == 0 { return 0 }
     let count: u64 = 0
     let shift = len
-    let ones = 0x3030303030303030u64
-    let high = 0xf0f0f0f0f0f0f0f0u64
+    let zeros = 0x3030303030303030u64
     while b + shift + len <= stop && b + shift + len + 16 <= s.len() {
         let at = b + shift
         let o: u64 = 0
@@ -101,12 +107,13 @@ fn follow(s: [u8], a: u64, b: u64, c: u64, stop: u64) -> u64 {
         }
         if !ok { break }
         for k in 0..moving {
+            // Read with the last digit lowest; bytes before the number count as zeros.
+            let w = std.bytes.load_u64_le(s, place[k] + shift).swap_bytes()
             let z = blank[k]
-            let w = std.bytes.load_u64_le(s, place[k] + shift)
-            // Bytes before the number count as zeros.
-            if z > 0 { w = ((w >> z) << z) | (ones & ((1u64 << z) - 1)) }
-            value[k] = value[k] + step[k]
-            if (w & high) != ones || ((w + 0x0606060606060606) & high) != ones || digits8(w).to_i64() != value[k] { ok = false; break }
+            w = if z > 0 { ((w ^ zeros) << z) >> z } else { w ^ zeros }
+            let v = bcd_add(value[k], step[k])
+            value[k] = v
+            if w != v { ok = false }
         }
         if !ok { break }
         count += 1
