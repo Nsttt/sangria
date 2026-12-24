@@ -510,7 +510,21 @@ fn fill_floats(mut v: Vec<f32>, n: u64) {
 
 /// The whole chain over the pixels of `box`, premultiplied RGBA, in `out`.
 @overflow(wrap)
-fn chain_rows(q: Chain, box: geo.IRect, mut out: Vec<f32>) {
+fn chain_rows(q: Chain, box: geo.IRect, mut out: Vec<f32>) { rows_of(q, q.parts.len(), false, box, mut out) }
+
+/// Coverage of what the clips of the first `parts` parts leave.
+fn chain_mask(q: Chain, parts: u64, box: geo.IRect, mut out: rast.Mask) {
+    let px: Vec<f32> = []
+    rows_of(q, std.num.min(parts, q.parts.len()), true, box, mut px)
+    out.box = box
+    out.data.clear()
+    let i: u64 = 3
+    while i < px.len() { out.data.push(std.f32.clamp(px[i] * 255.0f32 + 0.5f32, 0.0, 255.0).to_u8()); i += 4 }
+}
+
+/// With `bare`, only what is left at the end is painted.
+@overflow(wrap)
+fn rows_of(q: Chain, parts: u64, bare: bool, box: geo.IRect, mut out: Vec<f32>) {
     let w = box.w().to_u64()
     let h = box.h().to_u64()
     fill_floats(mut out, w * h * 4)
@@ -525,7 +539,7 @@ fn chain_rows(q: Chain, box: geo.IRect, mut out: Vec<f32>) {
     let b1 = r.n
     let share = 1.0f32 / SUB.to_f32()
     let moved: u64 = MISSING_PART
-    for p in 0..q.parts.len() {
+    for p in 0..parts {
         let part: view Part = q.parts[p]
         for g in 0..part.cores.len() {
             // Rows in pieces can come back to the fast form in blocks that look dead.
@@ -550,6 +564,7 @@ fn chain_rows(q: Chain, box: geo.IRect, mut out: Vec<f32>) {
                 let s = part.steps[k]
                 s.rgb = [s.rgb[0] * share, s.rgb[1] * share, s.rgb[2] * share]
                 s.a = s.a * share
+                if bare { s = Step { clip: NONE, rgb: [0.0, 0.0, 0.0], a: 0.0 } }
                 let t = part.rings[k]
                 t.x = t.x - ox
                 let cut = part.cuts[k]

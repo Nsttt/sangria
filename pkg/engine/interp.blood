@@ -296,7 +296,7 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
 /// Stores the items built so far as a scene and puts `saved` back.
 fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
     let mine = std.mem.replace(mut c.items, move saved)
-    if mine.len() >= CHAIN_MIN { c.find_chains(mut mine) }
+    if mine.len() >= CHAIN_MIN || c.book.chains.len() > 0 { c.find_chains(mut mine) }
     c.settle()
     c.measure_stamps()
     if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
@@ -822,7 +822,7 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
             let id = c.book.tapes.len()
             c.book.tapes.push(Tape.at(0))
             on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth)
-            if !t.runs.is_empty() || !t.marches.is_empty() { c.book.tapes[id] = move t }
+            if !t.runs.is_empty() || !t.marches.is_empty() || !t.floods.is_empty() { c.book.tapes[id] = move t }
             i += 1
         }
     }
@@ -835,6 +835,7 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
     let slow: u64 = 0
     let run: u64 = 0
     let march: u64 = 0
+    let flood: u64 = 0
     let size: u64 = 0
     let v = t.nums.view_of()
     for op in t.ops {
@@ -889,6 +890,31 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
                 }
             }
             k += w + 2
+            if !c.tick() { return false }
+        }
+        else if op == T_FLOODS {
+            let r = t.flood_runs[flood]
+            flood += 1
+            if !c.flood_run(mut f, t, r, id) {
+                let p = geo.Path.new()
+                for i in r.from..r.from + r.n {
+                    let q = t.floods[i]
+                    q.path(t, mut p)
+                    c.flood_once(mut d, res, mut f, p, q, depth)
+                    if !c.tick() { return false }
+                }
+            }
+            k += r.w
+            if !c.tick() { return false }
+        }
+        else if op >= T_CLIP {
+            f.num.clear()
+            let w = SIMPLE[(op - T_CLIP).to_u64()]
+            for i in k..k + w { f.num.push(v[i]) }
+            k += w
+            let z: Verb = if op == T_CLIP { .Clip } else if op == T_EOCLIP { .EoClip } else if op == T_END { .EndPath } else if op == T_EOFILL { .EoFill } else if op == T_SAVE { .Save } else if op == T_RESTORE { .Restore }
+                else if op == T_RGB { .FillRgb } else if op == T_GRAY { .FillGray } else if op == T_CMYK { .FillCmyk } else if op == T_SPACE { .FillSpace } else { .FillColor }
+            if op == T_SPACE { if !c.locked { f.s.fill = c.ink_in(v[k - 1].to_u32()) } } else { c.exec(mut d, res, src, mut f, z, 0, depth) }
             if !c.tick() { return false }
         }
         else {

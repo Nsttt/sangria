@@ -1,0 +1,126 @@
+namespace engine
+
+/// Figures as the tape has them, written out: how many points and the coordinates of each.
+fn figures(v: Vec<Tape>) -> (Vec<u64>, Vec<f64>, u64) {
+    let sizes: Vec<u64> = []
+    let out: Vec<f64> = []
+    let marched: u64 = 0
+    for t in v {
+        let k: u64 = 0
+        let r: u64 = 0
+        let z: u64 = 0
+        let s: u64 = 0
+        for o in t.ops {
+            assert o == T_SEGMENTS || o == T_POLYGONS || o == T_MARCH || o == T_SLOW
+            if o == T_SLOW { sizes.push(1); continue }
+            if o == T_MARCH {
+                let m = t.marches[z]
+                z += 1
+                for q in unroll(m, t.nums.view_of()[k..k + m.points * 2 + 2], 0, m.n) { out.push(q) }
+                for _ in 0..m.n { sizes.push(m.points + if m.fill { 100 } else { 0 }) }
+                k += m.points * 2 + 2
+                marched += m.n
+                continue
+            }
+            let (n, w) = t.runs[r]
+            r += 1
+            for i in k..k + w { out.push(t.nums[i]) }
+            for i in 0..n { sizes.push(if o == T_POLYGONS { t.sizes[s + i].to_u64() + 100 } else { 2 }) }
+            if o == T_POLYGONS { s += n }
+            k += w
+        }
+        assert k == t.nums.len()
+    }
+    (move sizes, move out, marched)
+}
+
+@overflow(wrap)
+fn dice(mut x: u64, n: u64) -> u64 { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); (x >> 20) % n }
+
+test "rows read as text give the figures that were written, with every kind of accident in the middle" {
+    provide { std.tasks.PoolTasks } {
+        let marched: u64 = 0
+        for seed in 1u64..40 {
+            let x = seed * 104729
+            let s = std.bytes.Bytes.new()
+            let sizes: Vec<u64> = []
+            let want: Vec<f64> = []
+            s.push_str("0.5 g ")
+            sizes.push(1)
+            for _ in 0..12u64 {
+                let px = dice(mut x, 2000).to_i64() - 300
+                let py = dice(mut x, 120000).to_i64()
+                let dx = dice(mut x, 30).to_i64() - 9
+                let dy = if dice(mut x, 3) == 0 { dice(mut x, 5).to_i64() } else { 0i64 }
+                let kind = dice(mut x, 3)
+                let tail = [" ", ".0 ", ". ", "\n"][dice(mut x, 4)]
+                let n = 1 + dice(mut x, 60)
+                let trip = dice(mut x, 80)
+                let what = dice(mut x, 7)
+                for i in 0..n {
+                    let a = px + i.to_i64() * dx
+                    let b = py + i.to_i64() * dy
+                    // One figure of the row is not like the rest.
+                    if i == trip && what == 1 { a += 1 }
+                    if i == trip && what == 2 { s.push_str("% 12 34 m\n") }
+                    if i == trip && what == 3 { s.push_str("/G gs ") ; sizes.push(1) }
+                    let odd = i == trip && what == 4
+                    let t = if i == trip && what == 5 { ".25 " } else { tail }
+                    let more = if i == trip && what == 5 { if a < 0 { -0.25 } else { 0.25 } } else { 0.0 }
+                    let af = a.to_f64() + more
+                    // "-0.25" is not -0 with a fraction: written by hand below only for whole numbers.
+                    if a == 0 && more != 0.0 { more = 0.25; af = 0.25 }
+                    s.push_i64(a); s.push_str(t); s.push_i64(b)
+                    if kind == 0 {
+                        s.push_str(" m\n"); s.push_i64(a + if odd { 3i64 } else { 1i64 }); s.push_str(" "); s.push_i64(b); s.push_str(" l S\n")
+                        for q in [af, b.to_f64(), (a + if odd { 3i64 } else { 1i64 }).to_f64(), b.to_f64()] { want.push(q) }
+                        sizes.push(2)
+                    } else if kind == 1 {
+                        s.push_str(if odd { " 7 9 re f " } else { " 7 8 re f " })
+                        let h = if odd { 9.0 } else { 8.0 }
+                        for q in [af, b.to_f64(), af + 7.0, b.to_f64(), af + 7.0, b.to_f64() + h, af, b.to_f64() + h] { want.push(q) }
+                        sizes.push(104)
+                    } else {
+                        s.push_str(" m "); s.push_i64(a + 5); s.push_str(" "); s.push_i64(b); s.push_str(" l "); s.push_i64(a + 5); s.push_str(" "); s.push_i64(b + 6); s.push_str(if odd { " l h f\n" } else { " l f\n" })
+                        for q in [af, b.to_f64(), (a + 5).to_f64(), b.to_f64(), (a + 5).to_f64(), (b + 6).to_f64()] { want.push(q) }
+                        sizes.push(103)
+                    }
+                }
+            }
+            for c in [1_000_000u64, 700, 90] {
+                let v = tapes(s, c)
+                let whole_ = true
+                for t in v { for o in t.ops { if o < T_SLOW { whole_ = false } } }
+                // Chunks of a few figures tear some of them; the other test looks at those.
+                if !whole_ { assert c < 1000; continue }
+                let (a, b, m) = figures(v)
+                assert a == sizes
+                assert b == want
+                marched += m
+            }
+        }
+        assert marched > 3000
+    }
+}
+
+test "a row stops where the text stops being the same figure" {
+    provide { std.tasks.PoolTasks } {
+        // Nine squares, then one more with an operator that only begins with f.
+        let s = std.bytes.Bytes.new()
+        s.push_str("0 g\n")
+        for i in 10u64..19 { s.push_u64(i * 3); s.push_str(" 40 2 2 re f\n") }
+        s.push_str("57 40 2 2 re f*\n60 40 2 2 re fx")
+        let v = tapes(s, 1_000_000)
+        assert v[0].marches.len() == 1 && v[0].marches[0].n == 9
+        assert v[0].slow.len() == 3
+        // Letters where digits were expected, and digits that spell another number.
+        for (bad, n) in [("5a 40 2 2 re f\n", 9u64), ("58 40 2 2 re f\n", 9u64), ("57 40 2 3 re f\n", 9u64), ("57 40 2 2 re f\n", 10u64)] {
+            let q = std.bytes.Bytes.new()
+            q.push_str("0 g\n")
+            for i in 10u64..19 { q.push_u64(i * 3); q.push_str(" 40 2 2 re f\n") }
+            q.push_str(bad)
+            q.push_str("                          0 g")
+            assert tapes(q, 1_000_000)[0].marches[0].n == n
+        }
+    }
+}

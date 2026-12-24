@@ -42,6 +42,9 @@ pub struct Clip {
     pub masked: bool,
     /// Something without a node of its own (a plain rectangle) made `box` smaller since the parent.
     pub cut: bool = false,
+    /// Not a shape but the first `parts` parts of a chain: what all its clips leave.
+    pub chain: u32 = NONE,
+    pub parts: u64 = 0,
     /// In-place reuse: the only child that may consume this node's mask, once items pass `need`.
     pub heir: u32 = NONE,
     pub need: i64 = -1,

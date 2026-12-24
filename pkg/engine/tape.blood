@@ -24,6 +24,24 @@ pub const T_SEGMENTS: u8 = 10
 pub const T_POLYGONS: u8 = 11
 /// One figure repeated at a constant step: see `march.blood`. Its points and the step are in `nums`.
 pub const T_MARCH: u8 = 12
+/// Operators that only need their numbers, in the order of `SIMPLE`, which has how many: W, W*, n, f*, q, Q, rg, g, k, cs with a
+/// device space (its number is the space's index), and sc or scn with one, three or four numbers.
+pub const T_CLIP: u8 = 13
+pub const T_EOCLIP: u8 = 14
+pub const T_END: u8 = 15
+pub const T_EOFILL: u8 = 16
+pub const T_SAVE: u8 = 17
+pub const T_RESTORE: u8 = 18
+pub const T_RGB: u8 = 19
+pub const T_GRAY: u8 = 20
+pub const T_CMYK: u8 = 21
+pub const T_SPACE: u8 = 22
+pub const T_COLOR1: u8 = 23
+pub const T_COLOR3: u8 = 24
+pub const T_COLOR4: u8 = 25
+const SIMPLE: [u64; 13] = [0, 0, 0, 0, 0, 0, 3, 1, 4, 1, 1, 3, 4]
+/// A clip and a fill of everything under it, again and again: see `flood.blood`.
+pub const T_FLOODS: u8 = 26
 
 pub struct Tape {
     pub start: u64,
@@ -36,8 +54,12 @@ pub struct Tape {
     /// For each run: the box of its points, and the longest segment (squared) or the widest and tallest polygon.
     pub bounds: Vec<[f64; 6]>,
     pub marches: Vec<March>,
+    pub floods: Vec<Flood>,
+    pub flood_runs: Vec<FloodRun>,
+    /// Path operators of the clips in `floods`.
+    pub outlines: Vec<u8>,
 }
-fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [], bounds: [], marches: [] } }
+fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [], bounds: [], marches: [], floods: [], flood_runs: [], outlines: [] } }
 
 /// Skips a string, hex string or dictionary that opens at `i`; answers the position after it.
 @overflow(wrap)
@@ -75,9 +97,9 @@ fn Tape.polygon(mut t: Tape) -> u64 {
         k -= 1
         points += 1
     }
-    // What comes before has to be a finished object, not more of this path. At the start of a tape only the interpreter knows,
-    // and it looks: a run on top of an open path is taken apart.
-    if k > 0 { let b = t.ops[k - 1]; if b < T_STROKE || b == T_SLOW { return 0 } }
+    // What comes before has to be a finished object, not more of this path. At the start of a tape and after
+    // other operators only the interpreter knows, and it looks: a run on top of an open path is taken apart.
+    if k > 0 { let b = t.ops[k - 1]; if b < T_STROKE { return 0 } }
     if t.ops[m - 1] == T_RECT {
         let n = t.nums.len()
         let x = t.nums[n - 4]
@@ -109,6 +131,37 @@ fn box_of(v: [f64]) -> [f64; 4] {
 }
 @inline fn widen(b: [f64; 6], q: [f64; 4], u: f64, v: f64) -> [f64; 6] {
     [std.f64.min(b[0], q[0]), std.f64.min(b[1], q[1]), std.f64.max(b[2], q[2]), std.f64.max(b[3], q[3]), std.f64.max(b[4], u), std.f64.max(b[5], v)]
+}
+
+@inline fn colors(have: u64) -> u8 { if have == 3 { T_COLOR3 } else if have == 1 { T_COLOR1 } else if have == 4 { T_COLOR4 } else { T_SLOW } }
+
+/// Index of the device color space a `cs` names, or 3.
+fn device_space(s: [u8]) -> u64 {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && CLASS[s[a].to_u64()] == 1 { a += 1 }
+    while b > a && CLASS[s[b - 1].to_u64()] == 1 { b -= 1 }
+    let n = s[a..b]
+    if std.slice.eq(n, b"/DeviceRGB") { 1 } else if std.slice.eq(n, b"/DeviceGray") { 0 } else if std.slice.eq(n, b"/DeviceCMYK") { 2 } else { 3 }
+}
+
+/// Does the operator `s[a..i]`, whose operands begin at `begin`, change nothing? It may take with it the marked-content operator
+/// it closes when there is nothing in between.
+fn Tape.neutral(mut t: Tape, s: [u8], begin: u64, a: u64, i: u64, have: u64, num: [f64; 6]) -> bool {
+    let c = s[a]
+    let e = if i - a > 1 { s[a + 1] } else { 0u8 }
+    if i - a == 2 && c == 'r' && e == 'i' { return true }
+    if i - a == 2 && c == 'c' && e == 'm' && have == 6 && num[0] == 1.0 && num[1] == 0.0 && num[2] == 0.0 && num[3] == 1.0 && num[4] == 0.0 && num[5] == 0.0 { return true }
+    if i - a == 3 && c == 'E' && e == 'M' && s[a + 2] == 'C' {
+        let m = t.ops.len()
+        if m == 0 || t.ops[m - 1] != T_SLOW { return false }
+        let (_, z) = t.slow[t.slow.len() - 1]
+        if z < 3 || s[z - 3] != 'B' || s[z - 1] != 'C' || !(s[z - 2] == 'D' || s[z - 2] == 'M') || (z > 3 && (CLASS[s[z - 4].to_u64()] & 3) == 0) { return false }
+        let _ = t.ops.try_pop()
+        let _ = t.slow.try_pop()
+        return true
+    }
+    false
 }
 
 /// Tokenizes operators from `t.end` until one of them ends at or after `stop`.
@@ -150,8 +203,21 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
                 if c == 'l' && have == 2 { code = T_LINE } else if c == 'm' && have == 2 { code = T_MOVE } else if c == 'c' && have == 6 { code = T_CURVE }
                 else if c == 'v' && have == 4 { code = T_CURVE_V } else if c == 'y' && have == 4 { code = T_CURVE_Y } else if c == 'h' && have == 0 { code = T_CLOSE }
                 else if c == 'S' && have == 0 { code = T_STROKE } else if (c == 'f' || c == 'F') && have == 0 { code = T_FILL }
-            } else if i - a == 2 && c == 'r' && s[a + 1] == 'e' && have == 4 { code = T_RECT }
+                else if c == 'W' && have == 0 { code = T_CLIP } else if c == 'n' && have == 0 { code = T_END } else if c == 'q' && have == 0 { code = T_SAVE } else if c == 'Q' && have == 0 { code = T_RESTORE }
+                else if c == 'g' && have == 1 { code = T_GRAY } else if c == 'k' && have == 4 { code = T_CMYK }
+            } else if i - a == 2 {
+                let e = s[a + 1]
+                if c == 'r' && e == 'e' && have == 4 { code = T_RECT } else if c == 'r' && e == 'g' && have == 3 { code = T_RGB }
+                else if c == 'W' && e == '*' && have == 0 { code = T_EOCLIP } else if c == 'f' && e == '*' && have == 0 { code = T_EOFILL }
+                else if c == 's' && e == 'c' { code = colors(have) }
+            } else if i - a == 3 && c == 's' && s[a + 1] == 'c' && s[a + 2] == 'n' { code = colors(have) }
         }
+        if code == T_SLOW && i - a <= 3 {
+            // Pairs with nothing between them and operators that never draw leave no trace.
+            if t.neutral(s, begin, a, i, have, num) { t.end = i; have = 0; plain = true; begin = i; if i >= stop { return }; continue }
+            if have == 0 && i - a == 2 && c == 'c' && s[a + 1] == 's' { let v = device_space(s[begin..a]); if v < 3 { code = T_SPACE; num[0] = v.to_f64(); have = 1 } }
+        }
+        if code == T_RESTORE && t.ops.len() > 0 && t.ops[t.ops.len() - 1] == T_SAVE { let _ = t.ops.try_pop(); t.end = i; have = 0; plain = true; begin = i; if i >= stop { return }; continue }
         if code == T_SLOW {
             // An inline image is data up to EI: only the interpreter knows how to walk it, so the chunk stops being trustworthy.
             if i - a == 2 && c == 'B' && s[a + 1] == 'I' { t.slow.push((begin, n)); t.ops.push(T_SLOW); t.end = n; return }
@@ -173,7 +239,7 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
                 let v = q[3] - q[1]
                 t.bounds[r] = widen(t.bounds[r], [std.f64.min(q[0], q[2]), std.f64.min(q[1], q[3]), std.f64.max(q[0], q[2]), std.f64.max(q[1], q[3])], u * u + v * v, 0.0)
                 figure = if more { 2 } else { 1 }
-            } else if code == T_FILL { figure = t.polygon() }
+            } else if code == T_FILL && !t.flood() { figure = t.polygon() } else if code == T_FILL { figure = 3 }
             if figure > 0 {
                 // `one` and `two` are where the two figures before this one end.
                 row = if figure == 2 { row + 1 } else { 1 }
@@ -181,6 +247,7 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
                 one = two
                 two = i
                 if row >= 3 && i < stop { let e = t.march(s, from, one, i, stop); if e != i { i = e; row = 0 } }
+            } else if code == T_EOFILL && t.flood() {
             } else {
                 for q in 0..have { t.nums.push(num[q]) }
                 t.ops.push(code)
@@ -224,7 +291,8 @@ fn chunk_start(s: [u8], from: u64) -> u64 {
     for _ in 0..64u64 {
         if i == 0 || i >= s.len() || i > first + 4096 { break }
         let c = s[i - 1]
-        if (c == 'S' || c == 'f' || c == 'n' || c == 's' || c == 'F') && i >= 2 && (CLASS[s[i - 2].to_u64()] & 7) != 0 { return i }
+        if i >= 2 && (CLASS[s[i - 2].to_u64()] & 7) != 0 && (c == 'S' || c == 'f' || c == 's' || c == 'F') { return i }
+        if i >= 3 && c == '*' && s[i - 2] == 'f' && (CLASS[s[i - 3].to_u64()] & 7) != 0 { return i }
         i = after_operator(s, i)
     }
     first

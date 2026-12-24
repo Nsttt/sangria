@@ -45,7 +45,8 @@ fn clip_mask(book: Book, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEn
         let id = todo[i]
         let n = book.clips[id.to_u64()]
         let m = rast.Mask.new()
-        rast.fill(book.edges[n.shape.to_u64()], if n.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box.meet(n.box), true, mut s, mut m)
+        if n.chain != NONE { let b = box.meet(n.box); if !b.is_empty() { chain_mask(book.chains[n.chain.to_u64()], n.parts, b, mut m) } }
+        else { rast.fill(book.edges[n.shape.to_u64()], if n.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box.meet(n.box), true, mut s, mut m) }
         let top = stack.len()
         if top > 0 {
             let p = book.clips[stack[top - 1].id.to_u64()]

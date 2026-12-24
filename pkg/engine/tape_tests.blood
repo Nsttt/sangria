@@ -10,15 +10,27 @@ fn total(v: Vec<Tape>) -> (u64, f64, u64, u64) {
     for t in v {
         let k: u64 = 0
         let r: u64 = 0
+        let z: u64 = 0
         slow += t.slow.len()
         for o in t.ops {
             if o == T_SLOW { continue }
             if o == T_STROKE || o == T_FILL { paints += 1; continue }
+            if o >= T_CLIP && o != T_FLOODS { let c = SIMPLE[(o - T_CLIP).to_u64()]; for i in k..k + c { sum += t.nums[i] }; n += c; k += c; continue }
             if o == T_RECT {
                 let (x, y, w, h) = (t.nums[k], t.nums[k + 1], t.nums[k + 2], t.nums[k + 3])
                 k += 4
                 n += 8
                 for q in [x, y, x + w, y, x + w, y + h, x, y + h] { sum += q }
+                continue
+            }
+            if o == T_MARCH {
+                let m = t.marches[z]
+                z += 1
+                let u = unroll(m, t.nums.view_of()[k..k + m.points * 2 + 2], 0, m.n)
+                for q in u { sum += q }
+                n += u.len()
+                paints += m.n
+                k += m.points * 2 + 2
                 continue
             }
             let c: u64 = if o == T_SEGMENTS || o == T_POLYGONS { r += 1; paints += t.runs[r - 1].0; t.runs[r - 1].1 } else { [2u64, 2, 6, 4, 4, 0][o.to_u64()] }
@@ -37,7 +49,7 @@ test "a tape keeps operands, slow operators and stroke runs" {
         let v = tapes(s, 1000)
         assert v.len() == 1
         assert v[0].runs[0].0 == 2 && v[0].runs[0].1 == 8
-        assert v[0].nums.len() == 8 + 4 + 4
+        assert v[0].nums.len() == 8 + 8 + 4
         assert v[0].slow.len() == 4
     }
 }

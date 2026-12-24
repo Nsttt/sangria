@@ -20,7 +20,9 @@ const PART: u64 = 512
 @derive(Copy) struct Core { x: f32, y: f32, r: f32, sides: u64 = 0, at: u64 = 0 }
 
 struct Part { rings: Vec<Ring>, steps: Vec<Step>, edges: Vec<f32>, cores: Vec<Core>, drift: Vec<f32>, cuts: Vec<geo.IRect> }
-struct Chain { parts: Vec<Part>, last: [f32; 3] }
+/// `flow` is the run of the tape it comes from, until it is prepared.
+struct Chain { flow: Option<Flow>, parts: Vec<Part>, last: [f32; 3] }
+@derive(Copy) struct Flow { tape: u32, from: u64, n: u64, m: geo.Mat }
 
 /// Where shape `shape` waits in `pending`, whose `at` only grows; its length when it is not there.
 fn waiting(p: [Pending], shape: u32) -> u64 {
@@ -49,6 +51,7 @@ fn covers_box(p: geo.Path, m: geo.Mat, box: geo.IRect) -> bool {
 fn Ctx.floods(c: Ctx, it: Item) -> bool {
     if !(it.op is .Fill) || it.source != NONE || it.alpha < 1.0 || !(it.blend is .Normal) || it.smask != NONE || it.clip == NONE { return false }
     let box = c.book.clips[it.clip.to_u64()].box
+    if c.book.clips[it.clip.to_u64()].chain != NONE { return false }
     if it.box != box { return false }
     if it.shape == NONE { return true }
     let k = waiting(c.pending, it.shape)
@@ -59,19 +62,25 @@ fn Ctx.floods(c: Ctx, it: Item) -> bool {
 }
 
 /// The clips between `from` (left out) and `to`, outermost first; false when `to` does not come from `from`.
-fn Ctx.between(c: Ctx, from: u32, to: u32, rgb: [f32; 3], mut out: Vec<Step>) -> bool {
+fn Ctx.between(c: Ctx, from: u32, to: u32, rgb: [f32; 3], mut pieces: Vec<Piece>) -> bool {
+    let z = pieces.len() - 1
+    let out = std.mem.take(mut pieces[z].steps)
     let at = out.len()
     let k = to
     while k != from {
-        if k == NONE || out.len() - at >= 64 || c.book.clips[k.to_u64()].depth <= c.book.clips[from.to_u64()].depth { out.truncate(at); return false }
+        if k == NONE || out.len() - at >= 64 || c.book.clips[k.to_u64()].chain != NONE || c.book.clips[k.to_u64()].depth <= c.book.clips[from.to_u64()].depth { out.truncate(at); pieces[z].steps = move out; return false }
         out.push(Step { clip: k, rgb: rgb, a: 1.0 })
         k = c.book.clips[k.to_u64()].parent
     }
     let i = at
     let j = out.len()
     while i + 1 < j { j -= 1; let t = out[i]; out[i] = out[j]; out[j] = t; i += 1 }
+    pieces[z].steps = move out
     true
 }
+
+/// A stretch of a chain: clips of the display list, or a run still in the tape. `before` is the color its first clip cuts into.
+struct Piece { steps: Vec<Step>, flow: Option<Flow>, before: Option<[f32; 3]>, node: u32 = NONE }
 
 /// Finds the chains of a scene and turns each into one item. Runs before the outlines are flattened, as most never need it.
 fn Ctx.find_chains(mut c: Ctx, mut items: Vec<Item>) needs { std.tasks.Tasks } {
@@ -79,15 +88,42 @@ fn Ctx.find_chains(mut c: Ctx, mut items: Vec<Item>) needs { std.tasks.Tasks } {
     let n = items.len()
     let any = false
     while i < n {
-        if !c.floods(items[i]) { i += 1; continue }
-        let steps: Vec<Step> = [Step { clip: items[i].clip, rgb: [0.0, 0.0, 0.0], a: 0.0 }]
+        let run = items[i].op is .Chain
+        if !run && !c.floods(items[i]) { i += 1; continue }
+        let pieces: Vec<Piece> = []
+        let parent = items[i].clip
+        let box = items[i].box
+        let count: u64 = 1
+        if !run {
+            let first = c.book.clips[parent.to_u64()]
+            pieces.push(Piece { steps: [Step { clip: parent, rgb: [0.0, 0.0, 0.0], a: 0.0 }], flow: .None, before: .None })
+            parent = first.parent
+            box = first.box
+        } else { count = c.take_flow(items[i], .None, mut pieces) }
+        // The clip that holds after the last item, and its color.
+        let node = if run { items[i].mate } else { items[i].clip }
+        let last = if run { c.book.chains[items[i].shape.to_u64()].last } else { items[i].rgb }
         let j = i + 1
-        while j < n && items[j].clip != NONE && c.floods(items[j]) && c.between(items[j - 1].clip, items[j].clip, items[j - 1].rgb, mut steps) { j += 1 }
-        if j - i >= CHAIN_MIN {
-            let first = c.book.clips[items[i].clip.to_u64()]
-            let last = items[j - 1].rgb
-            c.book.chains.push(Chain { parts: prepare(c.book, c.pending, steps), last: last })
-            items[i] = Item { op: .Chain, clip: first.parent, shape: (c.book.chains.len() - 1).to_u32(), source: 0, box: first.box }
+        while j < n && items[j].clip != NONE {
+            if items[j].op is .Chain {
+                if items[j].clip != node { break }
+                count += c.take_flow(items[j], .Some(last), mut pieces)
+                node = items[j].mate
+                last = c.book.chains[items[j].shape.to_u64()].last
+            } else {
+                if !c.floods(items[j]) { break }
+                if pieces[pieces.len() - 1].flow is .Some(_) { pieces.push(Piece { steps: [], flow: .None, before: .None }) }
+                if !c.between(node, items[j].clip, last, mut pieces) { break }
+                node = items[j].clip
+                last = items[j].rgb
+                count += 1
+            }
+            j += 1
+        }
+        if count >= CHAIN_MIN {
+            c.join(pieces, last)
+            items[i] = Item { op: .Chain, clip: parent, shape: (c.book.chains.len() - 1).to_u32(), source: 0, box: box }
+            c.hang(pieces, parent)
             for k in i + 1..j { items[k].op = .Skip; items[k].clip = NONE; items[k].shape = NONE }
             any = true
         }
@@ -95,6 +131,63 @@ fn Ctx.find_chains(mut c: Ctx, mut items: Vec<Item>) needs { std.tasks.Tasks } {
     }
     if any { c.tidy(mut items) }
 }
+fn Ctx.take_flow(c: Ctx, it: Item, before: Option<[f32; 3]>, mut pieces: Vec<Piece>) -> u64 {
+    let w = c.book.chains[it.shape.to_u64()].flow
+    if w is .Some(q) { pieces.push(Piece { steps: [], flow: w, before: before, node: it.mate }); return q.n }
+    0
+}
+
+/// Cuts the pieces in parts, analyses their clips on every worker and adds the chain to the book.
+fn Ctx.join(mut c: Ctx, pieces: Vec<Piece>, last: [f32; 3]) needs { std.tasks.Tasks } {
+    let idx: Vec<(u64, u64)> = []
+    let parts: Vec<u64> = []
+    for k in 0..pieces.len() {
+        let n = if pieces[k].flow is .Some(w) { w.n } else { pieces[k].steps.len() }
+        let at: u64 = 0
+        while at < n { idx.push((k, at)); at += PART }
+        parts.push(idx.len())
+    }
+    let book: view Book = c.book
+    let pending: [Pending] = c.pending
+    let list: [Piece] = pieces
+    let done = std.tasks.par_map_dynamic(idx, 1) { q =>
+        let (k, at) = q
+        if list[k].flow is .Some(w) { part_of_flow(book, w, at, list[k].before) } else { part_of(book, pending, list[k].steps.view_of()[at..std.num.min(list[k].steps.len(), at + PART)]) }
+    }
+    c.book.chains.push(Chain { flow: .None, parts: move done, last: last })
+    for k in 0..parts.len() { if pieces[k].node != NONE { c.book.clips[pieces[k].node.to_u64()].parts = parts[k] } }
+}
+/// The clip left by each run is what all the clips of the new chain up to its last one leave.
+fn Ctx.hang(mut c: Ctx, pieces: [Piece], parent: u32) {
+    let depth = if parent == NONE { 0u32 } else { c.book.clips[parent.to_u64()].depth + 1 }
+    for p in pieces {
+        if p.node == NONE { continue }
+        let z = p.node.to_u64()
+        c.book.clips[z].chain = (c.book.chains.len() - 1).to_u32()
+        c.book.clips[z].parent = parent
+        c.book.clips[z].depth = depth
+    }
+}
+
+/// Clips `at..at + PART` of run `w`.
+fn part_of_flow(book: Book, w: Flow, at: u64, before: Option<[f32; 3]>) -> Part {
+    let t: view Tape = book.tapes[w.tape.to_u64()]
+    let out = Part { rings: Vec.with_capacity(PART), steps: Vec.with_capacity(PART), edges: [], cores: [], drift: [], cuts: Vec.with_capacity(PART) }
+    let p = geo.Path.new()
+    let s = Step { clip: NONE, rgb: [0.0, 0.0, 0.0], a: 0.0 }
+    if at > 0 { s = Step { clip: NONE, rgb: t.floods[w.from + at - 1].rgb(), a: 1.0 } } else if before is .Some(b) { s = Step { clip: NONE, rgb: b, a: 1.0 } }
+    for i in w.from + at..w.from + std.num.min(w.n, at + PART) {
+        let q = t.floods[i]
+        q.path(t, mut p)
+        out.rings.push(ring_of(p, w.m, q.even_odd, WIDE, mut out.edges))
+        out.steps.push(s)
+        out.cuts.push(geo.IRect {})
+        s = Step { clip: NONE, rgb: q.rgb(), a: 1.0 }
+    }
+    out.gather()
+    out
+}
+const WIDE: geo.IRect = geo.IRect { x0: -40000, y0: -40000, x1: 40000, y1: 40000 }
 
 /// Drops the items that became part of a chain and the outlines nobody needs any more.
 fn Ctx.tidy(mut c: Ctx, mut items: Vec<Item>) {
@@ -120,15 +213,9 @@ fn Ctx.tidy(mut c: Ctx, mut items: Vec<Item>) {
         i -= 1
         if !clips[i] { continue }
         if c.book.clips[i].parent != NONE { clips[c.book.clips[i].parent.to_u64()] = true }
-        shapes[c.book.clips[i].shape.to_u64()] = true
+        if c.book.clips[i].shape != NONE { shapes[c.book.clips[i].shape.to_u64()] = true }
     }
     c.pending.retain { q => shapes[q.at.to_u64()] }
-}
-
-/// Analyses the clips of a chain on every worker.
-fn prepare(book: Book, pending: [Pending], steps: [Step]) -> Vec<Part> needs { std.tasks.Tasks } {
-    let idx: Vec<u64> = [i for i in 0..(steps.len() + PART - 1) / PART]
-    std.tasks.par_map_dynamic(idx, 1) { i => part_of(book, pending, steps[i * PART..std.num.min(steps.len(), (i + 1) * PART)]) }
 }
 
 fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
@@ -141,9 +228,15 @@ fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
         out.steps.push(s)
         out.cuts.push(if cl.cut { cl.box } else { geo.IRect {} })
     }
+    out.gather()
+    out
+}
+
+/// Finds the core of every group.
+fn Part.gather(mut out: Part) {
     let i: u64 = 0
-    while i < steps.len() {
-        let e = std.num.min(steps.len(), i + GROUP)
+    while i < out.rings.len() {
+        let e = std.num.min(out.rings.len(), i + GROUP)
         let x = 0.0f32
         let y = 0.0f32
         for k in i..e { x += out.rings[k].x; y += out.rings[k].y }
@@ -154,7 +247,7 @@ fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
             let q = out.rings[k]
             let dx = q.x - x
             let dy = q.y - y
-            r = if q.r > 0.0 && !book.clips[steps[k].clip.to_u64()].cut { std.f32.min(r, q.r - (dx * dx + dy * dy).sqrt()) } else { 0.0f32 }
+            r = if q.r > 0.0 && out.cuts[k].is_empty() { std.f32.min(r, q.r - (dx * dx + dy * dy).sqrt()) } else { 0.0f32 }
             if !(r > 0.0) { break }
         }
         // A hair less, for the rounding of all this.
@@ -183,5 +276,4 @@ fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
         out.cores.push(c)
         i = e
     }
-    out
 }
