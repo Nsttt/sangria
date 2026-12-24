@@ -840,6 +840,7 @@ fn Scan.want_dots(mut m: Scan, tint: u8, rgb: [f32; 3], edge: bool) {
     m.end_run(false)
     m.dots = Dotted { all: Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()), round: Stamp.none(), long: false, tint: tint, rgb: rgb }
     m.dots_on = true
+    m.run_len = 2
     m.dots_edge = edge
 }
 
