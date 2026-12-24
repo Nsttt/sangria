@@ -1,0 +1,249 @@
+/// What can be proved about a clip outline, to cut along it quickly.
+namespace engine
+
+/// `Disc`: the outline stays within `ROUND` pixels of the circle (x, y, r) and goes round it, so it is that disc.
+/// `Star`: a polygon whose every edge turns the same way around (x, y), once: each row crosses it at borders whose inside is
+/// known from the edge alone. `Any`: whatever else, solved by counting windings.
+@derive(Copy, Eq) enum Kind { Disc, Star, Any }
+
+/// The disc of radius `r` around (x, y) is inside the shape (for a `Disc` it is the shape); `r` is 0 when nothing is known.
+/// `edges[from..to]` holds x0, y0, x1, y1 per edge. Those of a `Star` run with (x, y) on their left as seen on the page.
+@derive(Copy)
+struct Ring { kind: Kind, even_odd: bool, x: f32 = 0.0, y: f32 = 0.0, r: f32 = 0.0, from: u64 = 0, to: u64 = 0 }
+
+const ROUND: f64 = 0.01
+/// Beyond this, f32 rows of a disc lose the hundredths of a pixel.
+const FAR: f64 = 4096.0
+/// Outlines with more segments than this are not worth analysing.
+const RING_MAX: u64 = 512
+
+/// Center of the circle closest to the points, by algebraic least squares.
+fn center(q: [f64]) -> (f64, f64) {
+    let n = (q.len() / 2).to_f64()
+    let mx = 0.0
+    let my = 0.0
+    let i: u64 = 0
+    while i + 1 < q.len() { mx += q[i]; my += q[i + 1]; i += 2 }
+    mx /= n
+    my /= n
+    let xx = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    let xz = 0.0
+    let yz = 0.0
+    i = 0
+    while i + 1 < q.len() {
+        let x = q[i] - mx
+        let y = q[i + 1] - my
+        let z = x * x + y * y
+        xx += x * x; xy += x * y; yy += y * y; xz += x * z; yz += y * z
+        i += 2
+    }
+    let det = xx * yy - xy * xy
+    if !(det > 1.0e-9 * (xx + yy) * (xx + yy)) { return (mx, my) }
+    (mx + (xz * yy - yz * xy) / det * 0.5, my + (yz * xx - xz * xy) / det * 0.5)
+}
+
+/// Turns of the closed polygon `q` around (x, y), which must not lie on it.
+fn turns(q: [f64], x: f64, y: f64) -> i32 {
+    let w: i32 = 0
+    let n = q.len()
+    if n < 4 { return 0 }
+    let ax = q[n - 2]
+    let ay = q[n - 1]
+    let i: u64 = 0
+    while i + 1 < n {
+        let bx = q[i]
+        let by = q[i + 1]
+        if (ay <= y) != (by <= y) && ax + (y - ay) / (by - ay) * (bx - ax) > x { w += if by > ay { 1i32 } else { -1i32 } }
+        ax = bx
+        ay = by
+        i += 2
+    }
+    w
+}
+
+/// Squared distance from (x, y) to the segment.
+fn apart(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let q = dx * dx + dy * dy
+    let t = if q > 0.0 { std.f64.clamp(((x - ax) * dx + (y - ay) * dy) / q, 0.0, 1.0) } else { 0.0 }
+    let ux = ax + t * dx - x
+    let uy = ay + t * dy - y
+    ux * ux + uy * uy
+}
+
+/// Is the closed outline `q` (first point, then three points per cubic, lines as cubics with `flat` set) a disc around (x, y)?
+/// Answers its radius, or 0. The squared distance to the center is a polynomial of degree six along each cubic; its
+/// Bernstein coefficients bound it from both sides, and tightly when it is nearly constant.
+fn disc_radius(q: [f64], flat: [u8], x: f64, y: f64, even_odd: bool) -> f64 {
+    let lo = 1.0e300
+    let hi = 0.0
+    let ends: Vec<f64> = []
+    let c: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for s in 0..flat.len() {
+        for k in 0..4u64 { c[k * 2] = q[(s * 3 + k) * 2] - x; c[k * 2 + 1] = q[(s * 3 + k) * 2 + 1] - y }
+        ends.push(c[6])
+        ends.push(c[7])
+        if flat[s] != 0 {
+            // Only for the hair-thin pieces between two arcs, if any.
+            lo = std.f64.min(lo, apart(c[0], c[1], c[6], c[7], 0.0, 0.0))
+            hi = std.f64.max(hi, std.f64.max(c[0] * c[0] + c[1] * c[1], c[6] * c[6] + c[7] * c[7]))
+        } else {
+            // The center must be outside the hull of the control points: then the arc turns around it as its chord does.
+            let ux = c[0] + c[6]
+            let uy = c[1] + c[7]
+            for k in 0..4u64 { if !(c[k * 2] * ux + c[k * 2 + 1] * uy > 0.0) { return 0.0 } }
+            let d00 = c[0] * c[0] + c[1] * c[1]
+            let d01 = c[0] * c[2] + c[1] * c[3]
+            let d02 = c[0] * c[4] + c[1] * c[5]
+            let d03 = c[0] * c[6] + c[1] * c[7]
+            let d11 = c[2] * c[2] + c[3] * c[3]
+            let d12 = c[2] * c[4] + c[3] * c[5]
+            let d13 = c[2] * c[6] + c[3] * c[7]
+            let d22 = c[4] * c[4] + c[5] * c[5]
+            let d23 = c[4] * c[6] + c[5] * c[7]
+            let d33 = c[6] * c[6] + c[7] * c[7]
+            for v in [d00, d01, (2.0 * d02 + 3.0 * d11) / 5.0, (d03 + 9.0 * d12) / 10.0, (2.0 * d13 + 3.0 * d22) / 5.0, d23, d33] { lo = std.f64.min(lo, v); hi = std.f64.max(hi, v) }
+        }
+        if !(lo > 0.0) { return 0.0 }
+        if hi.sqrt() - lo.sqrt() > ROUND * 2.0 { return 0.0 }
+    }
+    let w = turns(ends, 0.0, 0.0)
+    if w == 0 || (even_odd && w % 2 == 0) || !(hi.sqrt() < FAR) { return 0.0 }
+    (lo.sqrt() + hi.sqrt()) * 0.5
+}
+
+/// Adds the polygon in `e[from..]` up as a [[Ring]]: edges are closed and in order.
+fn polygon_ring(mut e: Vec<f32>, from: u64, x: f64, y: f64, even_odd: bool) -> Ring {
+    let near = 1.0e300
+    let left = false
+    let right = false
+    let w: i32 = 0
+    let i = from
+    while i + 3 < e.len() {
+        let ax = e[i].to_f64()
+        let ay = e[i + 1].to_f64()
+        let bx = e[i + 2].to_f64()
+        let by = e[i + 3].to_f64()
+        i += 4
+        let z = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+        if z > 0.0 { left = true } else if z < 0.0 { right = true } else { left = true; right = true }
+        near = std.f64.min(near, apart(ax, ay, bx, by, x, y))
+        if (ay <= y) != (by <= y) && ax + (y - ay) / (by - ay) * (bx - ax) > x { w += if by > ay { 1i32 } else { -1i32 } }
+    }
+    let inside = if even_odd { w % 2 != 0 } else { w != 0 }
+    let r = if inside && std.f64.is_finite(near) { std.f64.max(0.0, near.sqrt() * 0.9999 - 1.0e-3) } else { 0.0 }
+    let star = left != right && (w == 1 || w == -1)
+    if star && right {
+        i = from
+        while i + 3 < e.len() {
+            let ax = e[i]
+            let ay = e[i + 1]
+            e[i] = e[i + 2]; e[i + 1] = e[i + 3]; e[i + 2] = ax; e[i + 3] = ay
+            i += 4
+        }
+    }
+    Ring { kind: if star { .Star } else { .Any }, even_odd: even_odd, x: x.to_f32(), y: y.to_f32(), r: r.to_f32(), from: from, to: e.len() }
+}
+
+/// Edges already flattened elsewhere. In order and closed they can still be a star.
+fn ring_of_edges(l: [f32], even_odd: bool, mut e: Vec<f32>) -> Ring {
+    let from = e.len()
+    let n = l.len() / 4 * 4
+    let ok = n >= 12 && n <= RING_MAX * 4
+    let i: u64 = 0
+    while ok && i < n { let j = if i + 4 < n { i + 4 } else { 0 }; if l[i + 2] != l[j] || l[i + 3] != l[j + 1] { ok = false }; i += 4 }
+    let q: Vec<f64> = []
+    for k in 0..n { e.push(l[k]); if ok && k % 4 < 2 { q.push(l[k].to_f64()) } }
+    if !ok { return Ring { kind: .Any, even_odd: even_odd, from: from, to: e.len() } }
+    let (x, y) = center(q)
+    polygon_ring(mut e, from, x, y, even_odd)
+}
+
+/// Analyses `p` under `m`, adding its edges to `e` unless it is a disc. Only what falls in `view` has to be right.
+fn ring_of(p: geo.Path, m: geo.Mat, even_odd: bool, view: geo.IRect, mut e: Vec<f32>) -> Ring {
+    let n = p.ops.len()
+    let one = n >= 3 && n <= RING_MAX && p.ops[0] == geo.MOVE
+    let i: u64 = 1
+    let at: u64 = 2
+    while one && i < n {
+        let op = p.ops[i]
+        if op == geo.LINE { at += 2 } else if op == geo.CUBIC { at += 6 } else if op != geo.CLOSE || i + 1 != n { one = false }
+        i += 1
+    }
+    if !one || p.pts.len() < at { let f = rast.flatten_in(p, m, TOL, view); return ring_of_edges(f.lines, even_odd, mut e) }
+    // Every segment as a cubic, the closing one included.
+    let q: Vec<f64> = Vec.with_capacity(n * 6 + 8)
+    let flat: Vec<u8> = Vec.with_capacity(n + 1)
+    let (x0, y0) = m.apply(p.pts[0], p.pts[1])
+    q.push(x0); q.push(y0)
+    let on: Vec<f64> = Vec.with_capacity(n * 4)
+    let cx = x0
+    let cy = y0
+    let far = std.f64.max(std.f64.abs(x0), std.f64.abs(y0))
+    at = 2
+    for op in p.ops {
+        if op == geo.LINE {
+            let (x, y) = m.apply(p.pts[at], p.pts[at + 1])
+            at += 2
+            if x == cx && y == cy { continue }
+            q.push(cx); q.push(cy); q.push(x); q.push(y); q.push(x); q.push(y)
+            flat.push(1)
+            cx = x; cy = y
+        } else if op == geo.CUBIC {
+            let (ax, ay) = m.apply(p.pts[at], p.pts[at + 1])
+            let (bx, by) = m.apply(p.pts[at + 2], p.pts[at + 3])
+            let (x, y) = m.apply(p.pts[at + 4], p.pts[at + 5])
+            at += 6
+            far = std.f64.max(far, std.f64.max(std.f64.max(std.f64.abs(ax), std.f64.abs(ay)), std.f64.max(std.f64.abs(bx), std.f64.abs(by))))
+            if ax == cx && ay == cy && bx == x && by == y {
+                if x == cx && y == cy { continue }
+                flat.push(1)
+            } else {
+                flat.push(0)
+                on.push((cx + 3.0 * ax + 3.0 * bx + x) * 0.125)
+                on.push((cy + 3.0 * ay + 3.0 * by + y) * 0.125)
+            }
+            q.push(ax); q.push(ay); q.push(bx); q.push(by); q.push(x); q.push(y)
+            cx = x; cy = y
+        } else { continue }
+        on.push(cx); on.push(cy)
+        far = std.f64.max(far, std.f64.max(std.f64.abs(cx), std.f64.abs(cy)))
+    }
+    if cx != x0 || cy != y0 { q.push(cx); q.push(cy); q.push(x0); q.push(y0); q.push(x0); q.push(y0); flat.push(1); on.push(x0); on.push(y0) }
+    if flat.len() < 2 || !(far < 1.0e6) { let f = rast.flatten_in(p, m, TOL, view); return ring_of_edges(f.lines, even_odd, mut e) }
+    let (x, y) = center(on)
+    let r = disc_radius(q, flat, x, y, even_odd)
+    if r > 0.0 { return Ring { kind: .Disc, even_odd: even_odd, x: x.to_f32(), y: y.to_f32(), r: r.to_f32() } }
+    let from = e.len()
+    let px = x0.to_f32()
+    let py = y0.to_f32()
+    for s in 0..flat.len() {
+        let c = q.view_of()[s * 6..s * 6 + 8]
+        let steps = 1.0
+        if flat[s] == 0 {
+            let ax = c[0] - 2.0 * c[2] + c[4]
+            let ay = c[1] - 2.0 * c[3] + c[5]
+            let bx = c[2] - 2.0 * c[4] + c[6]
+            let by = c[3] - 2.0 * c[5] + c[7]
+            steps = std.f64.clamp(std.f64.ceil((0.75 / TOL * std.f64.max(ax * ax + ay * ay, bx * bx + by * by).sqrt()).sqrt()), 1.0, 64.0)
+        }
+        for k in 1..=steps.to_u64() {
+            let t = k.to_f64() / steps
+            let u = 1.0 - t
+            let b0 = u * u * u
+            let b1 = 3.0 * u * u * t
+            let b2 = 3.0 * u * t * t
+            let b3 = t * t * t
+            let nx = if k.to_f64() == steps { c[6].to_f32() } else { (b0 * c[0] + b1 * c[2] + b2 * c[4] + b3 * c[6]).to_f32() }
+            let ny = if k.to_f64() == steps { c[7].to_f32() } else { (b0 * c[1] + b1 * c[3] + b2 * c[5] + b3 * c[7]).to_f32() }
+            if nx == px && ny == py { continue }
+            e.push(px); e.push(py); e.push(nx); e.push(ny)
+            px = nx
+            py = ny
+        }
+    }
+    polygon_ring(mut e, from, x, y, even_odd)
+}

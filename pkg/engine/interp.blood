@@ -123,14 +123,16 @@ fn Ctx.paint_shape(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move q: P
 fn Ctx.clip_path(mut c: Ctx, mut s: State, move p: geo.Path, m: geo.Mat, even_odd: bool) {
     let q = Pending { at: 0, path: move p, m: m, view: roomy(s.clip_box) }
     if q.path.ops.len() <= 12 && q.path.pts.len() <= 24 { let e = flat(q.path, q); c.add_clip(mut s, move e, even_odd); return }
+    let was = s.clip_box
     s.clip_box = s.clip_box.meet(reach(q.path, m, .None))
     if s.clip_box.is_empty() { return }
     let shape = c.later(move q)
-    c.clip_node(mut s, shape, even_odd)
+    c.clip_node(mut s, shape, even_odd, was)
 }
-fn Ctx.clip_node(mut c: Ctx, mut s: State, shape: u32, even_odd: bool) {
+/// `was` is the visible box before this clip.
+fn Ctx.clip_node(mut c: Ctx, mut s: State, shape: u32, even_odd: bool, was: geo.IRect) {
     let depth = if s.clip == NONE { 0u32 } else { c.book.clips[s.clip.to_u64()].depth + 1 }
-    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true })
+    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true, cut: s.clip != NONE && c.book.clips[s.clip.to_u64()].box != was })
     s.clip = (c.book.clips.len() - 1).to_u32()
 }
 
@@ -144,6 +146,7 @@ fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
         let i: u64 = 0
         while i + 3 < l { if e.lines[i] != e.lines[i + 2] && e.lines[i + 1] != e.lines[i + 3] { plain = false }; i += 4 }
     }
+    let was = s.clip_box
     s.clip_box = s.clip_box.meet(e.box)
     if plain || s.clip_box.is_empty() { return }
     match relate(e, even_odd, s.clip_box) {
@@ -152,7 +155,7 @@ fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
         .Crosses => {},
     }
     let shape = c.shape(move e)
-    c.clip_node(mut s, shape, even_odd)
+    c.clip_node(mut s, shape, even_odd, was)
 }
 
 const TOL: f64 = 0.05
@@ -289,10 +292,10 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
 
 /// Stores the items built so far as a scene and puts `saved` back.
 fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
-    c.settle()
     let mine = std.mem.replace(mut c.items, move saved)
+    if mine.len() >= CHAIN_MIN { c.find_chains(mut mine) }
+    c.settle()
     if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
-    if mine.len() >= CHAIN_MIN { c.bake_chains(mut mine, c.size[0], c.size[1]) }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1
     c.book.plan_clips(k)

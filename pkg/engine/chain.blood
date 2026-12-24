@@ -4,209 +4,184 @@
 /// still inside for, so it only has to be written once, when a clip leaves it out. Every sample row keeps the intervals that
 /// survive; each new clip shaves them, and what it shaves gets the color of the fill before. Horizontal coverage is exact,
 /// vertical coverage has `SUB` samples, and points of the same pixel are never confused with one another, as they would be
-/// by multiplying coverages.
+/// by multiplying coverages. The kernel is in `shave.blood`, what is proved about each outline in `ring.blood`.
 namespace engine
 
-const SUB: u64 = 4
 const CHAIN_MIN: u64 = 16
+/// Clips that are looked at together, and how many of those groups one worker prepares at a time.
+const GROUP: u64 = 32
+const PART: u64 = 512
+
+/// One clip of a chain and the color, with its opacity, of the fill it cuts into.
+@derive(Copy) struct Step { clip: u32, rgb: [f32; 3], a: f32 }
+
+/// A disc inside every clip of a group. What falls in it is not touched by any of them. When all are stars of `sides` sides,
+/// `drift[at + j]` bounds how far side `j` of any of them is from the same side of the first.
+@derive(Copy) struct Core { x: f32, y: f32, r: f32, sides: u64 = 0, at: u64 = 0 }
+
+struct Part { rings: Vec<Ring>, steps: Vec<Step>, edges: Vec<f32>, cores: Vec<Core>, drift: Vec<f32>, cuts: Vec<geo.IRect> }
+struct Chain { parts: Vec<Part>, last: [f32; 3] }
+
+/// Where shape `shape` waits in `pending`, whose `at` only grows; its length when it is not there.
+fn waiting(p: [Pending], shape: u32) -> u64 {
+    let k = std.slice.partition_point(p) { q => q.at < shape }
+    if k < p.len() && p[k].at == shape { k } else { p.len() }
+}
+
+/// Is `p` under `m` one rectangle with its sides along the axes that contains `box`?
+fn covers_box(p: geo.Path, m: geo.Mat, box: geo.IRect) -> bool {
+    let n = p.ops.len()
+    if n < 4 || n > 6 || !((m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0)) || p.ops[0] != geo.MOVE { return false }
+    let k: u64 = 1
+    while k < n && p.ops[k] == geo.LINE { k += 1 }
+    if k < n && (k + 1 != n || p.ops[k] != geo.CLOSE) { return false }
+    let v = p.pts.view_of()
+    if v.len() < k * 2 || k < 4 || k > 5 || (k == 5 && (v[8] != v[0] || v[9] != v[1])) { return false }
+    let a = v[0] == v[2] && v[3] == v[5] && v[4] == v[6] && v[7] == v[1]
+    let b = v[1] == v[3] && v[2] == v[4] && v[5] == v[7] && v[6] == v[0]
+    if !a && !b { return false }
+    let (x0, y0) = m.apply(v[0], v[1])
+    let (x1, y1) = m.apply(v[4], v[5])
+    std.f64.min(x0, x1) <= box.x0.to_f64() && std.f64.max(x0, x1) >= box.x1.to_f64() && std.f64.min(y0, y1) <= box.y0.to_f64() && std.f64.max(y0, y1) >= box.y1.to_f64()
+}
 
 /// An opaque plain fill that paints all of its clip.
-fn floods(b: Book, it: Item) -> bool {
+fn Ctx.floods(c: Ctx, it: Item) -> bool {
     if !(it.op is .Fill) || it.source != NONE || it.alpha < 1.0 || !(it.blend is .Normal) || it.smask != NONE || it.clip == NONE { return false }
-    let box = b.clips[it.clip.to_u64()].box
+    let box = c.book.clips[it.clip.to_u64()].box
     if it.box != box { return false }
-    it.shape == NONE || relate(b.edges[it.shape.to_u64()], it.even_odd, box) is .Covers
+    if it.shape == NONE { return true }
+    let k = waiting(c.pending, it.shape)
+    if k >= c.pending.len() { return relate(c.book.edges[it.shape.to_u64()], it.even_odd, box) is .Covers }
+    if c.pending[k].font != NONE || c.pending[k].pen is .Some(_) { return false }
+    if covers_box(c.pending[k].path, c.pending[k].m, box) { return true }
+    c.pending[k].path.ops.len() <= 64 && relate(flat(c.pending[k].path, c.pending[k]), it.even_odd, box) is .Covers
 }
 
-/// Finds the chains of a scene and bakes each one into a texture.
-fn Ctx.bake_chains(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) needs { std.tasks.Tasks } {
+/// The clips between `from` (left out) and `to`, outermost first; false when `to` does not come from `from`.
+fn Ctx.between(c: Ctx, from: u32, to: u32, rgb: [f32; 3], mut out: Vec<Step>) -> bool {
+    let at = out.len()
+    let k = to
+    while k != from {
+        if k == NONE || out.len() - at >= 64 || c.book.clips[k.to_u64()].depth <= c.book.clips[from.to_u64()].depth { out.truncate(at); return false }
+        out.push(Step { clip: k, rgb: rgb, a: 1.0 })
+        k = c.book.clips[k.to_u64()].parent
+    }
+    let i = at
+    let j = out.len()
+    while i + 1 < j { j -= 1; let t = out[i]; out[i] = out[j]; out[j] = t; i += 1 }
+    true
+}
+
+/// Finds the chains of a scene and turns each into one item. Runs before the outlines are flattened, as most never need it.
+fn Ctx.find_chains(mut c: Ctx, mut items: Vec<Item>) needs { std.tasks.Tasks } {
     let i: u64 = 0
     let n = items.len()
+    let any = false
     while i < n {
-        if !floods(c.book, items[i]) { i += 1; continue }
-        let j = i
-        while j + 1 < n && items[j + 1].clip != NONE && c.book.clips[items[j + 1].clip.to_u64()].parent == items[j].clip && floods(c.book, items[j + 1]) { j += 1 }
-        if j - i + 1 >= CHAIN_MIN {
+        if !c.floods(items[i]) { i += 1; continue }
+        let steps: Vec<Step> = [Step { clip: items[i].clip, rgb: [0.0, 0.0, 0.0], a: 0.0 }]
+        let j = i + 1
+        while j < n && items[j].clip != NONE && c.floods(items[j]) && c.between(items[j - 1].clip, items[j].clip, items[j - 1].rgb, mut steps) { j += 1 }
+        if j - i >= CHAIN_MIN {
             let first = c.book.clips[items[i].clip.to_u64()]
-            let px = chain(c.book, items.view_of()[i..j + 1], w.to_u64(), h.to_u64())
-            c.book.sources.push(.Texture(Texture { w: w, h: h, px: move px, inv: geo.Mat.identity() }))
-            items[i] = Item { op: .Image, clip: first.parent, source: (c.book.sources.len() - 1).to_u32(), box: first.box }
-            for k in i + 1..j + 1 { items[k].op = .Skip; items[k].clip = NONE }
+            let last = items[j - 1].rgb
+            c.book.chains.push(Chain { parts: prepare(c.book, c.pending, steps), last: last })
+            items[i] = Item { op: .Chain, clip: first.parent, shape: (c.book.chains.len() - 1).to_u32(), source: 0, box: first.box }
+            for k in i + 1..j { items[k].op = .Skip; items[k].clip = NONE; items[k].shape = NONE }
+            any = true
         }
-        i = j + 1
+        i = j
     }
+    if any { c.tidy(mut items) }
 }
 
-struct Strip { up: Vec<f32>, down: Vec<f32>, ups: Vec<u8>, downs: Vec<u8>, lo: Vec<f32>, hi: Vec<f32>, more: Vec<Vec<f32>> }
-
-/// Adds `rgb` over [a, b) of a pixel row, with weight 1 / SUB.
-@inline @overflow(wrap)
-fn lay(mut row: [f32], a: f32, b: f32, rgb: [f32; 3]) {
-    if !(b > a) { return }
-    let w = row.len() / 4
-    let x = a.to_u64()
-    let e = b.to_u64()
-    let q = 1.0f32 / SUB.to_f32()
-    let v = std.simd.f32x4.from_array([rgb[0] * q, rgb[1] * q, rgb[2] * q, q])
-    if x >= w { return }
-    if x == e {
-        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, x * 4) + v * std.simd.f32x4.splat(b - a), mut row, x * 4)
-        return
-    }
-    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, x * 4) + v * std.simd.f32x4.splat((x + 1).to_f32() - a), mut row, x * 4)
-    x += 1
-    let stop = std.num.min(e, w)
-    while x < stop { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, x * 4) + v, mut row, x * 4); x += 1 }
-    if e < w { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, e * 4) + v * std.simd.f32x4.splat(b - e.to_f32()), mut row, e * 4) }
-}
-
-/// Inside intervals of an arbitrary shape along the line `y`, clamped to [0, w].
-fn cross(l: [f32], even_odd: bool, y: f32, w: f32, mut xs: Vec<(f32, i32)>, mut out: Vec<f32>) {
-    xs.clear()
-    out.clear()
-    let i: u64 = 0
-    while i + 3 < l.len() {
-        let y0 = l[i + 1]
-        let y1 = l[i + 3]
-        if (y0 <= y) != (y1 <= y) { xs.push((l[i] + (y - y0) / (y1 - y0) * (l[i + 2] - l[i]), if y1 > y0 { 1i32 } else { -1i32 })) }
-        i += 4
-    }
-    xs.sort_by { (a: (f32, i32), b: (f32, i32)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
-    let wind: i32 = 0
-    let from = 0.0f32
-    for (x, d) in xs {
-        let was = if even_odd { wind % 2 != 0 } else { wind != 0 }
-        wind += d
-        let now = if even_odd { wind % 2 != 0 } else { wind != 0 }
-        if !was && now { from = x }
-        if was && !now {
-            let a = std.f32.clamp(from, 0.0, w)
-            let b = std.f32.clamp(x, 0.0, w)
-            if b > a { out.push(a); out.push(b) }
-        }
-    }
-}
-
-/// Intersects the intervals of one row with `keep`, laying what falls out in `rgb` (nothing before the first fill).
-fn shave(mut live: Vec<f32>, keep: [f32], mut row: [f32], rgb: Option<[f32; 3]>, mut tmp: Vec<f32>) {
-    tmp.clear()
-    let i: u64 = 0
-    while i + 1 < live.len() {
-        let a = live[i]
-        let b = live[i + 1]
-        let at = a
-        let k: u64 = 0
-        while k + 1 < keep.len() {
-            let p = std.f32.max(a, keep[k])
-            let q = std.f32.min(b, keep[k + 1])
-            if q > p {
-                if rgb is .Some(c) { lay(mut row, at, p, c) }
-                tmp.push(p)
-                tmp.push(q)
-                at = q
-            }
-            k += 2
-        }
-        if rgb is .Some(c) { lay(mut row, at, b, c) }
-        i += 2
-    }
-    std.mem.swap(mut live, mut tmp)
-}
-
-@overflow(wrap)
-fn strip(book: Book, items: [Item], w: u64, y0: u64, rows: u64, mut out: [f32]) {
-    let n = rows * SUB
-    let wf = w.to_f32()
-    let s = Strip { up: Vec.filled(n, 0.0f32), down: Vec.filled(n, 0.0f32), ups: Vec.zeroed_u8(n), downs: Vec.zeroed_u8(n), lo: Vec.filled(n, 0.0f32), hi: Vec.filled(n, wf), more: [] }
-    // Rows whose intervals stopped being a single one live in `more`; `lo` is then -1.
-    for _ in 0..n { s.more.push([]) }
-    let first: u64 = 0
-    let last = n
-    let xs: Vec<(f32, i32)> = []
-    let keep: Vec<f32> = []
-    let tmp: Vec<f32> = []
-    let top = y0.to_f32()
-    let sub = SUB.to_f32()
-    let prev: Option<[f32; 3]> = .None
+/// Drops the items that became part of a chain and the outlines nobody needs any more.
+fn Ctx.tidy(mut c: Ctx, mut items: Vec<Item>) {
+    let to: Vec<u32> = Vec.with_capacity(items.len())
+    let k: u32 = 0
+    for it in items { to.push(k); if !(it.op is .Skip) { k += 1 } }
+    let out: Vec<Item> = Vec.with_capacity(k.to_u64())
     for it in items {
-        if first >= last { break }
-        let cl = book.clips[it.clip.to_u64()]
-        let l = book.edges[cl.shape.to_u64()].lines.view_of()
-        for k in first..last { s.ups[k] = 0; s.downs[k] = 0 }
-        let i: u64 = 0
-        let f0 = first.to_f32()
-        let f1 = last.to_f32()
-        while i + 3 < l.len() {
-            // Sample row k sits at y0 + (k + 1/2) / SUB; edges are measured in those units.
-            let ax = l[i]
-            let bx = l[i + 2]
-            let ay = (l[i + 1] - top) * sub - 0.5f32
-            let by = (l[i + 3] - top) * sub - 0.5f32
-            i += 4
-            let down = by > ay
-            let lo = if down { ay } else { by }
-            let hi = if down { by } else { ay }
-            if hi < f0 || lo >= f1 || lo == hi { continue }
-            // Rows with lo <= k < hi, the same half-open rule for every edge.
-            let a = if lo <= f0 { first } else { std.f32.ceil(lo).to_u64() }
-            let b = if hi >= f1 { last } else { std.f32.ceil(hi).to_u64() }
-            let slope = (bx - ax) / (by - ay)
-            let x0 = ax - ay * slope
-            if down { for k in a..b { s.down[k] = x0 + k.to_f32() * slope; s.downs[k] += 1 } }
-            else { for k in a..b { s.up[k] = x0 + k.to_f32() * slope; s.ups[k] += 1 } }
-        }
-        for k in first..last {
-            let lo = s.lo[k]
-            let hi = s.hi[k]
-            let at = k / SUB * w * 4
-            if lo >= 0.0 && s.ups[k] == 1 && s.downs[k] == 1 {
-                if lo >= hi { continue }
-                let a = std.f32.min(s.up[k], s.down[k])
-                let b = std.f32.max(s.up[k], s.down[k])
-                if a <= lo && b >= hi { continue }
-                let p = std.f32.min(std.f32.max(a, lo), hi)
-                let q = std.f32.max(std.f32.min(b, hi), p)
-                if prev is .Some(c) { lay(mut out[at..at + w * 4], lo, p, c); lay(mut out[at..at + w * 4], q, hi, c) }
-                s.lo[k] = p
-                s.hi[k] = q
-                continue
-            }
-            if lo >= 0.0 {
-                if lo >= hi { continue }
-                if s.ups[k] == 0 && s.downs[k] == 0 {
-                    if prev is .Some(c) { lay(mut out[at..at + w * 4], lo, hi, c) }
-                    s.hi[k] = lo
-                    continue
-                }
-                s.more[k].push(lo)
-                s.more[k].push(hi)
-                s.lo[k] = -1.0
-            }
-            if s.more[k].is_empty() { continue }
-            cross(l, cl.even_odd, top + (k.to_f32() + 0.5f32) / sub, wf, mut xs, mut keep)
-            shave(mut s.more[k], keep, mut out[at..at + w * 4], prev, mut tmp)
-            // Back to the fast form as soon as one interval is left.
-            if s.more[k].len() == 2 { s.lo[k] = s.more[k][0]; s.hi[k] = s.more[k][1]; s.more[k].clear() }
-            else if s.more[k].is_empty() { s.lo[k] = 0.0; s.hi[k] = 0.0 }
-        }
-        while first < last && s.lo[first] >= 0.0 && s.lo[first] >= s.hi[first] { first += 1 }
-        while last > first && s.lo[last - 1] >= 0.0 && s.lo[last - 1] >= s.hi[last - 1] { last -= 1 }
-        prev = .Some(it.rgb)
+        if it.op is .Skip { continue }
+        let q = it
+        if q.op is .Push | .Pop { q.mate = to[q.mate.to_u64()] }
+        out.push(q)
     }
-    if prev is .Some(c) {
-        for k in first..last {
-            let at = k / SUB * w * 4
-            if s.lo[k] >= 0.0 { lay(mut out[at..at + w * 4], s.lo[k], s.hi[k], c) }
-            else { let i: u64 = 0; while i + 1 < s.more[k].len() { lay(mut out[at..at + w * 4], s.more[k][i], s.more[k][i + 1], c); i += 2 } }
-        }
+    items = move out
+    let clips: Vec<bool> = [false for _ in 0..c.book.clips.len()]
+    let shapes: Vec<bool> = [false for _ in 0..c.book.edges.len()]
+    for it in items {
+        if it.clip != NONE { clips[it.clip.to_u64()] = true }
+        if it.shape != NONE && !(it.op is .Chain | .Dots | .Polygons) { shapes[it.shape.to_u64()] = true }
     }
+    let i = clips.len()
+    while i > 0 {
+        i -= 1
+        if !clips[i] { continue }
+        if c.book.clips[i].parent != NONE { clips[c.book.clips[i].parent.to_u64()] = true }
+        shapes[c.book.clips[i].shape.to_u64()] = true
+    }
+    c.pending.retain { q => shapes[q.at.to_u64()] }
 }
 
-/// Premultiplied page-sized texture of a whole chain.
-fn chain(book: Book, items: [Item], w: u64, h: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let out: Vec<f32> = Vec.filled(w * h * 4, 0.0f32)
-    // Every strip looks at every edge, so few strips; four per worker keep them busy when the area is uneven.
-    let rows = std.num.max(4, h / (std.tasks.Tasks.width() * 4) + 1)
-    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * 4 * rows) { k, mut part => strip(book, items, w, k * rows, part.len() / (w * 4), mut part) }
+/// Analyses the clips of a chain on every worker.
+fn prepare(book: Book, pending: [Pending], steps: [Step]) -> Vec<Part> needs { std.tasks.Tasks } {
+    let idx: Vec<u64> = [i for i in 0..(steps.len() + PART - 1) / PART]
+    std.tasks.par_map_dynamic(idx, 1) { i => part_of(book, pending, steps[i * PART..std.num.min(steps.len(), (i + 1) * PART)]) }
+}
+
+fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
+    let out = Part { rings: Vec.with_capacity(steps.len()), steps: Vec.with_capacity(steps.len()), edges: [], cores: [], drift: [], cuts: [] }
+    for s in steps {
+        let cl = book.clips[s.clip.to_u64()]
+        let k = waiting(pending, cl.shape)
+        out.rings.push(if k < pending.len() && pending[k].font == NONE && pending[k].pen is .None { ring_of(pending[k].path, pending[k].m, cl.even_odd, pending[k].view, mut out.edges) }
+            else { ring_of_edges(book.edges[cl.shape.to_u64()].lines, cl.even_odd, mut out.edges) })
+        out.steps.push(s)
+        out.cuts.push(if cl.cut { cl.box } else { geo.IRect {} })
+    }
+    let i: u64 = 0
+    while i < steps.len() {
+        let e = std.num.min(steps.len(), i + GROUP)
+        let x = 0.0f32
+        let y = 0.0f32
+        for k in i..e { x += out.rings[k].x; y += out.rings[k].y }
+        x = x / (e - i).to_f32()
+        y = y / (e - i).to_f32()
+        let r = 1.0e9f32
+        for k in i..e {
+            let q = out.rings[k]
+            let dx = q.x - x
+            let dy = q.y - y
+            r = if q.r > 0.0 && !book.clips[steps[k].clip.to_u64()].cut { std.f32.min(r, q.r - (dx * dx + dy * dy).sqrt()) } else { 0.0f32 }
+            if !(r > 0.0) { break }
+        }
+        // A hair less, for the rounding of all this.
+        let c = Core { x: x, y: y, r: std.f32.max(0.0, r - 0.004f32), at: out.drift.len() }
+        let first = out.rings[i]
+        let n = first.to - first.from
+        let same = c.r > 0.0 && n <= 128
+        for k in i..e { if !(out.rings[k].kind is .Star) || out.rings[k].to - out.rings[k].from != n { same = false } }
+        if same {
+            c.sides = n / 4
+            let j: u64 = 0
+            while j < n {
+                let far = 0.0f32
+                for k in i + 1..e {
+                    let o = out.rings[k].from + j
+                    let ax = out.edges[o] - out.edges[first.from + j]
+                    let ay = out.edges[o + 1] - out.edges[first.from + j + 1]
+                    let bx = out.edges[o + 2] - out.edges[first.from + j + 2]
+                    let by = out.edges[o + 3] - out.edges[first.from + j + 3]
+                    far = std.f32.max(far, std.f32.max(ax * ax + ay * ay, bx * bx + by * by))
+                }
+                out.drift.push(far.sqrt() + 0.01f32)
+                j += 4
+            }
+        }
+        out.cores.push(c)
+        i = e
+    }
     out
 }

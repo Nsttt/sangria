@@ -4,7 +4,7 @@ namespace engine
 pub const NONE: u32 = 4294967295
 
 @derive(Copy, Eq)
-pub enum Op { Fill, Shade, Image, Dots, Polygons, Push, Pop, Skip }
+pub enum Op { Fill, Shade, Image, Dots, Polygons, Chain, Push, Pop, Skip }
 
 @derive(Copy, Eq)
 pub enum Blend { Normal, Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, Hard, Soft, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
@@ -40,6 +40,8 @@ pub struct Clip {
     pub box: geo.IRect,
     /// False when `box` says everything (pixel-aligned rectangles).
     pub masked: bool,
+    /// Something without a node of its own (a plain rectangle) made `box` smaller since the parent.
+    pub cut: bool = false,
     /// In-place reuse: the only child that may consume this node's mask, once items pass `need`.
     pub heir: u32 = NONE,
     pub need: i64 = -1,
@@ -86,8 +88,9 @@ pub struct Book {
     pub tapes: Vec<Tape>,
     pub dots: Vec<Dots>,
     pub polygons: Vec<Polygons>,
+    pub chains: Vec<Chain>,
 }
-pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dots: [], polygons: [] } }
+pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dots: [], polygons: [], chains: [] } }
 
 /// Works out which clip masks can be updated in place: walking a chain of clips then costs one mask, not one per node.
 pub fn Book.plan_clips(mut b: Book, scene: u64) {
