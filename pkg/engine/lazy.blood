@@ -25,12 +25,12 @@ fn reach(p: geo.Path, m: geo.Mat, pen: Option<rast.Stroke>) -> geo.IRect {
 }
 
 fn flat(p: geo.Path, q: Pending) -> rast.Edges {
-    if q.pen is .Some(k) { rast.stroke_ink(p, k, q.m, TOL, 0.0, q.view).edges } else { rast.flatten_in(p, q.m, TOL, q.view) }
+    if q.pen is .Some(k) { ink(p, q, k, 0).edges } else { rast.flatten_in(p, q.m, TOL, q.view) }
 }
 /// The edges and the opacity they carry: dashes far smaller than a pixel are a solid line of partial coverage.
 struct Flat { edges: rast.Edges, alpha: f32 }
-fn flat_ink(p: geo.Path, q: Pending) -> Flat {
-    if q.pen is .Some(k) { let i = rast.stroke_ink(p, k, q.m, TOL, 0.0, q.view); return Flat { edges: std.mem.replace(mut i.edges, rast.Edges { lines: [], box: geo.IRect {} }), alpha: i.alpha.to_f32() } }
+fn flat_ink(p: geo.Path, q: Pending, wide: u64) -> Flat {
+    if q.pen is .Some(k) { let i = ink(p, q, k, wide); return Flat { edges: std.mem.replace(mut i.edges, rast.Edges { lines: [], box: geo.IRect {} }), alpha: i.alpha.to_f32() } }
     Flat { edges: rast.flatten_in(p, q.m, TOL, q.view), alpha: 1.0 }
 }
 
@@ -40,18 +40,35 @@ const LAZY_MIN: u64 = 48
 fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     let todo = std.mem.take(mut c.pending)
     if todo.is_empty() { return }
+    let wide = wide_ops(todo)
     let work: u64 = 0
     for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }
     if todo.len() < LAZY_MIN && work < 4096 {
-        for q in todo { let r = if q.font == NONE { flat_ink(q.path, q) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }; c.place(q.at, move r) }
+        for q in todo { if std.perf.now_ns() > c.settle_by || c.edge_bytes > c.most_edges { c.stopped = true; break }; let r = if q.font == NONE { flat_ink(q.path, q, wide) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q, wide) }; c.edge_bytes += r.edges.lines.len() * 4; c.place(q.at, move r) }
         return
     }
     let fonts = c.fonts.view_of()
-    let done = std.tasks.par_map_dynamic(todo, std.num.clamp(todo.len() / 256, 1, 64)) { q =>
-        if q.font == NONE { flat_ink(q.path, q) } else { flat_ink(fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }
+    let deadline = c.settle_by
+    let from: u64 = 0
+    while from < todo.len() {
+        // Usually everything goes in one step.
+        let to = from
+        let bytes: u64 = 0
+        while to < todo.len() && (bytes < EDGE_STEP || to == from) {
+            bytes += if todo[to].font == NONE { weight(todo[to].path, todo[to]) } else { 4096 }
+            to += 1
+        }
+        let part = todo.view_of()[from..to]
+        let done = std.tasks.par_map_dynamic(part, std.num.clamp(part.len() / 256, 1, 64)) { q =>
+            // Late: what is not ready stays empty.
+            if std.perf.now_ns() > deadline { return Flat { edges: rast.Edges { lines: [], box: geo.IRect {} }, alpha: 1.0 } }
+            if q.font == NONE { flat_ink(q.path, q, wide) } else { flat_ink(fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q, wide) }
+        }
+        let i = from
+        for e in move done { c.edge_bytes += e.edges.lines.len() * 4; c.place(todo[i].at, move e); i += 1 }
+        if c.edge_bytes > c.most_edges { c.stopped = true; break }
+        from = to
     }
-    let i: u64 = 0
-    for e in move done { c.place(todo[i].at, move e); i += 1 }
 }
 fn Ctx.place(mut c: Ctx, at: u32, move f: Flat) {
     if f.alpha < 1.0 { c.faint.insert(at, f.alpha) }

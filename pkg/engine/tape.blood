@@ -90,9 +90,16 @@ fn Tape.polygon(mut t: Tape) -> bool {
     true
 }
 
-/// Tokenizes operators from `t.end` until one of them ends at or after `stop`.
+/// How far past its end a chunk looks for an operator. Content without any for this long (a stream that is all blanks, or one
+/// endless string) is walked once, when the chunks are put together, instead of once per chunk.
+const LOOK: u64 = 524_288
+
+/// Tokenizes operators from `t.end` until one of them ends at or after `stop`. Gives up at the last whole operator when it
+/// gets `look` bytes past `stop`.
 @overflow(wrap)
-fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
+fn Tape.fill(mut t: Tape, all: [u8], stop: u64, look: u64) {
+    let full = all.len()
+    let s = all[0..std.num.min(full, stop + look)]
     let n = s.len()
     let i = t.end
     let num: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -119,6 +126,8 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
         }
         let a = i
         while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
+        // Cut short by the limit: this may not be all of it.
+        if i == n && n < full { break }
         let code = T_SLOW
         if plain {
             if i - a == 1 {
@@ -129,7 +138,7 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
         }
         if code == T_SLOW {
             // An inline image is data up to EI: only the interpreter knows how to walk it, so the chunk stops being trustworthy.
-            if i - a == 2 && c == 'B' && s[a + 1] == 'I' { t.slow.push((begin, n)); t.ops.push(T_SLOW); t.end = n; return }
+            if i - a == 2 && c == 'B' && s[a + 1] == 'I' { t.slow.push((begin, full)); t.ops.push(T_SLOW); t.end = full; return }
             t.slow.push((begin, i))
             t.ops.push(T_SLOW)
         } else {
@@ -151,12 +160,13 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
         if i >= stop { return }
     }
     // Operands with no operator at the end of the stream mean nothing.
-    t.end = n
+    t.end = if n < full { begin } else { full }
 }
 
-/// Position just after the first operator that starts at or after `from`.
+/// Position just after the first operator that starts at or after `from`, or `LOOK` bytes on if there is none before.
 @overflow(wrap)
-fn after_operator(s: [u8], from: u64) -> u64 {
+fn after_operator(all: [u8], from: u64) -> u64 {
+    let s = all[0..std.num.min(all.len(), from + LOOK)]
     let n = s.len()
     let i = from
     // The boundary may cut a token in two.
@@ -183,7 +193,7 @@ pub fn tapes(s: [u8], chunk: u64) -> Vec<Tape> needs { std.tasks.Tasks } {
         let t = Tape.at(from)
         let stop = if i + 1 == parts { s.len() } else { (i + 1) * size }
         // `stop` is where the next chunk starts guessing: the operator that crosses it is still ours.
-        if i + 1 == parts { t.fill(s, s.len()) } else if from < s.len() { t.fill(s, after_operator(s, stop)) }
+        if i + 1 == parts { t.fill(s, s.len(), 0) } else if from < s.len() { t.fill(s, after_operator(s, stop), LOOK) }
         t
     }
     // Stitch: every chunk must begin where the one before it stopped.
@@ -196,10 +206,10 @@ pub fn tapes(s: [u8], chunk: u64) -> Vec<Tape> needs { std.tasks.Tasks } {
         if t.start == at { at = t.end; out.push(move t); continue }
         if t.end <= at { continue }
         let r = Tape.at(at)
-        r.fill(s, if k == parts { s.len() } else { t.end })
+        r.fill(s, if k == parts { s.len() } else { t.end }, s.len())
         at = r.end
         out.push(move r)
     }
-    if at < s.len() { let r = Tape.at(at); r.fill(s, s.len()); out.push(move r) }
+    if at < s.len() { let r = Tape.at(at); r.fill(s, s.len(), 0); out.push(move r) }
     out
 }

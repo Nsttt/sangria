@@ -11,7 +11,9 @@ fn read(mut d: cos.Doc, o: cos.Obj, most: u64) -> cos.Decoded needs { std.tasks.
 
 fn numbers(mut d: cos.Doc, dict: cos.Obj, key: str) -> Vec<f64> { let o = d.get(dict, key); d.nums(o) }
 fn number_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: f64) -> f64 { let o = d.get(dict, key); d.num(o) ?? other }
-fn int_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: i64) -> i64 { number_of(mut d, dict, key, other.to_f64()).to_i64() }
+fn int_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: i64) -> i64 { whole(number_of(mut d, dict, key, other.to_f64())) }
+/// An integer that sums and small products cannot overflow.
+fn whole(v: f64) -> i64 { std.f64.clamp(v, -2147483648.0, 2147483647.0).to_i64() }
 fn is_dict(o: cos.Obj) -> bool { o is .Dict(_) || o is .Stream(_) }
 fn flag_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: bool) -> bool { if d.get(dict, key) is .Bool(b) { b } else { other } }
 

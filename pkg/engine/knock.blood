@@ -1,0 +1,59 @@
+/// Knockout groups (ISO 32000-1, 11.4.6.2): every object of the group meets the group's initial backdrop, and takes the place
+/// of what the earlier ones left there in proportion to its shape. So these layers need shape apart from opacity, and so do
+/// the groups inside them.
+namespace engine
+
+/// Does layer `l` need the shape of what is painted on it?
+fn careful(l: Layer) -> bool { l.knockout || !l.form.is_empty() }
+
+/// The shape of an item before soft masks: its own coverage under the clip.
+fn shape_of(it: Item, stack: Vec<ClipEntry>, m: rast.Mask) -> rast.Mask {
+    let f = rast.Mask { box: m.box, data: m.data.clone() }
+    if it.clip != NONE && stack.len() > 0 { f.intersect(stack[stack.len() - 1].mask) }
+    f
+}
+
+/// Adds a shape row to the shape of the layer: `form` is 0..1 per pixel.
+@overflow(wrap)
+fn add_form(mut form: [f32], fs: [f32]) {
+    for i in 0..std.num.min(form.len(), fs.len()) { form[i] = form[i] + fs[i] - form[i] * fs[i] }
+}
+
+/// One row of an object in a knockout layer, at float offset `at` of it. `src` is premultiplied, `fs` its shape and `op` its
+/// shape times all its opacity but that of `src`.
+@overflow(wrap)
+fn row_knock(mut l: Layer, at: u64, src: [f32], fs: [f32], op: [f32], mode: Blend) {
+    for i in 0..fs.len() {
+        let f = fs[i]
+        if f <= 0.0 { continue }
+        let a = src[i * 4 + 3]
+        let k = at + i * 4
+        let s = src[i * 4 + 3] * op[i]
+        let c: [f32; 3] = [0.0, 0.0, 0.0]
+        if a > 0.0 { let q = 1.0f32 / a; c = [std.f32.min(1.0, src[i * 4] * q), std.f32.min(1.0, src[i * 4 + 1] * q), std.f32.min(1.0, src[i * 4 + 2] * q)] }
+        let b: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if !l.base.is_empty() { b = [l.base[k], l.base[k + 1], l.base[k + 2], l.base[k + 3]] }
+        if !(mode is .Normal) && b[3] > 0.0 {
+            let q = 1.0f32 / b[3]
+            let m = blend_px(mode, [std.f32.min(1.0, b[0] * q), std.f32.min(1.0, b[1] * q), std.f32.min(1.0, b[2] * q)], c)
+            for j in 0..3u64 { c[j] = c[j] + (m[j] - c[j]) * b[3] }
+        }
+        for j in 0..3u64 { l.px[k + j] = l.px[k + j] * (1.0f32 - f) + b[j] * (f - s) + c[j] * s }
+        // Opaque where the backdrop is or where the object is.
+        l.px[k + 3] = l.px[k + 3] * (1.0f32 - f) + b[3] * (f - s) + s
+        if !l.alone.is_empty() { l.alone[k + 3] = l.alone[k + 3] * (1.0f32 - f) + s }
+    }
+}
+
+/// Shape and opacity rows of an object from its shape mask `form`, its mask with everything `cov`, and its own opacity.
+@overflow(wrap)
+fn shape_rows(src: [f32], form: [u8], cov: [u8], alpha: f32, own: [f32], mut fs: Vec<f32>, mut op: Vec<f32>) {
+    fs.clear()
+    op.clear()
+    for i in 0..form.len() {
+        // An image or a pattern has no shape where it is clear; a group knows its own.
+        let f = if own.is_empty() { if src[i * 4 + 3] > 0.0 { src[i * 4 + 3] } else { 0.0f32 } } else { own[i] }
+        fs.push(form[i].to_f32() / 255.0f32 * f)
+        op.push(cov[i].to_f32() / 255.0f32 * alpha)
+    }
+}

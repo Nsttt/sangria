@@ -4,8 +4,12 @@ namespace engine
 const MAX_DEPTH: u32 = 72
 const MAX_ITEMS: u64 = 24_000_000
 const MAX_STATES: u64 = 65_536
-/// Interpretation stops here and the page shows what it has: better late than never.
-const MAX_NS: u64 = 25_000_000_000
+/// Interpretation stops here and the page shows what it has: better late than never. Content that is really there, byte by
+/// byte, gets more time, up to twice as much.
+const MAX_NS: u64 = 15_000_000_000
+/// Drawing what was interpreted stops this long after the page began.
+const MAX_DRAW_NS: u64 = 35_000_000_000
+fn time_for(content: u64) -> u64 { MAX_NS + std.num.min(MAX_NS, content * 50) }
 
 @derive(Copy)
 struct Ink { space: u32 = 0, rgb: [f32; 3] = [0.0, 0.0, 0.0], pattern: cos.Obj = .Null, none: bool = false }
@@ -62,15 +66,22 @@ pub struct Ctx {
     /// Matrix patterns are relative to: the one of the page, form or cell being run.
     base: geo.Mat,
     blended: bool = false,
+    /// Directly inside a knockout group.
+    knock: bool = false,
     hidden: u32 = 0,
     /// Glyph procedures that only give a shape (d1) keep the caller's color.
     locked: bool = false,
     deadline: u64,
+    /// Shapes not flattened by now stay out.
+    settle_by: u64 = 18446744073709551615,
     steps: u64 = 0,
     /// Pattern cells being run inside one another, and how many ran directly so far.
     nest: u32 = 0,
     direct: u64 = 0,
     stopped: bool = false,
+    /// Memory the flattened shapes take.
+    edge_bytes: u64 = 0,
+    most_edges: u64 = MOST_EDGES,
 }
 fn Ctx.new() -> Ctx {
     Ctx {
@@ -161,7 +172,7 @@ fn roomy(b: geo.IRect) -> geo.IRect { geo.IRect { x0: b.x0 - 4, y0: b.y0 - 4, x1
 const MAX_DIRECT: u64 = 6000
 
 fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Item, ink: Ink, alpha: f32, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
-    if depth > MAX_DEPTH { return }
+    if depth > MAX_DEPTH || c.late() { return }
     let p = ink.pattern
     let m = matrix_of(mut d, p, "Matrix").then(c.base)
     if int_of(mut d, p, "PatternType", 0) == 2 {
@@ -232,6 +243,8 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
     if k == NONE {
         let saved = std.mem.take(mut c.items)
         let blended = c.blended
+        let knock = c.knock
+        c.knock = false
         let box = geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() }
         let q = State { ctm: to_cell, clip_box: box }
         // A cell bigger than its step spills over its neighbours.
@@ -246,6 +259,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         let sc = c.seal(move saved)
         c.size = size
         c.blended = blended
+        c.knock = knock
         px = rasterize_rgba(c.book, sc, tw, th)
         if tiny { px = mean(px) }
     } else if c.book.sources[k.to_u64()] is .Texture(t) { px = t.px.clone() }
@@ -302,8 +316,11 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
 // ---- transparency groups ----
 
 fn Ctx.open_group(mut c: Ctx, s: State, isolated: bool, knockout: bool, alpha: f32, box: geo.IRect) -> u32 {
-    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended })
+    // `push` leaves out what does not fit, but a group needs both its ends.
+    if c.items.len() >= MAX_ITEMS { c.stopped = true }
+    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended, smooth: c.knock })
     c.blended = false
+    c.knock = knockout
     (c.items.len() - 1).to_u32()
 }
 fn Ctx.close_group(mut c: Ctx, at: u32) {
@@ -313,9 +330,13 @@ fn Ctx.close_group(mut c: Ctx, at: u32) {
     // What blends inside an isolated group stays inside; without isolation it has seen the backdrop.
     c.blended = p.even_odd || !(p.blend is .Normal) || (inner && !p.isolated)
     p.even_odd = false
+    // In a knockout group what the inner group paints counts as one object.
+    let one = p.smooth
+    c.knock = one
+    p.smooth = true
     if c.items.len() - 1 == k || p.box.is_empty() { c.items.truncate(k); return }
     // Nothing the group does can be told from painting straight onto the page.
-    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !(inner && p.isolated) {
+    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !one && !(inner && p.isolated) {
         c.items[k].op = .Skip
         if inner { c.blended = true }
         return
@@ -394,10 +415,13 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     let saved = std.mem.take(mut c.items)
     let blended = c.blended
     let hidden = c.hidden
+    let knock = c.knock
     c.hidden = 0
+    c.knock = false
     let q = State { ctm: s.ctm, clip_box: page_box(s) }
     c.form(mut d, res, g, q, depth + 1, true)
     c.hidden = hidden
+    c.knock = knock
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
     let sc = c.seal(move saved)
@@ -438,7 +462,7 @@ fn inherited(s: State, c: Ctx) -> u64 {
 fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, isolated: bool, depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
     let id = ref_key(f)
     let use_ = c.forms.get_cloned(id) ?? FormUse {}
-    if id == 0 || use_.uses < TILE_USES || !(use_.pure || isolated) || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) { return false }
+    if id == 0 || c.knock || use_.uses < TILE_USES || !(use_.pure || isolated) || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) { return false }
     let bb = numbers(mut d, f, "BBox")
     if bb.len() < 4 { return false }
     let r = rect_of(bb)
@@ -490,13 +514,14 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
 
 /// Draws form XObject `f` (Matrix, BBox and Group applied) with state `s`.
 fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, depth: u32, bare: bool) needs { std.tasks.Tasks, std.sys.Fs } {
-    if depth > MAX_DEPTH || c.stopped { return }
+    if depth > MAX_DEPTH || c.late() { return }
     let gk = d.get(f, "Group")
     let gs = d.get(gk, "S")
     let opaque = outer.fill_alpha >= 1.0 && (outer.blend is .Normal) && outer.smask == NONE
     let alone = d.name(gs) == "Transparency"
     let isolated = alone && flag_of(mut d, gk, "I", false)
-    if !bare && c.hidden == 0 && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
+    let knock = alone && flag_of(mut d, gk, "K", false)
+    if !bare && c.hidden == 0 && !knock && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
     let before = c.items.len()
     let blended = c.blended
@@ -513,9 +538,12 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     if group {
         let box = s.clip_box
         if bb.len() >= 4 { box = box.meet(rect_of(bb).transform(s.ctm).cover()) }
-        if box.is_empty() { return }
-        at = c.open_group(outer, flag_of(mut d, grp, "I", false), flag_of(mut d, grp, "K", false), outer.fill_alpha, box)
-        s.clip = NONE
+        if box.is_empty() { c.blended = blended; return }
+        // A group that may turn out to be no more than its objects painted straight on the page leaves the clip to them.
+        let plain = opaque && !knock && !c.knock
+        let o = outer.clone()
+        if plain { o.clip = NONE } else { s.clip = NONE }
+        at = c.open_group(o, isolated, knock, outer.fill_alpha, box)
         s.fill_alpha = 1.0
         s.line_alpha = 1.0
         s.blend = .Normal
@@ -555,7 +583,7 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     p.rect(0.0, 0.0, 1.0, 1.0)
     let e = rast.flatten_in(p, s.ctm, TOL, roomy(s.clip_box))
     let box = e.box.meet(s.clip_box)
-    if box.is_empty() || c.hidden > 0 { return }
+    if box.is_empty() || c.hidden > 0 || c.late() { return }
     let m = s.ctm
     let dw = (m.a * m.a + m.b * m.b).sqrt()
     let dh = (m.c * m.c + m.d * m.d).sqrt()
@@ -626,6 +654,9 @@ fn Ctx.font_of(mut c: Ctx, mut d: cos.Doc, raw: cos.Obj) -> u32 needs { std.task
     if k != 0 { c.font_ids.insert(k, v) }
     v
 }
+
+/// Coordinates one text clip may have: twelve million edges.
+const MOST_CLIP: u64 = 50_000_000
 
 struct TextState { tm: geo.Mat, lm: geo.Mat, clip: Vec<f32>, clip_box: geo.IRect, clipping: bool }
 
@@ -713,6 +744,10 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
         c.stroke_path(mut d, res, s, move p, depth)
     }
     if mode >= 4 && mode <= 7 {
+        t.clipping = true
+        // What falls out of sight clips nothing in, and there is an end to how much text one clip can take.
+        let near = (c.fonts[fi].paths[k].bounds(m) ?? geo.Rect {}).cover().meet(roomy(s.clip_box))
+        if near.is_empty() || t.clip.len() > MOST_CLIP { return }
         let e = rast.flatten(c.fonts[fi].paths[k], m, TOL)
         t.clip_box = if t.clip.is_empty() { e.box } else { join_box(t.clip_box, e.box) }
         for v in e.lines { t.clip.push(v) }
@@ -721,6 +756,7 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
 
 fn Ctx.stroke_path(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move p: geo.Path, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     let pen: Option<rast.Stroke> = .Some(rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: c.dash_of(s), phase: s.phase })
+    if s.cap is .Square { p = drop_points(move p); if p.is_empty() { return } }
     let b = reach(p, s.ctm, pen)
     c.paint_shape(mut d, res, s, Pending { at: 0, path: move p, m: s.ctm, view: roomy(s.clip_box), pen: move pen }, b, false, s.line, s.line_alpha, depth)
 }
@@ -887,9 +923,12 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
 /// Counts one operator and watches the clock.
 fn Ctx.tick(mut c: Ctx) -> bool {
     c.steps += 1
-    if c.steps % 4096 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
+    if c.steps % 64 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
     !c.stopped
 }
+
+/// Looks at the clock before something that may take long; true when it is too late to begin.
+fn Ctx.late(mut c: Ctx) -> bool { if std.perf.now_ns() > c.deadline { c.stopped = true }; c.stopped }
 
 /// `m l S` once per four numbers.
 fn Ctx.segments(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, v: [f64], depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
@@ -994,7 +1033,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
             f.pending = 0
             f.path.clear()
         },
-        .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() {
+        .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() && !c.late() {
             let sh = d.get(res, "Shading")
             let o = d.get(sh, cos.name_text(src[f.name.0..f.name.1]))
             if f.s.ctm.invert() is .Some(inv) {
@@ -1020,10 +1059,13 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .StrokeColor => if !c.locked { f.s.line = c.set_color(mut d, res, f.s.line, f.num, cos.name_text(src[f.name.0..f.name.1])) },
         .Do => c.xobject(mut d, res, cos.name_text(src[f.name.0..f.name.1]), f.s, depth),
         .Inline => {},
-        .BeginText => { f.t.tm = geo.Mat.identity(); f.t.lm = geo.Mat.identity(); f.t.clip.clear() },
-        .EndText => if !f.t.clip.is_empty() {
-            let e = rast.Edges { lines: std.mem.take(mut f.t.clip), box: f.t.clip_box }
-            c.add_clip(mut f.s, move e, false)
+        .BeginText => { f.t.tm = geo.Mat.identity(); f.t.lm = geo.Mat.identity(); f.t.clip.clear(); f.t.clipping = false },
+        .EndText => if f.t.clipping {
+            f.t.clipping = false
+            if f.t.clip.is_empty() { f.s.clip_box = geo.IRect {} } else {
+                let e = rast.Edges { lines: std.mem.take(mut f.t.clip), box: f.t.clip_box }
+                c.add_clip(mut f.s, move e, false)
+            }
         },
         .CharSpace => if n >= 1 { f.s.char_space = f.num[n - 1] },
         .WordSpace => if n >= 1 { f.s.word_space = f.num[n - 1] },

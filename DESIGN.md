@@ -30,6 +30,9 @@ Device space: pixels, y down, pixel (i, j) covers [i, i+1) x [j, j+1).
 
 ## State after the first round
 engine: interp.blood (operators), lex/tape (tokenizers), lazy (parallel flattening), scene/band/blend (display list, bands,
-compositing), chain (clip chains), dots (runs of tiny strokes and polygons), relate (shape against box), image, text, res, engine.
+compositing), knock (knockout groups: shape apart from opacity), pen (what one stroke may cost, dashes of closed paths), chain (clip chains), dots (runs of tiny strokes and polygons), relate (shape against box), image, text, res, engine.
 Scoring: ../tools/score.py (--sets everyday real conformance stability; add --case NAME), ../tools/mon.sh BINARY "babel 1" ... (time
 and mean difference with the reference), ../tools/cmp.py and show.py (pictures), ../tools/prof.sh (profile), ../tools/dump.py (PDF).
+
+Time: interpretation stops 15 s after the page began (up to 30 s for content that is really there), flattening at 30 s and drawing
+at 35 s (`Book.deadline`, looked at by every band). Whatever may take long asks `Ctx.late` first. Memory: `MOST_EDGES`, `MAX_ITEMS`.
