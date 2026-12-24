@@ -16,9 +16,31 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
     let turned = p.rotate == 90 || p.rotate == 270
     let pw = if turned { h } else { w }
     let ph = if turned { w } else { h }
-    let k = side.to_f64() / std.f64.max(pw, ph)
     let wpx = if pw >= ph { side } else { std.num.max(1, std.f64.floor(side.to_f64() * pw / ph + 0.5).to_u32()) }
     let hpx = if pw >= ph { std.num.max(1, std.f64.floor(side.to_f64() * ph / pw + 0.5).to_u32()) } else { side }
+    let out = draw(mut d, p, wpx, hpx, 1)
+    // Strokes of partial coverage lie edge to edge, and mixing two neighbours in one pixel one after the other lets the paper
+    // through twice. With several samples per pixel each sample belongs to one of them.
+    if out.faint && side <= 2048 {
+        let s = if out.items < 4096 { FINE } else { FINE / 2 }
+        let big = draw(mut d, p, wpx * s, hpx * s, s)
+        out.rgb = shrink(big.rgb, wpx, hpx, s)
+    }
+    Bitmap { w: wpx, h: hpx, rgb: std.mem.take(mut out.rgb), wpt: pw * p.user_unit, hpt: ph * p.user_unit }
+}
+
+/// Samples per pixel side where neighbours of partial coverage must not mix.
+const FINE: u32 = 8
+
+struct Drawn { rgb: Vec<u8>, faint: bool, items: u64 }
+
+fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn needs { std.tasks.Tasks, std.sys.Fs } {
+    let b = p.crop
+    let w = b[2] - b[0]
+    let h = b[3] - b[1]
+    let turned = p.rotate == 90 || p.rotate == 270
+    let k = std.num.max(wpx, hpx).to_f64() / std.f64.max(w, h)
+    if turned { k = std.num.max(wpx, hpx).to_f64() / std.f64.max(h, w) }
     // User space to pixels with y down, then the page's own rotation (clockwise).
     let m = geo.Mat.translate(-b[0], -b[1])
     m = m.then(match p.rotate {
@@ -28,8 +50,7 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
         _ => geo.Mat { d: -1.0, f: h },
     }).then(geo.Mat.scale(k, k))
     let c = Ctx.new()
-    let box = geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() }
-    let s = State { ctm: m, clip_box: box }
+    let s = State { ctm: m, clip_box: geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() } }
     c.base = m
     c.size = [wpx, hpx]
     let src = contents(mut d, p.obj)
@@ -37,7 +58,28 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
     c.hidden = 0
     annotations(mut c, mut d, p.obj, s)
     let sc = c.seal([])
-    Bitmap { w: wpx, h: hpx, rgb: rasterize(c.book, sc, wpx, hpx), wpt: pw * p.user_unit, hpt: ph * p.user_unit }
+    let faint = c.faint.len() > 1
+    // The first pass only has to find out; the second one draws.
+    if faint && fine == 1 && std.num.max(wpx, hpx) <= 2048 { return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
+    Drawn { rgb: rasterize(c.book, sc, wpx, hpx), faint: faint, items: 0 }
+}
+
+/// Averages `s` x `s` blocks.
+@overflow(wrap)
+fn shrink(src: [u8], w: u32, h: u32, s: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = w.to_u64()
+    let k = s.to_u64()
+    let out: Vec<u8> = Vec.zeroed_u8(n * h.to_u64() * 3)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), n * 3) { y, mut row =>
+        for x in 0..n {
+            for c in 0..3u64 {
+                let t: u32 = 0
+                for j in 0..k { let at = ((y * k + j) * n * k + x * k) * 3 + c; for i in 0..k { t += src[at + i * 3].to_u32() } }
+                row[x * 3 + c] = ((t + s * s / 2) / (s * s)).to_u8()
+            }
+        }
+    }
+    out
 }
 
 fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } {
