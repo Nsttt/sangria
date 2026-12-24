@@ -334,7 +334,9 @@ fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
         let i = cid.to_u64() * 2
         return (if i + 1 < f.cid_gid.len() { f.cid_gid[i].to_u32() * 256 + f.cid_gid[i + 1].to_u32() } else { 0u32 }, w, 1.0)
     }
-    (face.gid_by_cid(cid), w, 1.0)
+    let g = face.gid_by_cid(cid)
+    // Glyph 0 of the font of this machine is a box that says nothing about the document.
+    (if g == 0 && f.substitute { MISSING } else { g }, w, 1.0)
 }
 
 /// Index of the outline of `gid` in `paths`.

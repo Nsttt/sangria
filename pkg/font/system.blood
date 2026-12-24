@@ -37,6 +37,18 @@ pub fn system_fonts(base_font: str, flags: i64) -> Vec<SystemFont> {
         path.push(".ttf")
         return [SystemFont { path }]
     }
+    if std.bytes.starts_with(n, b"monaco") { return [SystemFont { path: "/System/Library/Fonts/Monaco.ttf" }] }
+    // Collections: (start of the folded name, file, name of the family inside, ending of its regular face).
+    for (w, file, family, plain) in [
+            ("menlo", "Menlo.ttc", "Menlo", "-Regular"), ("palatino", "Palatino.ttc", "Palatino", "-Roman"), ("bookantiqua", "Palatino.ttc", "Palatino", "-Roman"),
+            ("helveticaneue", "HelveticaNeue.ttc", "HelveticaNeue", ""), ("optima", "Optima.ttc", "Optima", "-Regular"),
+            ("gillsans", "Supplemental/GillSans.ttc", "GillSans", ""), ("baskerville", "Supplemental/Baskerville.ttc", "Baskerville", ""),
+            ("cochin", "Supplemental/Cochin.ttc", "Cochin", ""), ("rockwell", "Supplemental/Rockwell.ttc", "Rockwell", "-Regular")] {
+        // The narrow, light and heavy ones are other faces.
+        if !std.bytes.starts_with(n, w) || has(n, b"cond") || has(n, b"light") || has(n, b"thin") || has(n, b"narrow") { continue }
+        let style = if s.bold && s.italic { "-BoldItalic" } else if s.bold { "-Bold" } else if s.italic { "-Italic" } else { plain }
+        return [SystemFont { path: "/System/Library/Fonts/$file", name: "$family$style" }]
+    }
     []
 }
 
