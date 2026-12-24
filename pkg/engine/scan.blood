@@ -83,6 +83,9 @@ struct Plan {
     saved: Vec<Known>,
     names: Vec<Vec<u8>>,
     fonts: Vec<Vec<f32>>,
+    /// Their outlines as lines (x0, y0, x1, y1), in ems; `shapes` has where each code's begin, with one entry more than codes.
+    lines: Vec<Vec<f32>>,
+    shapes: Vec<Vec<u32>>,
 }
 
 enum Part {
@@ -166,7 +169,7 @@ const FILM_MAX: u64 = 134_217_728
 const FILMS_MAX: u64 = 1_610_612_736
 
 fn Scan.new(plan: Plan) -> Scan {
-    Scan { plan: Plan { w: plan.w, h: plan.h, top: plan.top, lead: plan.lead, start: plan.start, saved: plan.saved.clone(), names: plan.names.clone(), fonts: plan.fonts.clone() },
+    Scan { plan: Plan { w: plan.w, h: plan.h, top: plan.top, lead: plan.lead, start: plan.start, saved: plan.saved.clone(), names: plan.names.clone(), fonts: plan.fonts.clone(), lines: plan.lines.clone(), shapes: plan.shapes.clone() },
         slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(WINDOW_BYTES + 64, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
 }
 
@@ -1032,6 +1035,8 @@ fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], from: u64, i: u64, 
 
 /// Letters up to this many pixels tall are points with the area of their outline.
 const TINY: f64 = 0.5
+/// Up to this many, their outlines fit in the window and give their exact coverage.
+const SMALL_EM: f64 = 4.0
 
 /// Notes down the letters of the strings in `s`, the operands of Tj or TJ.
 @overflow(wrap)
@@ -1042,13 +1047,14 @@ fn Scan.show(mut m: Scan, s: [u8], array: bool) {
     if (k.set & S_FONT) == 0 && !m.first || k.font == NONE || k.font.to_u64() >= m.plan.fonts.len() || k.mode != 0.0 { m.text_ok = false; return }
     let u = m.tm.then(k.ctm)
     let far = std.f64.abs(k.size) * std.f64.max(1.0, std.f64.abs(k.scale)) * (u.a * u.a + u.b * u.b + u.c * u.c + u.d * u.d).sqrt() * 0.7072
-    if !(far <= TINY) || !std.f64.is_finite(u.e + u.f) { m.text_ok = false; return }
+    if !(far <= SMALL_EM) || !std.f64.is_finite(u.e + u.f) { m.text_ok = false; return }
     let area = std.f64.abs(u.det() * k.size * k.size * k.scale)
     let x = 0.0
     let n = s.len()
     let t = m.plan.fonts[k.font.to_u64()].view_of()
     if t.len() < 1024 { m.text_ok = false; return }
     let wide = k.size * k.scale
+    let tiny = far <= TINY
     let i: u64 = 0
     while i < n {
         let c = s[i]
@@ -1063,6 +1069,11 @@ fn Scan.show(mut m: Scan, s: [u8], array: bool) {
                 let ink = t[q + 1].to_f64()
                 if ink != 0.0 {
                     if ink < 0.0 { m.text_ok = false; return }
+                    if !tiny {
+                        if !m.glyph(b.to_u64(), geo.Mat { a: u.a * wide, b: u.b * wide, c: u.c * k.size, d: u.d * k.size, e: u.a * x + u.c * k.rise + u.e, f: u.b * x + u.d * k.rise + u.f }) { m.text_ok = false; return }
+                        x += (t[q].to_f64() * k.size + k.char_space + (if b == 32 { k.word_space } else { 0.0 })) * k.scale
+                        continue
+                    }
                     let gx = x + t[q + 2].to_f64() * wide
                     let gy = t[q + 3].to_f64() * k.size + k.rise
                     let sx = std.f64.floor(u.a * gx + u.c * gy + u.e).to_f32()
@@ -1083,6 +1094,57 @@ fn Scan.show(mut m: Scan, s: [u8], array: bool) {
         i += 1
     }
     m.tm = geo.Mat.translate(x, 0.0).then(m.tm)
+}
+
+/// Notes down the exact coverage of one small letter, `t` taking ems to pixels; false if it does not fit in the window.
+@overflow(wrap)
+fn Scan.glyph(mut m: Scan, code: u64, t: geo.Mat) -> bool {
+    let f = m.s.font.to_u64()
+    let a = m.plan.shapes[f][code].to_u64()
+    let b = m.plan.shapes[f][code + 1].to_u64()
+    let x0 = 1.0e30
+    let y0 = 1.0e30
+    let x1 = -1.0e30
+    let y1 = -1.0e30
+    let l = m.plan.lines[f].view_of()[a..b]
+    let i: u64 = 0
+    while i + 3 < l.len() {
+        // Contours are closed, so one end of every line is enough.
+        let (x, y) = t.apply(l[i].to_f64(), l[i + 1].to_f64())
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+        i += 4
+    }
+    if !(x1 - x0 < 6.0 && y1 - y0 < 6.0) { return false }
+    if x1 <= 0.0 || y1 <= 0.0 || x0 >= m.plan.w || y0 >= m.plan.h { return true }
+    let ox = std.f64.floor(x0)
+    let oy = std.f64.floor(y0)
+    let ta = t.a.to_f32()
+    let tb = t.b.to_f32()
+    let tc = t.c.to_f32()
+    let td = t.d.to_f32()
+    let te = (t.e - ox).to_f32()
+    let tf = (t.f - oy).to_f32()
+    i = 0
+    while i + 3 < l.len() {
+        cover_edge(mut m.acc, std.f32.max(0.0, ta * l[i] + tc * l[i + 1] + te), std.f32.max(0.0, tb * l[i] + td * l[i + 1] + tf),
+            std.f32.max(0.0, ta * l[i + 2] + tc * l[i + 3] + te), std.f32.max(0.0, tb * l[i + 2] + td * l[i + 3] + tf))
+        i += 4
+    }
+    let cols = (x1 - ox).to_u64() + 1
+    let rows = (y1 - oy).to_u64() + 1
+    for r in 0..rows {
+        let sum: f32 = 0.0
+        for c in 0..cols {
+            sum += m.acc[(r * PITCH + c) & 127]
+            let v = std.f32.min(std.f32.abs(sum), 1.0)
+            if v > 0.0005 { m.specks.push(ox.to_f32() + c.to_f32()); m.specks.push(oy.to_f32() + r.to_f32()); m.specks.push(v) }
+        }
+    }
+    for k in 0..(rows + 1) * PITCH { m.acc[k & 127] = 0.0 }
+    true
 }
 
 @overflow(wrap)

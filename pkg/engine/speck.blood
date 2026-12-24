@@ -213,6 +213,87 @@ fn thickest(parts: Vec<Grid>) -> f32 {
     most
 }
 
+/// Lays a film straight on a layer: what [[film_rows]] and a mask full of 255 would do, looking only at the tiles there are.
+@overflow(wrap)
+fn film_over(g: Grid, tint: Option<[f32; 3]>, box: geo.IRect, mut layer: Layer) {
+    if box.is_empty() || box.x0 < 0 || box.y0 < 0 { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    let one = std.simd.f32x4.splat(1.0)
+    let ink = if tint is .Some(c) { ink4(c) } else { one }
+    for ty in (box.y0.to_u64() >> TILE_BITS)..std.num.min(g.rows, ((box.y1.to_u64() + TILE - 1) >> TILE_BITS)) {
+        for tx in (x0 >> TILE_BITS)..std.num.min(g.cols, ((x1 + TILE - 1) >> TILE_BITS)) {
+            let t = g.index[ty * g.cols + tx].to_u64()
+            if t == 0 { continue }
+            let a = std.num.max(x0, tx << TILE_BITS)
+            let b = std.num.min(x1, (tx + 1) << TILE_BITS)
+            for y in std.num.max(box.y0.to_u64(), ty << TILE_BITS)..std.num.min(box.y1.to_u64(), (ty + 1) << TILE_BITS) {
+                let at = row_at(layer.box, a.to_i32(), y.to_i32()) * 4
+                let from = ((t - 1) * 256 + ((y & 15) << TILE_BITS) + (a & 15)) * 4
+                let n = (b - a) * 4
+                let src = g.px.view_of()[from..from + n]
+                let dst = layer.px.items.slice_mut(at, at + n)
+                let i: u64 = 0
+                while i + 4 <= n {
+                    let v = std.simd.f32x4.load_slice(src, i)
+                    let k = std.simd.f32x4.splat(src[i + 3])
+                    if tint is .Some(_) { v = ink * k }
+                    std.simd.f32x4.store_slice(v + std.simd.f32x4.load_slice(dst, i) * (one - k), mut dst, i)
+                    i += 4
+                }
+            }
+        }
+    }
+}
+
+/// The same for a web in color `rgb` and opacity `alpha`.
+@overflow(wrap)
+fn web_over(web: Web, rgb: [f32; 3], alpha: f32, box: geo.IRect, mut layer: Layer) {
+    if box.is_empty() || box.x0 < 0 || box.y0 < 0 || web.parts.is_empty() { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    let ink = ink4(rgb)
+    let cols = web.parts[0].cols
+    let rows = web.parts[0].rows
+    let sum: [f32; 256] = [0.0f32; 256]
+    for ty in (box.y0.to_u64() >> TILE_BITS)..std.num.min(rows, ((box.y1.to_u64() + TILE - 1) >> TILE_BITS)) {
+        for tx in (x0 >> TILE_BITS)..std.num.min(cols, ((x1 + TILE - 1) >> TILE_BITS)) {
+            let many: u64 = 0
+            for g in web.parts {
+                let t = g.index[ty * cols + tx].to_u64()
+                if t == 0 { continue }
+                let v = g.px.view_of()[(t - 1) * 256..t * 256]
+                if many == 0 { for i in 0..256u64 { sum[i] = v[i] } } else { for i in 0..256u64 { sum[i] += v[i] } }
+                many += 1
+            }
+            if many == 0 { continue }
+            let a = std.num.max(x0, tx << TILE_BITS)
+            let b = std.num.min(x1, (tx + 1) << TILE_BITS)
+            for y in std.num.max(box.y0.to_u64(), ty << TILE_BITS)..std.num.min(box.y1.to_u64(), (ty + 1) << TILE_BITS) {
+                let at = row_at(layer.box, a.to_i32(), y.to_i32()) * 4
+                let n = b - a
+                let dst = layer.px.items.slice_mut(at, at + n * 4)
+                for i in 0..n {
+                    let k = std.simd.f32x4.splat(std.f32.min(1.0, sum[(((y & 15) << TILE_BITS) + (a & 15) + i) & 255] * web.width) * alpha)
+                    let old = std.simd.f32x4.load_slice(dst, i * 4)
+                    std.simd.f32x4.store_slice(old + (ink - old) * k, mut dst, i * 4)
+                }
+            }
+        }
+    }
+}
+
+/// Draws a film or web item without masks if nothing about it needs them; false otherwise.
+fn lay_direct(book: Book, it: Item, box: geo.IRect, mut layer: Layer) -> bool {
+    if it.source == NONE || it.clip != NONE || it.smask != NONE || !(it.blend is .Normal) || layer.knockout || !layer.alone.is_empty() { return false }
+    match book.sources[it.source.to_u64()] {
+        .Film(g, tint) => film_over(g, if tint { .Some(it.rgb) } else { .None }, box, mut layer),
+        .Web(w) => web_over(w, it.rgb, it.alpha, box, mut layer),
+        _ => return false,
+    }
+    true
+}
+
 /// The pixels of `box` as premultiplied RGBA; `tint` colors a film drawn without knowing its color.
 @overflow(wrap)
 fn film_rows(g: Grid, tint: Option<[f32; 3]>, box: geo.IRect, mut out: Vec<f32>) {

@@ -24,13 +24,14 @@ fn flood_ranges(mut d: cos.Doc, page: cos.Obj) -> Vec<(u64, u64)> {
 }
 
 /// A simple font as a table, or nothing when it needs more than outlines and widths.
-fn Ctx.font_table(mut c: Ctx, k: u64) -> Vec<f32> {
+fn Ctx.font_table(mut c: Ctx, k: u64, mut lines: Vec<f32>, mut shapes: Vec<u32>) -> Vec<f32> {
     let t: Vec<f32> = Vec.filled(1024, 0.0f32)
     if c.fonts[k].composite || c.fonts[k].type3 || c.fonts[k].bold || c.fonts[k].slant || c.fonts[k].widths.len() < 256 { return [] }
     let s = rast.Scratch.new()
     let mask = rast.Mask.new()
     for i in 0..256u64 {
         t[i * 4] = c.fonts[k].widths[i].to_f32()
+        shapes.push(lines.len().to_u32())
         let gid = if i < c.fonts[k].gids.len() { c.fonts[k].gids[i] } else { MISSING }
         if gid == MISSING { continue }
         let g = c.fonts[k].glyph(gid).to_u64()
@@ -55,6 +56,7 @@ fn Ctx.font_table(mut c: Ctx, k: u64) -> Vec<f32> {
         }
         if a == 0.0 { continue }
         // Contours that overlap count once when painted, but twice in that sum.
+        for v in e.lines { lines.push(v / 64.0) }
         rast.fill(e, .NonZero, e.box, true, mut s, mut mask)
         let sum: u64 = 0
         for v in mask.data { sum += v.to_u64() }
@@ -64,6 +66,7 @@ fn Ctx.font_table(mut c: Ctx, k: u64) -> Vec<f32> {
         t[i * 4 + 2] = (x / (3.0 * a) / 64.0).to_f32()
         t[i * 4 + 3] = (y / (3.0 * a) / 64.0).to_f32()
     }
+    shapes.push(lines.len().to_u32())
     t
 }
 
@@ -74,13 +77,17 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     let list = flood_ranges(mut d, p.obj)
     if list.is_empty() { return false }
     let top = Known { ctm: s.ctm, fill_ok: true, line_ok: true, fill_space: 0, line_space: 0, set: S_ALL }
-    let plan = Plan { w: c.size[0].to_f64(), h: c.size[1].to_f64(), top: top, lead: true, start: top, saved: [], names: [], fonts: [] }
+    let plan = Plan { w: c.size[0].to_f64(), h: c.size[1].to_f64(), top: top, lead: true, start: top, saved: [], names: [], fonts: [], lines: [], shapes: [] }
     let fl = d.get(p.resources, "Font")
     for i in 0..std.num.min(d.dict_len(fl), 32) {
         let (key, raw) = d.dict_at(fl, i)
         plan.names.push(std.bytes.of_str(key))
         let k = c.font_of(mut d, raw)
-        plan.fonts.push(if k == NONE { [] } else { c.font_table(k.to_u64()) })
+        let lines: Vec<f32> = []
+        let shapes: Vec<u32> = []
+        plan.fonts.push(if k == NONE { [] } else { c.font_table(k.to_u64(), mut lines, mut shapes) })
+        plan.lines.push(move lines)
+        plan.shapes.push(move shapes)
     }
     // The beginning says how things probably are all along.
     let some: Vec<u8> = []
