@@ -5,7 +5,7 @@ namespace engine
 pub struct Bitmap { pub w: u32, pub h: u32, pub rgb: Vec<u8>, pub wpt: f64, pub hpt: f64 }
 
 /// Draws page `page` (from 1) with its longest side `side` pixels long, on white.
-pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks } fails { Error } {
+pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let r = try d.page(page)
     let .Ok(p) = move r else { fail .NoPage }
     if side == 0 || side > 32768 { fail .TooBig }
@@ -40,7 +40,7 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
     Bitmap { w: wpx, h: hpx, rgb: rasterize(c.book, sc, wpx, hpx), wpt: pw * p.user_unit, hpt: ph * p.user_unit }
 }
 
-fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks } {
+fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } {
     let o = d.get(page, "Contents")
     if o is .Stream(_) { let s = read(mut d, o, MAX_STREAM * 4); return std.mem.take(mut s.data) }
     let all: Vec<u8> = []
@@ -57,7 +57,7 @@ fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks } 
 }
 
 /// Normal appearances of the visible annotations, on top of the page.
-fn annotations(mut c: Ctx, mut d: cos.Doc, page: cos.Obj, s: State) needs { std.tasks.Tasks } {
+fn annotations(mut c: Ctx, mut d: cos.Doc, page: cos.Obj, s: State) needs { std.tasks.Tasks, std.sys.Fs } {
     let list = d.get(page, "Annots")
     for i in 0..std.num.min(d.arr_len(list), 20_000) {
         let a = d.at(list, i)

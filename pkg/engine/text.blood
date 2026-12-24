@@ -7,6 +7,10 @@ struct Font {
     vertical: bool = false,
     face: Option<font.Face>,
     substitute: bool = false,
+    /// Lends the characters that a substitute lacks.
+    spare: Option<font.Face> = .None,
+    /// Not embedded, but `face` is the font itself: CIDs are its glyphs.
+    by_glyph: bool = false,
     bold: bool = false,
     slant: bool = false,
     /// Simple fonts: glyph and width (ems) per code.
@@ -44,20 +48,20 @@ fn base_name(s: str) -> str {
 
 fn parse_face(move data: Vec<u8>) -> Option<font.Face> { .Some(font.Face.parse(move data) catch { _ => return .None }) }
 
-fn embedded_as(mut d: cos.Doc, desc: cos.Obj, key: str) -> Option<font.Face> needs { std.tasks.Tasks } {
+fn embedded_as(mut d: cos.Doc, desc: cos.Obj, key: str) -> Option<font.Face> needs { std.tasks.Tasks, std.sys.Fs } {
     let f = d.get(desc, key)
     if !(f is .Stream(_)) { return .None }
     let s = read(mut d, f, 268_435_456)
     parse_face(std.mem.take(mut s.data))
 }
-fn embedded(mut d: cos.Doc, desc: cos.Obj) -> Option<font.Face> needs { std.tasks.Tasks } {
+fn embedded(mut d: cos.Doc, desc: cos.Obj) -> Option<font.Face> needs { std.tasks.Tasks, std.sys.Fs } {
     let out = embedded_as(mut d, desc, "FontFile2")
     if out is .None { out = embedded_as(mut d, desc, "FontFile3") }
     if out is .None { out = embedded_as(mut d, desc, "FontFile") }
     out
 }
 
-fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks } {
+fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sys.Fs } {
     let f = Font.new()
     let st = d.get(o, "Subtype")
     let sub = d.name(st)
@@ -88,13 +92,12 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks } {
     else if en == "MacExpertEncoding" { base_enc = .Some(.MacExpert) } else if en == "StandardEncoding" { base_enc = .Some(.Standard) }
     if base_enc is .Some(e) { for c in 0..256u64 { names[c] = font.encoding_name(e, c.to_u8()) } }
     let diff = d.get(enc, "Differences")
-    let has_diff = diff is .Arr(_)
-    let special: Vec<bool> = Vec.filled(256, false)
-    if has_diff {
+    let changes: Vec<(u8, str)> = []
+    if diff is .Arr(_) {
         let c: i64 = 0
         for i in 0..std.num.min(d.arr_len(diff), 4096) {
             let v = d.at(diff, i)
-            if v is .Name(_) { if c >= 0 && c < 256 { names[c.to_u64()] = d.name(v); special[c.to_u64()] = true }; c += 1 }
+            if v is .Name(_) { if c >= 0 && c < 256 { let n = d.name(v); names[c.to_u64()] = n.clone(); changes.push((c.to_u8(), move n)) }; c += 1 }
             else if d.num(v) is .Some(k) { c = std.f64.clamp(k, -1.0, 65536.0).to_i64() }
         }
     }
@@ -110,64 +113,84 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks } {
         return f
     }
     f.gids = Vec.filled(256, MISSING)
+    f.squeeze = Vec.filled(256, 1.0)
     f.face = embedded(mut d, desc)
-    if f.face is .None {
+    let how = font.SimpleEncoding { base: base_enc, differences: move changes, symbolic: (flags & 4) != 0 }
+    if f.face is .Some(face) {
+        f.gids = face.simple_gids(how)
+        if !given { for c in 0..256u64 { f.widths[c] = face.advance(f.gids[c]) ?? 0.0 } }
+        return f
+    }
+    // Not embedded: the real font if this machine has it, or else the built-in one closest to it.
+    f.substitute = true
+    let real = system_face(font.system_fonts(name, flags))
+    if real is .None {
         let r = try font.substitute(name, flags)
         let .Ok(s) = move r else { return f }
-        f.substitute = true
         f.bold = s.fake_bold
         f.slant = s.fake_italic
-        let own = s.encoding
-        let fixed = own is .Symbol || own is .ZapfDingbats
-        for c in 0..256u64 {
-            if (fixed && !special[c]) || names[c].is_empty() { names[c] = font.encoding_name(own, c.to_u8()) }
-            if names[c].is_empty() { continue }
-            f.gids[c] = glyph_named(s.face, names[c])
-            if !given { f.widths[c] = (font.standard_width(name, names[c]) ?? (s.face.advance(f.gids[c]) ?? 0.6) * 1000.0) / 1000.0 }
+        if s.encoding is .Symbol | .ZapfDingbats || how.base is .None {
+            how.base = .Some(s.encoding)
+            for c in 0..256u64 { names[c] = font.encoding_name(s.encoding, c.to_u8()) }
+            for q in how.differences { names[q.0.to_u64()] = q.1.clone() }
         }
-        f.face = .Some(move s.face)
-    } else if f.face is .Some(face) {
-        let symbolic = (flags & 4) != 0 && (flags & 32) == 0
+        how.symbolic = s.encoding is .Symbol | .ZapfDingbats
+        real = .Some(move s.face)
+    } else if how.base is .None && (flags & 4) == 0 {
+        how.base = .Some(.Standard)
+        for c in 0..256u64 { if names[c].is_empty() { names[c] = font.encoding_name(.Standard, c.to_u8()) } }
+    }
+    f.face = move real
+    let lacks = false
+    if f.face is .Some(face) {
+        let g = face.simple_gids(how)
         for c in 0..256u64 {
-            let g: Option<u32> = .None
-            if face.kind is .TrueType {
-                if !names[c].is_empty() && (!symbolic || special[c] || (base_enc is .Some(_) && !face.symbolic_cmap)) {
-                    if font.name_to_unicode(names[c]) is .Some(u) { g = face.gid_by_unicode(u) }
-                    if g is .None { g = face.gid_by_name(names[c]) }
-                }
-                if g is .None || g is .Some(0) { let h = face.gid_by_code(c.to_u32()); if h is .Some(_) { g = h } }
-                if g is .None && names[c].is_empty() {
-                    let n = font.encoding_name(.Standard, c.to_u8())
-                    if font.name_to_unicode(n) is .Some(u) { g = face.gid_by_unicode(u) }
-                }
-            } else {
-                if !names[c].is_empty() { g = face.gid_by_name(names[c]); if g is .None { if font.name_to_unicode(names[c]) is .Some(u) { g = face.gid_by_unicode(u) } } }
-                if g is .None && !special[c] && (names[c].is_empty() || base_enc is .None) { g = face.gid_by_code(c.to_u32()) }
-            }
-            f.gids[c] = g ?? 0
-            if !given { f.widths[c] = face.advance(f.gids[c]) ?? 0.0 }
+            f.gids[c] = if g[c] == 0 { MISSING } else { g[c] }
+            let a = if g[c] == 0 { 0.0 } else { face.advance(g[c]) ?? 0.0 }
+            if !given { f.widths[c] = (font.standard_width(name, names[c]) ?? a * 1000.0) / 1000.0 }
+            else if a > 0.0 && f.widths[c] > 0.0 && f.widths[c] < a * 0.98 { f.squeeze[c] = f.widths[c] / a }
+            if g[c] == 0 && !names[c].is_empty() && names[c] != "space" && names[c] != ".notdef" && font.name_to_unicode(names[c]) is .Some(_) { lacks = true }
         }
     }
-    f.squeeze = Vec.filled(256, 1.0)
-    if f.substitute && given {
-        if f.face is .Some(face) {
+    if lacks {
+        // Greek, Cyrillic and the like: another font of the same style lends the letters.
+        f.spare = system_face(font.system_fallback(font.closest_font(name, flags)))
+        if f.spare is .Some(face) {
             for c in 0..256u64 {
-                if f.gids[c] == MISSING { continue }
-                let a = face.advance(f.gids[c]) ?? 0.0
-                if a > 0.0 && f.widths[c] > 0.0 && f.widths[c] < a * 0.98 { f.squeeze[c] = f.widths[c] / a }
+                if f.gids[c] != MISSING || names[c].is_empty() { continue }
+                if font.name_to_unicode(names[c]) is .Some(u) {
+                    if u > 32 && u != 160 { if face.gid_by_unicode(u) is .Some(g) {
+                        if g != 0 {
+                            f.gids[c] = g | SPARE
+                            let a = face.advance(g) ?? 0.0
+                            if !given { f.widths[c] = a } else if a > 0.0 && f.widths[c] > 0.0 && f.widths[c] < a * 0.98 { f.squeeze[c] = f.widths[c] / a }
+                        }
+                    } }
+                }
             }
         }
     }
     f
 }
 
-fn glyph_named(face: font.Face, name: str) -> u32 {
-    if face.gid_by_name(name) is .Some(g) { return g }
-    if font.name_to_unicode(name) is .Some(u) { if face.gid_by_unicode(u) is .Some(g) { return g } }
-    MISSING
+/// Marks glyphs that come from `Font.spare`.
+const SPARE: u32 = 1073741824
+
+/// First candidate that this machine has and that parses.
+fn system_face(list: Vec<font.SystemFont>) -> Option<font.Face> needs { std.sys.Fs } {
+    let i: u64 = 0
+    let out: Option<font.Face> = .None
+    while i < list.len() && out is .None { out = file_face(list[i]); i += 1 }
+    out
+}
+fn file_face(s: font.SystemFont) -> Option<font.Face> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(s.path)
+    let .Ok(b) = move r else { return .None }
+    let q = try font.Face.parse_named(move b, s.name)
+    q.ok()
 }
 
-fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { std.tasks.Tasks } {
+fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { std.tasks.Tasks, std.sys.Fs } {
     f.composite = true
     let list = d.get(o, "DescendantFonts")
     let c = if list is .Arr(_) { d.at(list, 0) } else { list }
@@ -234,10 +257,25 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     let cg = d.get(c, "CIDToGIDMap")
     if cg is .Stream(_) { let s = read(mut d, cg, 1_048_576); f.cid_gid = std.mem.take(mut s.data) }
     if f.face is .None {
+        f.substitute = true
+        let flags = int_of(mut d, desc, "Flags", 0)
         let tu = d.get(o, "ToUnicode")
         if tu is .Stream(_) { let s = read(mut d, tu, 67_108_864); f.unicode = .Some(font.CMap.parse(s.data, .None)) }
-        let r = try font.substitute(name, int_of(mut d, desc, "Flags", 0))
-        if r.ok() is .Some(s) { f.substitute = true; f.bold = s.fake_bold; f.slant = s.fake_italic; f.face = .Some(move s.face) }
+        let known = f.ordering == "Japan1" || f.ordering == "GB1" || f.ordering == "CNS1" || f.ordering == "Korea1" || f.ordering == "KR"
+        if known { f.face = system_face(font.system_cjk(f.ordering, name, flags)) }
+        else {
+            // Identity: the CIDs are glyph numbers of the very font it names.
+            f.face = system_face(font.system_identity(name, flags))
+            f.by_glyph = f.face is .Some(_)
+        }
+        if f.face is .None {
+            let r = try font.substitute(name, flags)
+            let .Ok(s) = move r else { return }
+            f.bold = s.fake_bold
+            f.slant = s.fake_italic
+            f.face = .Some(move s.face)
+        }
+        if !known { f.spare = system_face(font.system_fallback(font.closest_font(name, flags))) }
     }
 }
 
@@ -245,13 +283,20 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
 fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
     let w = f.cid_widths.get_cloned(cid) ?? f.default_width
     let .Some(face) = f.face else { return (MISSING, w, 1.0) }
-    if f.substitute {
+    if f.substitute && !f.by_glyph {
         let u: Option<u32> = font.cid_to_unicode(f.ordering, cid)
         if u is .None { if f.unicode is .Some(m) { let b = [(code >> 8).to_u8(), (code & 255).to_u8()]; let (_, _, v) = m.next(b, 0); if v != 0 { u = .Some(v) } } }
+        if u is .None { u = font.windows_cid_to_unicode(cid) }
         let .Some(x) = u else { return (MISSING, w, 1.0) }
-        let g = face.gid_by_unicode(x) ?? MISSING
-        if g == MISSING { return (g, w, 1.0) }
-        let a = face.advance(g) ?? 0.0
+        let g = face.gid_by_unicode(x) ?? 0
+        let a = if g != 0 { face.advance(g) ?? 0.0 } else { 0.0 }
+        if g == 0 {
+            let .Some(other) = f.spare else { return (MISSING, w, 1.0) }
+            let h = other.gid_by_unicode(x) ?? 0
+            if h == 0 { return (MISSING, w, 1.0) }
+            a = other.advance(h) ?? 0.0
+            g = h | SPARE
+        }
         return (g, w, if a > 0.0 && w > 0.0 && w < a * 0.98 { w / a } else { 1.0 })
     }
     if f.cid_gid.len() > 1 {
@@ -265,7 +310,7 @@ fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
 fn Font.glyph(mut f: Font, gid: u32) -> u32 {
     if f.outlines.get_cloned(gid) is .Some(i) { return i }
     let p = geo.Path.new()
-    if f.face is .Some(face) { face.outline(gid, mut p) }
+    if (gid & SPARE) != 0 { if f.spare is .Some(face) { face.outline(gid ^ SPARE, mut p) } } else if f.face is .Some(face) { face.outline(gid, mut p) }
     f.paths.push(move p)
     let i = (f.paths.len() - 1).to_u32()
     f.outlines.insert(gid, i)
