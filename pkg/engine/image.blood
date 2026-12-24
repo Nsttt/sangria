@@ -232,71 +232,113 @@ fn replane(v: [u8], w: u64, h: u64, tw: u64, th: u64) -> Vec<u8> {
     for y in 0..th { let r = (y * 2 + 1) * h / (th * 2) * w; for x in 0..tw { let i = r + (x * 2 + 1) * w / (tw * 2); o.push(if i < v.len() { v[i] } else { 0u8 }) } }
     o
 }
-fn rergb(v: [u8], c: u64, w: u64, h: u64, tw: u64, th: u64) -> Vec<u8> {
-    let o = Vec.with_capacity_u8(tw * th * c)
-    for y in 0..th { let r = (y * 2 + 1) * h / (th * 2) * w; for x in 0..tw { let i = (r + (x * 2 + 1) * w / (tw * 2)) * c; for k in 0..c { o.push(if i + k < v.len() { v[i + k] } else { 0u8 }) } } }
-    o
+
+/// How many samples go into one texel, per axis, for `n` samples across `px` pixels: whole blocks, down to about four texels
+/// per pixel. The taps of the sampler do the exact rest.
+fn block(n: u64, px: f64) -> u64 { std.f64.max(1.0, std.f64.floor(n.to_f64() / std.f64.max(1.0, px) / 3.0)).to_u64() }
+
+/// Averages of a byte plane in blocks, 0..1.
+@overflow(wrap)
+fn reduce_plane(v: [u8], w: u64, h: u64, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { std.tasks.Tasks } {
+    let tw = (w + fx - 1) / fx
+    let th = (h + fy - 1) / fy
+    out = Vec.filled(tw * th, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), tw) { ty, mut row =>
+        let y1 = std.num.min(h, (ty + 1) * fy)
+        for tx in 0..tw {
+            let x0 = tx * fx
+            let x1 = std.num.min(w, x0 + fx)
+            let a: u64 = 0
+            for y in ty * fy..y1 { for x in x0..x1 { a += v[y * w + x].to_u64() } }
+            row[tx] = a.to_f32() / ((y1 - ty * fy) * (x1 - x0) * 255).to_f32()
+        }
+    }
+    (tw, th)
 }
 
-/// The texture for image `o` drawn on the unit square through `m`. Stencils take their color from `ink`.
-fn load_texture(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, m: geo.Mat, ink: [f32; 3]) -> Option<Texture> needs { std.tasks.Tasks } {
+/// Multiplies premultiplied texels by an opacity grid of any size; the finer of the two sets the size of the result.
+@overflow(wrap)
+fn combine(move px: Vec<f32>, w: u64, h: u64, a: [f32], aw: u64, ah: u64, mut size: (u64, u64)) -> Vec<f32> needs { std.tasks.Tasks } {
+    if aw == w && ah == h {
+        for i in 0..w * h { let k = a[i]; for c in 0..4u64 { px[i * 4 + c] *= k } }
+        size = (w, h)
+        return px
+    }
+    let tw = std.num.max(w, aw)
+    let th = std.num.max(h, ah)
+    let out: Vec<f32> = Vec.filled(tw * th * 4, 0.0f32)
+    let src = px.view_of()
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), tw * 4) { y, mut row =>
+        let r = (y * 2 + 1) * h / (th * 2) * w
+        let q = (y * 2 + 1) * ah / (th * 2) * aw
+        for x in 0..tw {
+            let i = (r + (x * 2 + 1) * w / (tw * 2)) * 4
+            let k = a[q + (x * 2 + 1) * aw / (tw * 2)]
+            for c in 0..4u64 { row[x * 4 + c] = src[i + c] * k }
+        }
+    }
+    size = (tw, th)
+    out
+}
+
+/// Texels of an image and where its corner texel sits. The matrix is worked out for each use.
+struct Raster { w: u64, h: u64, px: Vec<f32>, smooth: bool, ratio: f64 }
+
+/// Decodes image `o` for drawing at about `dw` x `dh` pixels. Stencils take their color from `ink`.
+fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, dw: f64, dh: f64, ink: [f32; 3]) -> Option<Raster> needs { std.tasks.Tasks } {
     let sv = image_key(mut d, o, "ImageMask", "IM")
     let stencil = sv is .Bool(true)
     let .Some(s) = samples(mut d, res, o, move src, stencil) else { return .None }
-    let p = Pixels { w: s.w, h: s.h, gray: true, rgb: [], alpha: [] }
+    let w = s.w
+    let h = s.h
+    let px: Vec<f32> = []
+    let size: (u64, u64) = (0, 0)
+    let fx = block(w, dw)
+    let fy = block(h, dh)
     if stencil {
-        p.alpha = to_plane(mut d, o, move s, true)
-        p.rgb = Vec.filled(p.w * p.h, 255u8)
+        let v = to_plane(mut d, o, move s, true)
+        let a: Vec<f32> = []
+        size = reduce_plane(v, w, h, fx, fy, mut a)
+        px.reserve(a.len() * 4)
+        for k in a { px.push(k * ink[0]); px.push(k * ink[1]); px.push(k * ink[2]); px.push(k) }
     } else {
-        p = to_pixels(mut d, o, move s)
+        let p = to_pixels(mut d, o, move s)
         let sm = d.get(o, "SMask")
         let mk = d.get(o, "Mask")
         let mask = if sm is .Stream(_) { sm } else if mk is .Stream(_) { mk } else { cos.Obj.Null }
+        let a: Vec<f32> = []
+        let grid: (u64, u64) = (0, 0)
         if mask is .Stream(_) {
             let hard = !(sm is .Stream(_))
             let ms = read(mut d, mask, MAX_STREAM)
             if samples(mut d, res, mask, move ms, hard) is .Some(q) {
                 let mw = q.w
                 let mh = q.h
-                let a = to_plane(mut d, mask, q.clone(), hard)
                 // An explicit mask's painted samples are the ones that show; its plane already says so.
+                let v = to_plane(mut d, mask, q.clone(), hard)
                 let matte = numbers(mut d, mask, "Matte")
-                if mw * mh > p.w * p.h {
-                    p.rgb = rergb(p.rgb, if p.gray { 1 } else { 3 }, p.w, p.h, mw, mh)
-                    p.w = mw
-                    p.h = mh
-                    p.alpha = move a
-                } else if mw != p.w || mh != p.h { p.alpha = replane(a, mw, mh, p.w, p.h) } else { p.alpha = move a }
                 if !hard && matte.len() == 3 && !p.gray {
+                    // Colors were mixed with the matte in proportion to the mask: undo that at full size.
+                    let k = if mw == p.w && mh == p.h { v.clone() } else { replane(v, mw, mh, p.w, p.h) }
                     for i in 0..p.w * p.h {
-                        let k = p.alpha[i].to_f64() / 255.0
-                        if k > 0.0 { for c in 0..3u64 { let v = matte[c] * 255.0; p.rgb[i * 3 + c] = std.f64.clamp(v + (p.rgb[i * 3 + c].to_f64() - v) / k + 0.5, 0.0, 255.0).to_u8() } }
+                        let t = k[i].to_f64() / 255.0
+                        if t > 0.0 { for c in 0..3u64 { let b = matte[c] * 255.0; p.rgb[i * 3 + c] = std.f64.clamp(b + (p.rgb[i * 3 + c].to_f64() - b) / t + 0.5, 0.0, 255.0).to_u8() } }
                     }
                 }
+                grid = reduce_plane(v, mw, mh, block(mw, dw), block(mh, dh), mut a)
             }
         }
+        size = reduce(p, fx, fy, mut px)
+        if !a.is_empty() { px = combine(move px, size.0, size.1, a, grid.0, grid.1, mut size) }
     }
     let iv = image_key(mut d, o, "Interpolate", "I")
-    .Some(texture_of(p, m, iv is .Bool(true), if stencil { .Some(ink) } else { .None }))
+    let ratio = std.f64.max(size.0.to_f64() / std.f64.max(1.0, dw), size.1.to_f64() / std.f64.max(1.0, dh))
+    .Some(Raster { w: size.0, h: size.1, px: move px, smooth: iv is .Bool(true), ratio: ratio })
 }
 
-fn texture_of(p: Pixels, m: geo.Mat, interpolate: bool, ink: Option<[f32; 3]>) -> Texture needs { std.tasks.Tasks } {
-    let dw = std.f64.max(1.0, (m.a * m.a + m.b * m.b).sqrt())
-    let dh = std.f64.max(1.0, (m.c * m.c + m.d * m.d).sqrt())
-    let rx = p.w.to_f64() / dw
-    let ry = p.h.to_f64() / dh
-    // Whole-block averaging down to about four texels per pixel and axis; the taps do the exact rest.
-    let fx = std.f64.max(1.0, std.f64.floor(rx / 3.0)).to_u64()
-    let fy = std.f64.max(1.0, std.f64.floor(ry / 3.0)).to_u64()
-    let px: Vec<f32> = []
-    let (tw, th) = reduce(p, fx, fy, mut px)
-    if ink is .Some(c) {
-        let i: u64 = 0
-        while i < px.len() { let a = px[i + 3]; px[i] = a * c[0]; px[i + 1] = a * c[1]; px[i + 2] = a * c[2]; i += 4 }
-    }
-    let rest = std.f64.max(rx / fx.to_f64(), ry / fy.to_f64())
-    // Image space has y up and the first row on top.
-    let unit = geo.Mat { a: fx.to_f64() / p.w.to_f64(), d: -(fy.to_f64()) / p.h.to_f64(), f: 1.0 }
-    let inv = unit.then(m).invert() ?? geo.Mat { a: 0.0, d: 0.0 }
-    Texture { w: tw.to_u32(), h: th.to_u32(), px: move px, inv: inv, bilinear: interpolate && rest < 1.0, taps: if rest > 2.0 { 6 } else if rest > 1.0 { 4 } else { 2 } }
+/// Device pixels to texels for an image on the unit square under `m`; image space has y up and its first row on top.
+fn texels(m: geo.Mat, w: u64, h: u64) -> geo.Mat {
+    let unit = geo.Mat { a: 1.0 / w.to_f64(), d: -1.0 / h.to_f64(), f: 1.0 }
+    unit.then(m).invert() ?? geo.Mat { a: 0.0, d: 0.0 }
 }
+fn taps_for(ratio: f64) -> u32 { if ratio > 2.0 { 6 } else if ratio > 1.0 { 4 } else { 2 } }

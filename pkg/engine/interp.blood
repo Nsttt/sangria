@@ -51,6 +51,8 @@ pub struct Ctx {
     fonts: Vec<Font>,
     font_ids: Map<u64, u32>,
     cells: Map<u64, u32>,
+    /// Decoded images: (image, reduction, stencil color) to a texture source.
+    rasters: Map<(u64, u64, u64), u32>,
     /// What is known of each form XObject, by identity.
     forms: Map<u64, FormUse>,
     /// Finished form tiles: (form, inherited state, size) to a texture source.
@@ -70,7 +72,7 @@ pub struct Ctx {
 }
 fn Ctx.new() -> Ctx {
     Ctx {
-        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), forms: Map.new(), tiles: Map.new(),
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
         base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
@@ -544,26 +546,49 @@ fn Ctx.form_body(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s0: State
 
 // ---- images ----
 
-fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, s: State, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
+/// Draws an image on the unit square. Rasters are kept by identity, so an image used again is not decoded again.
+fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Option<cos.Decoded>, s: State, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     let p = geo.Path.new()
     p.rect(0.0, 0.0, 1.0, 1.0)
     let e = rast.flatten_in(p, s.ctm, TOL, roomy(s.clip_box))
     let box = e.box.meet(s.clip_box)
     if box.is_empty() || c.hidden > 0 { return }
+    let m = s.ctm
+    let dw = (m.a * m.a + m.b * m.b).sqrt()
+    let dh = (m.c * m.c + m.d * m.d).sqrt()
+    let stencil = is_stencil(mut d, o)
     let ink = s.fill.rgb
-    let .Some(t) = load_texture(mut d, res, o, move src, s.ctm, ink) else { return }
-    let shape = c.shape(move e)
-    let it = Item { op: .Image, blend: s.blend, shape: shape, clip: s.clip, smask: s.smask, alpha: s.fill_alpha, box: box }
-    if s.fill.pattern is .Null || !is_stencil(mut d, o) {
-        c.book.sources.push(.Texture(move t))
-        c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
-        return
+    let w = std.num.clamp(image_int(mut d, o, "Width", "W", 0), 0, 1_000_000).to_u64()
+    let h = std.num.clamp(image_int(mut d, o, "Height", "H", 0), 0, 1_000_000).to_u64()
+    let id = ref_key(o)
+    let tint: u64 = if stencil { (ink[0] * 255.0f32).to_u64() | ((ink[1] * 255.0f32).to_u64() << 8) | ((ink[2] * 255.0f32).to_u64() << 16) | (1u64 << 24) } else { 0 }
+    let key = (id, (block(w, dw) << 32) ^ block(h, dh), tint)
+    let at = if id == 0 { NONE } else { c.rasters.get_cloned(key) ?? NONE }
+    if at == NONE {
+        let src = if data is .Some(x) { x.clone() } else {
+            // An image says how big it is, so its own size is the limit, however well it packs.
+            let bits = std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", 8), 1, 16).to_u64()
+            d.stream(o, std.num.min((w * bits / 2 + 3) * h + 65_536, MAX_STREAM * 8))
+        }
+        let .Some(r) = load_raster(mut d, res, o, move src, dw, dh, ink) else { return }
+        c.book.sources.push(.Texture(Texture { w: r.w.to_u32(), h: r.h.to_u32(), px: std.mem.take(mut r.px), inv: geo.Mat.identity(), bilinear: r.smooth }))
+        at = (c.book.sources.len() - 1).to_u32()
+        if id != 0 { c.rasters.insert(key, at) }
     }
+    let tw: u64 = 1
+    let th: u64 = 1
+    let smooth = false
+    if c.book.sources[at.to_u64()] is .Texture(t) { tw = t.w.to_u64(); th = t.h.to_u64(); smooth = t.bilinear }
+    let ratio = std.f64.max(tw.to_f64() / std.f64.max(1.0, dw), th.to_f64() / std.f64.max(1.0, dh))
+    c.book.sources.push(.Tile(TileUse { texture: at, inv: texels(m, tw, th), taps: taps_for(ratio), bilinear: smooth && ratio < 1.0 }))
+    let source = (c.book.sources.len() - 1).to_u32()
+    let shape = c.shape(move e)
+    let it = Item { op: .Image, blend: s.blend, shape: shape, clip: s.clip, smask: s.smask, alpha: s.fill_alpha, source: source, box: box }
+    if s.fill.pattern is .Null || !stencil { c.push(it); return }
     // A stencil painted with a pattern: the pattern under a soft mask made of the stencil.
-    c.book.sources.push(.Texture(move t))
-    c.book.scenes.push(Scene { items: [Item { op: .Image, shape: shape, source: (c.book.sources.len() - 1).to_u32(), box: box }] })
+    c.book.scenes.push(Scene { items: [Item { op: .Image, shape: shape, source: source, box: box }] })
     c.book.smasks.push(SoftMask { scene: (c.book.scenes.len() - 1).to_u32(), luminosity: false, backdrop: [0.0, 0.0, 0.0], transfer: [], box: box, parent: s.smask })
-    let q = s.clone()
+    let q = s
     q.smask = (c.book.smasks.len() - 1).to_u32()
     c.paint_edges(mut d, res, q, rast.flatten_in(p, s.ctm, TOL, roomy(s.clip_box)), false, s.fill, s.fill_alpha, depth)
 }
@@ -580,12 +605,7 @@ fn Ctx.xobject(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, name: str, s: State, de
     if kind == "Form" { c.form(mut d, res, o, s, depth, false) }
     else if kind == "Image" {
         if s.clip_box.meet(geo.Rect { x1: 1.0, y1: 1.0 }.transform(s.ctm).cover()).is_empty() { return }
-        // An image says how big it is, so its own size is the limit, however well it packs.
-        let w = std.num.clamp(image_int(mut d, o, "Width", "W", 0), 0, 1_000_000).to_u64()
-        let h = std.num.clamp(image_int(mut d, o, "Height", "H", 0), 0, 1_000_000).to_u64()
-        let bits = std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", 8), 1, 16).to_u64()
-        let src = d.stream(o, std.num.min((w * bits / 2 + 3) * h + 65_536, MAX_STREAM * 8))
-        c.image(mut d, res, o, move src, s, depth)
+        c.image(mut d, res, o, .None, s, depth)
     }
 }
 
@@ -1077,6 +1097,6 @@ fn Ctx.inline_image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], at: u64
         i += 1
     }
     let q = d.decode_with(o, src[begin..end], MAX_STREAM)
-    c.image(mut d, res, o, move q, s, depth)
+    c.image(mut d, res, o, .Some(move q), s, depth)
     after
 }
