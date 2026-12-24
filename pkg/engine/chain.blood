@@ -113,7 +113,7 @@ fn Ctx.tidy(mut c: Ctx, mut items: Vec<Item>) {
     let shapes: Vec<bool> = [false for _ in 0..c.book.edges.len()]
     for it in items {
         if it.clip != NONE { clips[it.clip.to_u64()] = true }
-        if it.shape != NONE && !(it.op is .Chain | .Dots | .Polygons) { shapes[it.shape.to_u64()] = true }
+        if it.shape != NONE && !(it.op is .Chain | .Stamps) { shapes[it.shape.to_u64()] = true }
     }
     let i = clips.len()
     while i > 0 {

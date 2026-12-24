@@ -22,6 +22,8 @@ pub const T_SLOW: u8 = 9
 pub const T_SEGMENTS: u8 = 10
 /// A run of small straight polygons, each filled on its own with `f`: `sizes` has the points of each.
 pub const T_POLYGONS: u8 = 11
+/// One figure repeated at a constant step: see `march.blood`. Its points and the step are in `nums`.
+pub const T_MARCH: u8 = 12
 
 pub struct Tape {
     pub start: u64,
@@ -31,8 +33,11 @@ pub struct Tape {
     pub slow: Vec<(u64, u64)>,
     pub runs: Vec<(u64, u64)>,
     pub sizes: Vec<u8>,
+    /// For each run: the box of its points, and the longest segment (squared) or the widest and tallest polygon.
+    pub bounds: Vec<[f64; 6]>,
+    pub marches: Vec<March>,
 }
-fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [] } }
+fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [], bounds: [], marches: [] } }
 
 /// Skips a string, hex string or dictionary that opens at `i`; answers the position after it.
 @overflow(wrap)
@@ -53,11 +58,11 @@ fn skip_group(s: [u8], i: u64) -> u64 {
 }
 
 /// Folds the path just before an `f` into a run of polygons, when it is one closed straight contour of 3 to 8 points and
-/// nothing else is pending.
+/// nothing else is pending. Answers 0 when it is not, 1 when it starts a run and 2 when it goes on with one.
 @overflow(wrap)
-fn Tape.polygon(mut t: Tape) -> bool {
+fn Tape.polygon(mut t: Tape) -> u64 {
     let m = t.ops.len()
-    if m == 0 { return false }
+    if m == 0 { return 0 }
     let k = m
     let points: u64 = 0
     if t.ops[m - 1] == T_RECT {
@@ -66,13 +71,13 @@ fn Tape.polygon(mut t: Tape) -> bool {
     } else {
         if t.ops[k - 1] == T_CLOSE { k -= 1 }
         while k > 0 && t.ops[k - 1] == T_LINE && points < 8 { k -= 1; points += 1 }
-        if k == 0 || t.ops[k - 1] != T_MOVE || points < 2 || points > 7 { return false }
+        if k == 0 || t.ops[k - 1] != T_MOVE || points < 2 || points > 7 { return 0 }
         k -= 1
         points += 1
     }
     // What comes before has to be a finished object, not more of this path.
-    if k > 0 { let b = t.ops[k - 1]; if b < T_STROKE || b == T_SLOW { return false } }
-    if k == 0 { return false }
+    if k > 0 { let b = t.ops[k - 1]; if b < T_STROKE || b == T_SLOW { return 0 } }
+    if k == 0 { return 0 }
     if t.ops[m - 1] == T_RECT {
         let n = t.nums.len()
         let x = t.nums[n - 4]
@@ -84,10 +89,26 @@ fn Tape.polygon(mut t: Tape) -> bool {
         t.nums.push(x + w); t.nums.push(y + h); t.nums.push(x); t.nums.push(y + h)
     }
     t.ops.truncate(k)
-    if t.ops[k - 1] == T_POLYGONS { let r = t.runs.len() - 1; t.runs[r].0 += 1; t.runs[r].1 += points * 2 }
-    else { t.ops.push(T_POLYGONS); t.runs.push((1, points * 2)) }
+    let more = t.ops[k - 1] == T_POLYGONS
+    if !more { t.ops.push(T_POLYGONS); t.runs.push((0, 0)); t.bounds.push(EMPTY) }
+    let r = t.runs.len() - 1
+    t.runs[r].0 += 1
+    t.runs[r].1 += points * 2
     t.sizes.push(points.to_u8())
-    true
+    let q = box_of(t.nums.view_of()[t.nums.len() - points * 2..t.nums.len()])
+    t.bounds[r] = widen(t.bounds[r], q, q[2] - q[0], q[3] - q[1])
+    if more { 2 } else { 1 }
+}
+
+const EMPTY: [f64; 6] = [1.0e300, 1.0e300, -1.0e300, -1.0e300, 0.0, 0.0]
+fn box_of(v: [f64]) -> [f64; 4] {
+    let q = [v[0], v[1], v[0], v[1]]
+    let i: u64 = 2
+    while i + 1 < v.len() { q[0] = std.f64.min(q[0], v[i]); q[1] = std.f64.min(q[1], v[i + 1]); q[2] = std.f64.max(q[2], v[i]); q[3] = std.f64.max(q[3], v[i + 1]); i += 2 }
+    q
+}
+@inline fn widen(b: [f64; 6], q: [f64; 4], u: f64, v: f64) -> [f64; 6] {
+    [std.f64.min(b[0], q[0]), std.f64.min(b[1], q[1]), std.f64.max(b[2], q[2]), std.f64.max(b[3], q[3]), std.f64.max(b[4], u), std.f64.max(b[5], v)]
 }
 
 /// Tokenizes operators from `t.end` until one of them ends at or after `stop`.
@@ -99,6 +120,10 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
     let have: u64 = 0
     let plain = true
     let begin = i
+    // Figures seen in a row, and where the last two end.
+    let row: u64 = 0
+    let one = i
+    let two = i
     while i < n {
         let c = s[i]
         let k = CLASS[c.to_u64()]
@@ -134,11 +159,28 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
             t.ops.push(T_SLOW)
         } else {
             let m = t.ops.len()
+            let figure: u64 = 0
             if code == T_STROKE && m >= 2 && t.ops[m - 1] == T_LINE && t.ops[m - 2] == T_MOVE {
                 t.ops.truncate(m - 2)
-                if m >= 3 && t.ops[m - 3] == T_SEGMENTS { let r = t.runs.len() - 1; t.runs[r].0 += 1; t.runs[r].1 += 4 }
-                else { t.ops.push(T_SEGMENTS); t.runs.push((1, 4)) }
-            } else if code == T_FILL && t.polygon() {
+                let more = m >= 3 && t.ops[m - 3] == T_SEGMENTS
+                if !more { t.ops.push(T_SEGMENTS); t.runs.push((0, 0)); t.bounds.push(EMPTY) }
+                let r = t.runs.len() - 1
+                t.runs[r].0 += 1
+                t.runs[r].1 += 4
+                let z = t.nums.len()
+                let q = [t.nums[z - 4], t.nums[z - 3], t.nums[z - 2], t.nums[z - 1]]
+                let u = q[2] - q[0]
+                let v = q[3] - q[1]
+                t.bounds[r] = widen(t.bounds[r], [std.f64.min(q[0], q[2]), std.f64.min(q[1], q[3]), std.f64.max(q[0], q[2]), std.f64.max(q[1], q[3])], u * u + v * v, 0.0)
+                figure = if more { 2 } else { 1 }
+            } else if code == T_FILL { figure = t.polygon() }
+            if figure > 0 {
+                // `one` and `two` are where the two figures before this one end.
+                row = if figure == 2 { row + 1 } else { 1 }
+                let from = one
+                one = two
+                two = i
+                if row >= 3 && i < stop { let e = t.march(s, from, one, i, stop); if e != i { i = e; row = 0 } }
             } else {
                 for q in 0..have { t.nums.push(num[q]) }
                 t.ops.push(code)
@@ -174,16 +216,30 @@ fn after_operator(s: [u8], from: u64) -> u64 {
     n
 }
 
+/// Where a chunk that covers byte `from` begins: after the first operator past it, or better, after the first that paints if
+/// one is near, so that a figure is not torn in two. Any operator end would do: the tape of the chunk before decides.
+fn chunk_start(s: [u8], from: u64) -> u64 {
+    let first = after_operator(s, from)
+    let i = first
+    for _ in 0..64u64 {
+        if i == 0 || i >= s.len() || i > first + 4096 { break }
+        let c = s[i - 1]
+        if (c == 'S' || c == 'f' || c == 'n' || c == 's' || c == 'F') && i >= 2 && (CLASS[s[i - 2].to_u64()] & 7) != 0 { return i }
+        i = after_operator(s, i)
+    }
+    first
+}
+
 pub fn tapes(s: [u8], chunk: u64) -> Vec<Tape> needs { std.tasks.Tasks } {
     let parts = std.num.max(1, s.len() / chunk)
     let size = s.len() / parts
     let idx: Vec<u64> = [i for i in 0..parts]
     let v = std.tasks.par_map_dynamic(idx, 1) { i =>
-        let from = if i == 0 { 0u64 } else { after_operator(s, i * size) }
+        let from = if i == 0 { 0u64 } else { chunk_start(s, i * size) }
         let t = Tape.at(from)
         let stop = if i + 1 == parts { s.len() } else { (i + 1) * size }
         // `stop` is where the next chunk starts guessing: the operator that crosses it is still ours.
-        if i + 1 == parts { t.fill(s, s.len()) } else if from < s.len() { t.fill(s, after_operator(s, stop)) }
+        if i + 1 == parts { t.fill(s, s.len()) } else if from < s.len() { t.fill(s, chunk_start(s, stop)) }
         t
     }
     // Stitch: every chunk must begin where the one before it stopped.

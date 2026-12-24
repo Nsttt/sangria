@@ -1,0 +1,154 @@
+/// Rows of one small figure repeated at a constant step, read at the speed of memory.
+///
+/// Plotters fill areas with millions of `x y m x y l S` or `x y w h re f` whose coordinates only move along. Once three of them
+/// in a row advance by the same whole numbers, the next ones are compared as text with the last: every byte outside the digits
+/// that move has to be the same, and those digits have to spell the number expected. What passes means exactly what the
+/// tokenizer would have read, and the tape keeps the first figure, the step and how many there are.
+namespace engine
+
+/// `n` figures of `points` points, each `step` further than the one before; the first one's coordinates and the step are in
+/// `nums` from `at` on. A figure is a segment to stroke or a polygon to fill.
+@derive(Copy) struct March { fill: bool, points: u64, n: u64 }
+
+/// Longest text of one figure, and most numbers that can move in it.
+const FIGURE: u64 = 160
+const MOVING: u64 = 16
+/// Figures that must follow the first three to make it worthwhile.
+const FOLLOW: u64 = 5
+
+/// Whole and small enough for sums to be exact.
+@inline fn whole(v: f64) -> bool { std.f64.abs(v) < 1.0e9 && v == std.f64.floor(v) }
+
+/// The three last figures in `v` (`k` numbers each) as one step, when all their points move by the same whole numbers.
+fn stride(v: [f64], k: u64) -> Option<(f64, f64)> {
+    let n = v.len()
+    if n < k * 3 { return .None }
+    let c = n - k
+    let b = c - k
+    let a = b - k
+    let dx = v[c] - v[b]
+    let dy = v[c + 1] - v[b + 1]
+    if dx == 0.0 && dy == 0.0 { return .None }
+    let i: u64 = 0
+    while i + 1 < k {
+        if v[c + i] - v[b + i] != dx || v[b + i] - v[a + i] != dx || v[c + i + 1] - v[b + i + 1] != dy || v[b + i + 1] - v[a + i + 1] != dy { return .None }
+        if !whole(v[c + i]) || !whole(v[a + i]) || !whole(v[c + i + 1]) || !whole(v[a + i + 1]) { return .None }
+        i += 2
+    }
+    .Some((dx, dy))
+}
+
+/// Eight ASCII digits as a number, first digit in the lowest byte. The caller has checked that they are digits.
+@inline @overflow(wrap)
+fn digits8(w0: u64) -> u64 {
+    let w = w0 & 0x0f0f0f0f0f0f0f0f
+    w = (w * 10 + (w >> 8)) & 0x00ff00ff00ff00ff
+    w = (w * 100 + (w >> 16)) & 0x0000ffff0000ffff
+    (w * 10000 + (w >> 32)) & 0xffffffff
+}
+
+/// How many more figures follow `s[b..c]` with the same step as from `s[a..b]` to it, none of them ending past `stop`.
+/// The two texts must have the same length.
+@overflow(wrap)
+fn follow(s: [u8], a: u64, b: u64, c: u64, stop: u64) -> u64 {
+    let len = c - b
+    if b - a != len || len > FIGURE || len < 8 || b < 8 || CLASS[s[b].to_u64()] != 1 { return 0 }
+    // `keep` has 255 where the text cannot change.
+    let keep: [u8; 176] = [0; 176]
+    let last: [u8; 176] = [0; 176]
+    let place: [u64; 16] = [0; 16]
+    let blank: [u32; 16] = [0; 16]
+    let value: [i64; 16] = [0; 16]
+    let step: [i64; 16] = [0; 16]
+    let moving: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let q = s[b + i]
+        if CLASS[q.to_u64()] != 4 { if s[a + i] != q { return 0 }; keep[i] = 255; last[i] = q; i += 1; continue }
+        // One number: its leading digits may move, what follows them (`.0`) may not.
+        let e = i
+        while e < len && s[b + e] - '0' <= 9 && s[a + e] - '0' <= 9 { e += 1 }
+        let same = true
+        for k in i..e { if s[a + k] != s[b + k] { same = false } }
+        if !same {
+            if e - i > 8 || moving >= MOVING { return 0 }
+            let v: i64 = 0
+            let u: i64 = 0
+            for k in i..e { v = v * 10 + (s[b + k] - '0').to_i64(); u = u * 10 + (s[a + k] - '0').to_i64() }
+            place[moving] = b + e - 8
+            blank[moving] = ((8 - (e - i)) * 8).to_u32()
+            value[moving] = v
+            step[moving] = v - u
+            moving += 1
+        }
+        for k in i..e { keep[k] = if same { 255 } else { 0 }; last[k] = s[b + k] }
+        i = e
+        while i < len && CLASS[s[b + i].to_u64()] == 4 { if s[a + i] != s[b + i] { return 0 }; keep[i] = 255; last[i] = s[b + i]; i += 1 }
+    }
+    if moving == 0 { return 0 }
+    let count: u64 = 0
+    let shift = len
+    let ones = 0x3030303030303030u64
+    let high = 0xf0f0f0f0f0f0f0f0u64
+    while b + shift + len <= stop && b + shift + len + 16 <= s.len() {
+        let at = b + shift
+        let o: u64 = 0
+        let ok = true
+        while o < len {
+            let x = (std.simd.u8x16.load_slice(s, at + o) ^ std.simd.u8x16.load_slice(last, o)) & std.simd.u8x16.load_slice(keep, o)
+            if !std.simd.boolx16.all(x == std.simd.u8x16.splat(0)) { ok = false; break }
+            o += 16
+        }
+        if !ok { break }
+        for k in 0..moving {
+            let z = blank[k]
+            let w = std.bytes.load_u64_le(s, place[k] + shift)
+            // Bytes before the number count as zeros.
+            if z > 0 { w = ((w >> z) << z) | (ones & ((1u64 << z) - 1)) }
+            value[k] = value[k] + step[k]
+            if (w & high) != ones || ((w + 0x0606060606060606) & high) != ones || digits8(w).to_i64() != value[k] { ok = false; break }
+        }
+        if !ok { break }
+        count += 1
+        shift += len
+    }
+    // The last operator must end where the figure does.
+    if count > 0 { let e = b + shift; if e < s.len() && (CLASS[s[e].to_u64()] & 3) == 0 { count -= 1 } }
+    count
+}
+
+/// Turns the last three figures of the run the tape ends with, and those that follow, into one march. Answers the new position,
+/// or `i` when there is nothing to gain.
+@overflow(wrap)
+fn Tape.march(mut t: Tape, s: [u8], a: u64, b: u64, i: u64, stop: u64) -> u64 {
+    if b - a != i - b { return i }
+    let fill = t.ops[t.ops.len() - 1] == T_POLYGONS
+    let points = if fill { t.sizes[t.sizes.len() - 1].to_u64() } else { 2u64 }
+    if fill { let z = t.sizes.len(); if t.sizes[z - 2].to_u64() != points || t.sizes[z - 3].to_u64() != points { return i } }
+    let k = points * 2
+    let .Some((dx, dy)) = stride(t.nums, k) else { return i }
+    let more = follow(s, a, b, i, stop)
+    if more < FOLLOW { return i }
+    let r = t.runs.len() - 1
+    if t.runs[r].0 == 3 { let _ = t.runs.try_pop(); let _ = t.bounds.try_pop(); let _ = t.ops.try_pop() } else { t.runs[r].0 -= 3; t.runs[r].1 -= k * 3 }
+    if fill { t.sizes.truncate(t.sizes.len() - 3) }
+    t.nums.truncate(t.nums.len() - k * 2)
+    t.nums.push(dx)
+    t.nums.push(dy)
+    t.ops.push(T_MARCH)
+    t.marches.push(March { fill: fill, points: points, n: more + 3 })
+    i + more * (i - b)
+}
+
+/// The coordinates of every figure of a march, as if they had been written one by one.
+fn unroll(m: March, v: [f64], from: u64, n: u64) -> Vec<f64> {
+    let k = m.points * 2
+    let out: Vec<f64> = Vec.with_capacity(n * k)
+    for i in from..from + n {
+        let x = i.to_f64() * v[k]
+        let y = i.to_f64() * v[k + 1]
+        let j: u64 = 0
+        while j < k { out.push(v[j] + x); out.push(v[j + 1] + y); j += 2 }
+    }
+    out
+}

@@ -1,256 +1,336 @@
-/// Long runs of tiny round-capped strokes, drawn straight from the tape.
+/// Areas filled with millions of tiny figures, drawn straight from the tape.
 ///
-/// CAD plots fill areas with millions of `x y m x y l S`. When the pen is round, the color opaque and each segment far
-/// shorter than a sample, every stroke is a disc, and a run of them in one color is the union of the discs. Each pixel gets a
-/// 64-point sample mask, so discs that overlap or touch count once.
+/// CAD plots fill areas with `x y m x y l S` or little squares. When the pen is round, the color opaque and each segment far
+/// shorter than a sample, every stroke is a disc; a run of discs and small polygons in one color is their union, whatever the
+/// order. So all the runs that follow one another in one color become one item, and each pixel gets a mask of samples:
+/// figures that overlap or touch count once.
 namespace engine
 
-struct Dots {
-    tape: u32,
-    from: u64,
-    n: u64,
-    m: geo.Mat,
-    /// Disc radius in pixels.
-    r: f64,
-    /// Pixel box of every `BLOCK` consecutive discs.
-    blocks: Vec<geo.IRect> = [],
+struct Stamps {
+    mats: Vec<geo.Mat>,
+    list: Vec<Stamp>,
+    /// Pixel box of every `PILE` consecutive stamps.
+    piles: Vec<geo.IRect> = [],
 }
+
+/// Up to `BLOCK` figures of a run, or one march. `at` is where their numbers begin in the tape, `size` where the sizes of
+/// polygons do. Discs have radius `r` in pixels.
+@derive(Copy)
+struct Stamp { tape: u32, mat: u32, disc: bool, march: bool, points: u64, at: u64, size: u64 = 0, n: u64, r: f64 = 0.0, box: geo.IRect }
+
 const BLOCK: u64 = 512
+const PILE: u64 = 64
 /// Segments up to this many pixels long are points: an eighth of the sample spacing.
 const POINT: f64 = 0.0157
+/// Polygons bigger than this go through the exact rasterizer.
+const SMALL: f64 = 6.0
+/// Fewer figures than this do not start an item of their own.
+const FEW: u64 = 32
 
-fn dots_box(v: [f64], m: geo.Mat, r: f64) -> geo.IRect {
-    let x0 = 1.0e30
-    let y0 = 1.0e30
-    let x1 = -1.0e30
-    let y1 = -1.0e30
-    let i: u64 = 0
-    while i + 3 < v.len() {
-        let (x, y) = m.apply(v[i], v[i + 1])
-        x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y)
-        i += 4
-    }
-    geo.Rect { x0: x0 - r - POINT, y0: y0 - r - POINT, x1: x1 + r + POINT, y1: y1 + r + POINT }.cover()
+/// Discs stay discs only under a similarity.
+fn similar(k: geo.Mat) -> bool {
+    let size = std.f64.max(std.f64.abs(k.a) + std.f64.abs(k.c), 1.0e-300)
+    !(std.f64.abs(std.f64.abs(k.a) - std.f64.abs(k.d)) > size * 1.0e-6 || std.f64.abs(std.f64.abs(k.b) - std.f64.abs(k.c)) > size * 1.0e-6)
 }
 
-/// Are all these segments points under `m`?
-fn all_points(v: [f64], m: geo.Mat) -> bool {
-    let i: u64 = 0
-    let k = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d
-    let most = POINT * POINT / std.f64.max(k, 1.0e-300)
-    while i + 3 < v.len() {
-        let dx = v[i + 2] - v[i]
-        let dy = v[i + 3] - v[i + 1]
-        if !(dx * dx + dy * dy <= most) { return false }
-        i += 4
+/// The item that stamps in color `rgb` can join: the last one, when nothing has changed since.
+fn Ctx.pile(mut c: Ctx, s: State, rgb: [f32; 3], n: u64) -> bool {
+    if c.items.len() > 0 {
+        let it = c.items[c.items.len() - 1]
+        if it.op is .Stamps && it.clip == s.clip && it.rgb == rgb && it.shape.to_u64() + 1 == c.book.stamps.len() && c.pile_box == s.clip_box { return true }
     }
+    if n < FEW || c.items.len() >= MAX_ITEMS || c.hidden > 0 || s.clip_box.is_empty() { return false }
+    c.book.stamps.push(Stamps { mats: [], list: [] })
+    c.pile_box = s.clip_box
+    c.items.push(Item { op: .Stamps, clip: s.clip, rgb: rgb, box: geo.IRect {}, shape: (c.book.stamps.len() - 1).to_u32() })
     true
 }
-
-/// Coverage of the union of the discs over `box`.
-@overflow(wrap)
-fn dots_mask(book: Book, q: Dots, box: geo.IRect, mut bits: Vec<u64>, mut out: rast.Mask) {
-    let w = box.w().to_u64()
-    let h = box.h().to_u64()
-    bits.clear()
-    for _ in 0..w * h { bits.push(0) }
-    let v = book.tapes[q.tape.to_u64()].nums.view_of()[q.from..q.from + q.n * 4]
-    let r = q.r * 8.0
-    let rr = r * r
-    let wi = (w * 8).to_i64()
-    let hi = (h * 8).to_i64()
-    let ox = box.x0.to_f64()
-    let oy = box.y0.to_f64()
-    for b in 0..q.blocks.len() {
-        if q.blocks[b].meet(box).is_empty() { continue }
-        let i = b * BLOCK * 4
-        let e = std.num.min(v.len(), i + BLOCK * 4)
-        while i < e {
-            let (px, py) = q.m.apply((v[i] + v[i + 2]) * 0.5, (v[i + 1] + v[i + 3]) * 0.5)
-            i += 4
-            // In sample units; sample (i, j) sits at its center.
-            let cx = (px - ox) * 8.0 - 0.5
-            let cy = (py - oy) * 8.0 - 0.5
-            let y0 = std.num.max(0, std.f64.ceil(cy - r).to_i64())
-            let y1 = std.num.min(hi - 1, std.f64.floor(cy + r).to_i64())
-            let y = y0
-            while y <= y1 {
-                let dy = y.to_f64() - cy
-                let half = (rr - dy * dy).sqrt()
-                let x0 = std.num.max(0, std.f64.ceil(cx - half).to_i64())
-                let x1 = std.num.min(wi - 1, std.f64.floor(cx + half).to_i64())
-                let row = (y >> 3).to_u64() * w
-                let shift = ((y & 7) * 8).to_u32()
-                while x0 <= x1 {
-                    let p = x0 >> 3
-                    let last = std.num.min(x1, p * 8 + 7)
-                    let ones = ((1u64 << (last - x0 + 1).to_u32()) - 1) << (x0 & 7).to_u32()
-                    bits[row + p.to_u64()] |= ones << shift
-                    x0 = last + 1
-                }
-                y += 1
-            }
-        }
-    }
-    out.box = box
-    out.data.clear()
-    out.data.reserve(w * h)
-    for b in bits { out.data.push(((b.popcount().to_u32() * 255 + 32) >> 6).to_u8()) }
+fn Ctx.stamp(mut c: Ctx, m: geo.Mat, s: Stamp, box: geo.IRect) {
+    let k = c.items.len() - 1
+    let b = box.meet(c.pile_box)
+    if b.is_empty() { return }
+    c.items[k].box = if c.items[k].box.is_empty() { b } else { join_box(c.items[k].box, b) }
+    let q = c.items[k].shape.to_u64()
+    let z = c.book.stamps[q].mats.len()
+    if z == 0 || c.book.stamps[q].mats[z - 1] != m { c.book.stamps[q].mats.push(m); z += 1 }
+    let t = s
+    t.mat = (z - 1).to_u32()
+    c.book.stamps[q].list.push(t)
 }
 
-/// Takes a run of segments as dots when that is exact; false to stroke them one by one.
-fn Ctx.dot_run(mut c: Ctx, f: Frame, tape: u32, from: u64, n: u64, v: [f64]) -> bool {
+/// A figure of a run or of a march, from the tape.
+@derive(Copy) struct Figures { tape: u32, march: bool, points: u64, at: u64, size: u64 = 0, n: u64, bounds: [f64; 6] }
+
+fn grown(b: [f64; 6], m: geo.Mat, by: f64) -> geo.IRect {
+    let r = geo.Rect { x0: b[0], y0: b[1], x1: b[2], y1: b[3] }.transform(m)
+    geo.Rect { x0: r.x0 - by, y0: r.y0 - by, x1: r.x1 + by, y1: r.y1 + by }.cover()
+}
+
+/// Takes segments, each stroked on its own, as discs when that is exact; false to stroke them one by one.
+fn Ctx.dot_run(mut c: Ctx, f: Frame, q: Figures) -> bool {
     let s = f.s
     let k = s.ctm
     // A segment of no length at all paints nothing without round caps (ISO 32000-1, 8.5.3.2).
-    if !(s.cap is .Round) && f.path.is_empty() {
-        let i: u64 = 0
-        while i < v.len() && v[i] == v[i + 2] && v[i + 1] == v[i + 3] { i += 4 }
-        if i >= v.len() { return true }
-    }
-    if n < 32 || !(s.cap is .Round) || s.dash != NONE || s.line_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE { return false }
-    if !(s.line.pattern is .Null) || !f.path.is_empty() || c.hidden > 0 { return false }
-    let size = std.f64.max(std.f64.abs(k.a) + std.f64.abs(k.c), 1.0e-300)
-    // Discs stay discs only under a similarity.
-    if std.f64.abs(std.f64.abs(k.a) - std.f64.abs(k.d)) > size * 1.0e-6 || std.f64.abs(std.f64.abs(k.b) - std.f64.abs(k.c)) > size * 1.0e-6 { return false }
+    if !(s.cap is .Round) && f.path.is_empty() && f.pending == 0 && q.bounds[4] == 0.0 { return true }
+    if !(s.cap is .Round) || s.dash != NONE || s.line_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE { return false }
+    if !(s.line.pattern is .Null) || !f.path.is_empty() || f.pending != 0 || c.hidden > 0 || !similar(k) { return false }
     let r = s.width * 0.5 * k.mean_scale()
-    if !(r > 0.05) || r > 8.0 || !all_points(v, k) { return false }
-    if s.line.none { return true }
-    let q = Dots { tape: tape, from: from, n: n, m: k, r: r }
-    let box = geo.IRect {}
-    let i: u64 = 0
-    while i < v.len() {
-        let b = dots_box(v[i..std.num.min(v.len(), i + BLOCK * 4)], k, r)
-        box = if box.is_empty() { b } else { join_box(box, b) }
-        q.blocks.push(b)
-        i += BLOCK * 4
+    if !(r > 0.05) || r > 8.0 { return false }
+    if !(q.bounds[4] * (k.a * k.a + k.b * k.b + k.c * k.c + k.d * k.d) <= POINT * POINT) { return false }
+    if s.line.none || s.clip_box.is_empty() { return true }
+    if !c.pile(s, s.line.rgb, q.n) { return false }
+    c.stamp_all(k, q, [], r, true)
+    true
+}
+/// Takes a march as stamps: its first figure decides for all.
+fn Ctx.march(mut c: Ctx, f: Frame, m: March, v: [f64], tape: u32, at: u64) -> bool {
+    let k = m.points * 2
+    let b = box_of(v[0..k])
+    let ex = v[k] * (m.n - 1).to_f64()
+    let ey = v[k + 1] * (m.n - 1).to_f64()
+    let q = [std.f64.min(b[0], b[0] + ex), std.f64.min(b[1], b[1] + ey), std.f64.max(b[2], b[2] + ex), std.f64.max(b[3], b[3] + ey)]
+    if m.fill { return c.polygon_run(f, Figures { tape: tape, march: true, points: m.points, at: at, n: m.n, bounds: [q[0], q[1], q[2], q[3], b[2] - b[0], b[3] - b[1]] }, []) }
+    let dx = v[2] - v[0]
+    let dy = v[3] - v[1]
+    c.dot_run(f, Figures { tape: tape, march: true, points: 2, at: at, n: m.n, bounds: [q[0], q[1], q[2], q[3], dx * dx + dy * dy, 0.0] })
+}
+fn Ctx.stamp_all(mut c: Ctx, k: geo.Mat, q: Figures, sizes: [u8], r: f64, disc: bool) {
+    let by = if disc { r + POINT } else { 0.0 }
+    if q.march || q.n <= BLOCK {
+        c.stamp(k, Stamp { tape: q.tape, mat: 0, disc: disc, march: q.march, points: q.points, at: q.at, size: q.size, n: q.n, r: r, box: grown(q.bounds, k, by) }, grown(q.bounds, k, by))
+        return
     }
-    c.book.dots.push(move q)
-    c.push(Item { op: .Dots, clip: s.clip, rgb: s.line.rgb, box: box.meet(s.clip_box), shape: (c.book.dots.len() - 1).to_u32() })
+    // Boxes of the pieces of a run are worked out later, by every worker.
+    let i: u64 = 0
+    let at = q.at
+    let whole_ = grown(q.bounds, k, by)
+    while i < q.n {
+        let n = std.num.min(BLOCK, q.n - i)
+        c.stamp(k, Stamp { tape: q.tape, mat: 0, disc: disc, march: false, points: q.points, at: at, size: q.size + i, n: n, r: r, box: whole_ }, whole_)
+        if disc { at += n * 4 } else { for z in q.size + i..q.size + i + n { at += sizes[z].to_u64() * 2 } }
+        i += n
+    }
+}
+
+/// Takes a run of polygons, each filled on its own, for the sample masks; false to fill them one by one.
+fn Ctx.polygon_run(mut c: Ctx, f: Frame, q: Figures, sizes: [u8]) -> bool {
+    let s = f.s
+    let k = s.ctm
+    if s.fill_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || !(s.fill.pattern is .Null) || !f.path.is_empty() || f.pending != 0 || c.hidden > 0 { return false }
+    if s.fill.none || s.clip_box.is_empty() { return true }
+    let w = q.bounds[4]
+    let h = q.bounds[5]
+    if !(std.f64.abs(k.a) * w + std.f64.abs(k.c) * h <= SMALL) || !(std.f64.abs(k.b) * w + std.f64.abs(k.d) * h <= SMALL) { return false }
+    if !c.pile(s, s.fill.rgb, q.n) { return false }
+    c.stamp_all(k, q, sizes, 0.0, false)
     true
 }
 
-/// A run of small straight polygons filled one by one: the same union, sampled at the same 64 points.
-struct Polygons {
-    tape: u32,
-    m: geo.Mat,
-    /// Every `BLOCK` polygons: pixel box, first number, first size, how many.
-    blocks: Vec<PolyBlock>,
-}
-@derive(Copy) struct PolyBlock { box: geo.IRect, from: u64, size: u64, n: u64 }
+// ---- before drawing ----
 
+/// Works out the boxes of the pieces of long runs, then those of the piles.
+fn Ctx.measure_stamps(mut c: Ctx) needs { std.tasks.Tasks } {
+    let from = c.measured
+    c.measured = c.book.stamps.len()
+    for k in from..c.book.stamps.len() {
+        let q = std.mem.replace(mut c.book.stamps[k], Stamps { mats: [], list: [] })
+        let n = q.list.len()
+        let idx: Vec<u64> = [i for i in 0..(n + PILE - 1) / PILE]
+        let book: view Book = c.book
+        let all: Stamps = move q
+        let boxes = std.tasks.par_map_dynamic(idx, 8) { i => pile_boxes(book, all, i * PILE, std.num.min(n, (i + 1) * PILE)) }
+        let list: Vec<Stamp> = Vec.with_capacity(n)
+        let piles: Vec<geo.IRect> = []
+        let i: u64 = 0
+        for b in boxes {
+            let whole_ = geo.IRect {}
+            for r in b { let s = all.list[i]; s.box = r; list.push(s); if !r.is_empty() { whole_ = if whole_.is_empty() { r } else { join_box(whole_, r) } }; i += 1 }
+            piles.push(whole_)
+        }
+        c.book.stamps[k] = Stamps { mats: all.mats.clone(), list: move list, piles: move piles }
+    }
+}
+fn pile_boxes(book: Book, q: Stamps, from: u64, to: u64) -> Vec<geo.IRect> {
+    let out: Vec<geo.IRect> = []
+    for i in from..to {
+        let s = q.list[i]
+        if s.march || s.n < BLOCK { out.push(s.box); continue }
+        let t: view Tape = book.tapes[s.tape.to_u64()]
+        let end = s.at + s.n * 4
+        if !s.disc { end = s.at; for z in s.size..s.size + s.n { end += t.sizes[z].to_u64() * 2 } }
+        let b = box_of(t.nums.view_of()[s.at..end])
+        out.push(grown([b[0], b[1], b[2], b[3], 0.0, 0.0], q.mats[s.mat.to_u64()], if s.disc { s.r + POINT } else { 0.0 }))
+    }
+    out
+}
+
+// ---- drawing ----
+
+/// Sample rows per pixel; each has eight samples across, one bit each.
+const LINES: u64 = 8
+
+/// Sets samples `x0..=x1` of a row.
+@inline @overflow(wrap)
+fn mark(mut row: [u8], x0: i64, x1: i64) {
+    let a = (x0 >> 3).to_u64()
+    let b = (x1 >> 3).to_u64()
+    let l = (255u32 << (x0 & 7).to_u32()).to_u8()
+    let r = (255u32 >> (7 - (x1 & 7)).to_u32()).to_u8()
+    if a == b { row[a] |= l & r; return }
+    row[a] |= l
+    if b - a > 1 { std.slice.fill(mut row[a + 1..b], 255u8) }
+    row[b] |= r
+}
+/// The samples between `a` and `b`, both included, and those of the same interval moved `n - 1` times by `sx`. The whole
+/// stretch is one when each covers the gap to the next.
+@inline @overflow(wrap)
+fn mark_many(mut row: [u8], a: f64, b: f64, sx: f64, n: u64) {
+    let last = (row.len() * 8).to_f64() - 1.0
+    if n == 1 || std.f64.abs(sx) <= b - a {
+        let far = sx * (n - 1).to_f64()
+        let x0 = std.f64.ceil(std.f64.max(0.0, if far < 0.0 { a + far } else { a }))
+        let x1 = std.f64.floor(std.f64.min(last, if far > 0.0 { b + far } else { b }))
+        if x0 <= x1 { mark(mut row, x0.to_i64(), x1.to_i64()) }
+        return
+    }
+    for i in 0..n {
+        let d = sx * i.to_f64()
+        let x0 = std.f64.ceil(std.f64.max(0.0, a + d))
+        let x1 = std.f64.floor(std.f64.min(last, b + d))
+        if x0 <= x1 { mark(mut row, x0.to_i64(), x1.to_i64()) }
+    }
+}
+
+/// `n` discs, each `sx` samples to the right of the one before. Everything in samples; sample (i, j) sits at its center.
 @overflow(wrap)
-fn polygons_mask(book: Book, q: Polygons, box: geo.IRect, mut bits: Vec<u64>, mut out: rast.Mask) {
+fn disc_mark(mut bits: [u8], w: u64, rows: u64, cx: f64, cy: f64, rx: f64, ry: f64, sx: f64, n: u64) {
+    let y = std.f64.ceil(std.f64.max(0.0, cy - ry))
+    let y1 = std.f64.min(rows.to_f64() - 1.0, cy + ry)
+    while y <= y1 {
+        let dy = (y - cy) / ry
+        let half = rx * std.f64.max(0.0, 1.0 - dy * dy).sqrt()
+        let at = y.to_u64() * w
+        mark_many(mut bits[at..at + w], cx - half, cx + half, sx, n)
+        y += 1.0
+    }
+}
+
+/// `n` copies of a polygon of up to eight points, each `sx` samples to the right of the one before.
+@overflow(wrap)
+fn polygon_mark(mut bits: [u8], w: u64, rows: u64, xs: [f64; 8], ys: [f64; 8], n: u64, sx: f64, copies: u64) {
+    let lo = ys[0]
+    let hi = ys[0]
+    for k in 1..n { lo = std.f64.min(lo, ys[k]); hi = std.f64.max(hi, ys[k]) }
+    let y = std.f64.ceil(std.f64.max(0.0, lo))
+    let y1 = std.f64.min(rows.to_f64() - 1.0, hi)
+    while y <= y1 {
+        // Crossings with their direction, sorted as they come: there are two in nearly every polygon.
+        let cx: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let cd: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let c: u64 = 0
+        let p = n - 1
+        for k in 0..n {
+            if (ys[p] <= y) != (ys[k] <= y) {
+                let x = xs[p] + (y - ys[p]) / (ys[k] - ys[p]) * (xs[k] - xs[p])
+                let j = c
+                while j > 0 && cx[j - 1] > x { cx[j] = cx[j - 1]; cd[j] = cd[j - 1]; j -= 1 }
+                cx[j] = x
+                cd[j] = if ys[k] > ys[p] { 1 } else { -1 }
+                c += 1
+            }
+            p = k
+        }
+        let wind: i32 = 0
+        let at = y.to_u64() * w
+        for k in 0..c {
+            wind += cd[k]
+            if wind == 0 || k + 1 >= c { continue }
+            // A sample on the right border is outside.
+            mark_many(mut bits[at..at + w], cx[k], cx[k + 1] - 1.0e-9, sx, copies)
+        }
+        y += 1.0
+    }
+}
+
+/// Coverage of the union of the stamps over `box`.
+@overflow(wrap)
+fn stamps_mask(book: Book, q: Stamps, box: geo.IRect, mut bits: Vec<u8>, mut out: rast.Mask) {
     let w = box.w().to_u64()
     let h = box.h().to_u64()
+    let rows = h * LINES
     bits.clear()
-    for _ in 0..w * h { bits.push(0) }
-    let v = book.tapes[q.tape.to_u64()].nums.view_of()
-    let sizes = book.tapes[q.tape.to_u64()].sizes.view_of()
-    let wi = (w * 8).to_i64()
-    let hi = (h * 8).to_i64()
+    bits.resize_u8(w * rows, 0)
     let ox = box.x0.to_f64()
     let oy = box.y0.to_f64()
+    let across = 8.0
+    let down = LINES.to_f64()
     let xs: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     let ys: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    for b in q.blocks {
-        if b.box.meet(box).is_empty() { continue }
-        let i = b.from
-        for s in b.size..b.size + b.n {
-            let n = sizes[s].to_u64()
-            let lo = 1.0e30
-            let hi_ = -1.0e30
-            for k in 0..n {
-                let (px, py) = q.m.apply(v[i + k * 2], v[i + k * 2 + 1])
-                xs[k] = (px - ox) * 8.0 - 0.5
-                ys[k] = (py - oy) * 8.0 - 0.5
-                lo = std.f64.min(lo, ys[k])
-                hi_ = std.f64.max(hi_, ys[k])
+    for p in 0..q.piles.len() {
+        if q.piles[p].meet(box).is_empty() { continue }
+        for z in p * PILE..std.num.min(q.list.len(), (p + 1) * PILE) {
+            let s = q.list[z]
+            if s.box.meet(box).is_empty() { continue }
+            let m = q.mats[s.mat.to_u64()]
+            let t: view Tape = book.tapes[s.tape.to_u64()]
+            let v = t.nums.view_of()
+            let i = s.at
+            // Along its rows a march is drawn at once; any other way it is so many figures.
+            let sx = 0.0
+            let sy = 0.0
+            let copies: u64 = 1
+            let turns_: u64 = if s.march { 1 } else { s.n }
+            if s.march {
+                let (dx, dy) = m.vec(v[s.at + s.points * 2], v[s.at + s.points * 2 + 1])
+                sx = dx * across
+                sy = dy * down
+                if sy == 0.0 { copies = s.n } else { turns_ = s.n }
             }
-            i += n * 2
-            let y = std.num.max(0, std.f64.ceil(lo).to_i64())
-            let y1 = std.num.min(hi - 1, std.f64.floor(hi_).to_i64())
-            while y <= y1 {
-                let yf = y.to_f64()
-                // Crossings with their direction, sorted as they come: there are two in nearly every polygon.
-                let cx: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-                let cd: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-                let c: u64 = 0
-                let p = n - 1
-                for k in 0..n {
-                    if (ys[p] <= yf) != (ys[k] <= yf) {
-                        let x = xs[p] + (yf - ys[p]) / (ys[k] - ys[p]) * (xs[k] - xs[p])
-                        let j = c
-                        while j > 0 && cx[j - 1] > x { cx[j] = cx[j - 1]; cd[j] = cd[j - 1]; j -= 1 }
-                        cx[j] = x
-                        cd[j] = if ys[k] > ys[p] { 1 } else { -1 }
-                        c += 1
+            for k in 0..turns_ {
+                let tx = if s.march { sx * k.to_f64() } else { 0.0 }
+                let ty = if s.march { sy * k.to_f64() } else { 0.0 }
+                if s.disc {
+                    let (px, py) = m.apply((v[i] + v[i + 2]) * 0.5, (v[i + 1] + v[i + 3]) * 0.5)
+                    disc_mark(mut bits, w, rows, (px - ox) * across - 0.5 + tx, (py - oy) * down - 0.5 + ty, s.r * across, s.r * down, sx, copies)
+                    if !s.march { i += 4 }
+                } else {
+                    let n = if s.march { s.points } else { t.sizes[s.size + k].to_u64() }
+                    for j in 0..n {
+                        let (px, py) = m.apply(v[i + j * 2], v[i + j * 2 + 1])
+                        xs[j] = (px - ox) * across - 0.5 + tx
+                        ys[j] = (py - oy) * down - 0.5 + ty
                     }
-                    p = k
+                    polygon_mark(mut bits, w, rows, xs, ys, n, sx, copies)
+                    if !s.march { i += n * 2 }
                 }
-                let wind: i32 = 0
-                let row = (y >> 3).to_u64() * w
-                let shift = ((y & 7) * 8).to_u32()
-                for k in 0..c {
-                    wind += cd[k]
-                    if wind == 0 || k + 1 >= c { continue }
-                    let x0 = std.num.max(0, std.f64.ceil(cx[k]).to_i64())
-                    let x1 = std.num.min(wi - 1, std.f64.ceil(cx[k + 1]).to_i64() - 1)
-                    while x0 <= x1 {
-                        let g = x0 >> 3
-                        let last = std.num.min(x1, g * 8 + 7)
-                        let ones = if last - x0 == 7 { 255u64 } else { ((1u64 << (last - x0 + 1).to_u32()) - 1) << (x0 & 7).to_u32() }
-                        bits[row + g.to_u64()] |= ones << shift
-                        x0 = last + 1
-                    }
-                }
-                y += 1
             }
         }
     }
     out.box = box
     out.data.clear()
-    out.data.reserve(w * h)
-    for b in bits { out.data.push(((b.popcount().to_u32() * 255 + 32) >> 6).to_u8()) }
+    out.data.resize_u8(w * h, 0)
+    for y in 0..h { count_row(bits.view_of()[y * LINES * w..(y + 1) * LINES * w], mut out.data.items.slice_mut(y * w, (y + 1) * w)) }
 }
 
-/// Polygons bigger than this go through the exact rasterizer.
-const SMALL: f64 = 6.0
-
-/// Takes a run of polygons for the sample masks; false to fill them one by one.
-fn Ctx.polygon_run(mut c: Ctx, f: Frame, t: Tape, tape: u32, from: u64, n: u64, size: u64) -> bool {
-    let s = f.s
-    if n < 32 || s.fill_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || !(s.fill.pattern is .Null) || !f.path.is_empty() || c.hidden > 0 { return false }
-    if s.fill.none { return true }
-    let q = Polygons { tape: tape, m: s.ctm, blocks: [] }
-    let all = geo.IRect {}
-    let i = from
-    let k = size
-    let left = n
-    while left > 0 {
-        let take = std.num.min(left, BLOCK)
-        let b = PolyBlock { box: geo.IRect {}, from: i, size: k, n: take }
-        let r = geo.Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
-        for _ in 0..take {
-            let x0 = 1.0e30
-            let y0 = 1.0e30
-            let x1 = -1.0e30
-            let y1 = -1.0e30
-            for _ in 0..t.sizes[k].to_u64() {
-                let (x, y) = s.ctm.apply(t.nums[i], t.nums[i + 1])
-                x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y)
-                i += 2
-            }
-            k += 1
-            if !(x1 - x0 <= SMALL) || !(y1 - y0 <= SMALL) { return false }
-            r = geo.Rect { x0: std.f64.min(r.x0, x0), y0: std.f64.min(r.y0, y0), x1: std.f64.max(r.x1, x1), y1: std.f64.max(r.y1, y1) }
+/// Set bits of each column of `LINES` rows, as coverage.
+@overflow(wrap)
+fn count_row(b: [u8], mut out: [u8]) {
+    let w = out.len()
+    let x: u64 = 0
+    let most = (LINES * 8).to_u32()
+    while x < w {
+        if x + 16 <= w {
+            let s = std.simd.u8x16.splat(0)
+            for j in 0..LINES { s = std.simd.u8x16.wrapping_add(s, std.simd.u8x16.popcount(std.simd.u8x16.load_slice(b, j * w + x))) }
+            if std.simd.boolx16.all(s == std.simd.u8x16.splat(0)) { x += 16; continue }
+            let a = std.simd.u8x16.to_array(s)
+            for k in 0..16u64 { out[x + k] = ((a[k].to_u32() * 255 + most / 2) / most).to_u8() }
+            x += 16
+            continue
         }
-        b.box = r.cover()
-        all = if all.is_empty() { b.box } else { join_box(all, b.box) }
-        q.blocks.push(b)
-        left -= take
+        let n: u32 = 0
+        for j in 0..LINES { n += b[j * w + x].popcount().to_u32() }
+        out[x] = ((n * 255 + most / 2) / most).to_u8()
+        x += 1
     }
-    c.book.polygons.push(move q)
-    c.push(Item { op: .Polygons, clip: s.clip, rgb: s.fill.rgb, box: all.meet(s.clip_box), shape: (c.book.polygons.len() - 1).to_u32() })
-    true
 }

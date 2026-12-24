@@ -71,6 +71,9 @@ pub struct Ctx {
     nest: u32 = 0,
     direct: u64 = 0,
     stopped: bool = false,
+    /// Visible box of the open pile of stamps, and how many piles already have their boxes.
+    pile_box: geo.IRect = geo.IRect {},
+    measured: u64 = 0,
 }
 fn Ctx.new() -> Ctx {
     Ctx {
@@ -295,6 +298,7 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
     let mine = std.mem.replace(mut c.items, move saved)
     if mine.len() >= CHAIN_MIN { c.find_chains(mut mine) }
     c.settle()
+    c.measure_stamps()
     if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1
@@ -818,7 +822,7 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
             let id = c.book.tapes.len()
             c.book.tapes.push(Tape.at(0))
             on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth)
-            if !t.runs.is_empty() { c.book.tapes[id] = move t }
+            if !t.runs.is_empty() || !t.marches.is_empty() { c.book.tapes[id] = move t }
             i += 1
         }
     }
@@ -830,6 +834,7 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
     let k: u64 = 0
     let slow: u64 = 0
     let run: u64 = 0
+    let march: u64 = 0
     let size: u64 = 0
     let v = t.nums.view_of()
     for op in t.ops {
@@ -851,30 +856,39 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
         }
         else if op == T_STROKE || op == T_FILL { c.exec(mut d, res, src, mut f, if op == T_FILL { .Fill } else { .Stroke }, 0, depth); if !c.tick() { return false } }
         else if op == T_SEGMENTS {
-            let (_, w) = t.runs[run]
-            let n = w / 4
+            let (n, w) = t.runs[run]
+            let q = Figures { tape: id, march: false, points: 2, at: k, n: n, bounds: t.bounds[run] }
             run += 1
-            if !c.dot_run(f, id, k, n, v[k..k + n * 4]) { c.segments(mut d, res, mut f, v[k..k + n * 4], depth) }
-            k += n * 4
+            if !c.dot_run(f, q) { c.segments(mut d, res, mut f, v[k..k + w], depth) }
+            k += w
             if !c.tick() { return false }
         }
         else if op == T_POLYGONS {
             let (n, w) = t.runs[run]
+            let q = Figures { tape: id, march: false, points: 0, at: k, size: size, n: n, bounds: t.bounds[run] }
             run += 1
-            if !c.polygon_run(f, t, id, k, n, size) {
-                let i = k
-                for z in size..size + n {
-                    let e = i + t.sizes[z].to_u64() * 2
-                    f.path.move_to(v[i], v[i + 1])
-                    i += 2
-                    while i < e { f.path.line_to(v[i], v[i + 1]); i += 2 }
-                    f.path.close()
-                    c.exec(mut d, res, src, mut f, .Fill, 0, depth)
-                    if !c.tick() { return false }
-                }
-            }
+            if !c.polygon_run(f, q, t.sizes) { if !c.polygons(mut d, res, mut f, v[k..k + w], t.sizes.view_of()[size..size + n], depth) { return false } }
             size += n
             k += w
+            if !c.tick() { return false }
+        }
+        else if op == T_MARCH {
+            let m = t.marches[march]
+            march += 1
+            let w = m.points * 2
+            if !c.march(f, m, v[k..k + w + 2], id, k) {
+                let i: u64 = 0
+                while i < m.n {
+                    let n = std.num.min(m.n - i, 1024)
+                    let u = unroll(m, v[k..k + w + 2], i, n)
+                    let sizes: Vec<u8> = Vec.filled(n, m.points.to_u8())
+                    if m.fill { if !c.polygons(mut d, res, mut f, u, sizes, depth) { return false } }
+                    else { c.segments(mut d, res, mut f, u, depth) }
+                    if !c.tick() { return false }
+                    i += n
+                }
+            }
+            k += w + 2
             if !c.tick() { return false }
         }
         else {
@@ -883,6 +897,21 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
             let at = a
             while at < b { if !c.step(mut d, res, src, mut f, mut at, depth) { if c.stopped { return false }; break } }
         }
+    }
+    true
+}
+
+/// Each polygon filled on its own.
+fn Ctx.polygons(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, v: [f64], sizes: [u8], depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let i: u64 = 0
+    for z in sizes {
+        let e = i + z.to_u64() * 2
+        f.path.move_to(v[i], v[i + 1])
+        i += 2
+        while i < e { f.path.line_to(v[i], v[i + 1]); i += 2 }
+        f.path.close()
+        c.exec(mut d, res, [], mut f, .Fill, 0, depth)
+        if !c.tick() { return false }
     }
     true
 }
