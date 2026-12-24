@@ -123,6 +123,7 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
     }
     // Not embedded: the real font if this machine has it, or else the built-in one closest to it.
     f.substitute = true
+    if sub == "TrueType" { if font.local_font(name) is .Some((codes, ordering)) { if f.become_local(codes, ordering, name, flags) { return f } } }
     let real = system_face(font.system_fonts(name, flags))
     if real is .None {
         let r = try font.substitute(name, flags)
@@ -173,6 +174,21 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
         }
     }
     f
+}
+
+/// A simple font whose text is in the two-byte codes of an East Asian system becomes a composite one. False if this machine has
+/// no font for it.
+fn Font.become_local(mut f: Font, codes: str, ordering: str, name: str, flags: i64) -> bool needs { std.sys.Fs } {
+    let .Some(m) = font.CMap.named(codes) else { return false }
+    let face = system_face(font.system_cjk(ordering, name, flags))
+    if face is .None { return false }
+    f.face = move face
+    f.composite = true
+    f.ordering = ordering.clone()
+    // One byte keeps the width that the font gives it; two take a whole em.
+    for c in 0..256u32 { let cid = m.lookup(1, c); let w = f.widths[c.to_u64()]; if cid != 0 && w > 0.0 { f.cid_widths.insert(cid, w) } }
+    f.cmap = .Some(move m)
+    true
 }
 
 /// Marks glyphs that come from `Font.spare`.

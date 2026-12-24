@@ -67,3 +67,11 @@ test "system candidates name files and members" {
     assert system_cjk("Identity", "X", 4).is_empty()
     assert system_fallback(pick("Arial,Bold", 0))[0].path.ends_with("Arial Bold.ttf")
 }
+
+test "local names of East Asian fonts" {
+    // "SimSun" and "SimHei" by their names in GBK, one character per byte, and in Unicode.
+    assert local_font("\u{CB}\u{CE}\u{CC}\u{E5}") == .Some(("GBK-EUC-H", "GB1"))
+    assert local_font("黑体,Bold") == .Some(("GBK-EUC-H", "GB1"))
+    assert local_font("Süd-Grotesk") is .None && local_font("Arial") is .None
+    assert system_cjk("GB1", "\u{BA}\u{DA}\u{CC}\u{E5}", 6)[0].path.ends_with("Hiragino Sans GB.ttc")
+}

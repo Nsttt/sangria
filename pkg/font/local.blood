@@ -1,0 +1,34 @@
+/// Fonts of East Asian systems by their local names. Old programs write their text into *simple* TrueType fonts, not embedded,
+/// with the two-byte codes of the system: only the name of the font tells, in the same code page.
+namespace font
+
+/// (CMap of its codes, Adobe collection) of a simple font that is not embedded and whose name is one of an East Asian system font.
+pub fn local_font(base_font: str) -> Option<(str, str)> {
+    // Name in the code page of its system, each byte a character, as names that are not UTF-8 are read; in Unicode; CMap; collection.
+    for (raw, name, cmap, ordering) in [
+        ("\u{BA}\u{DA}\u{CC}\u{E5}", "黑体", "GBK-EUC-H", "GB1"),
+        ("\u{CB}\u{CE}\u{CC}\u{E5}", "宋体", "GBK-EUC-H", "GB1"),
+        ("\u{BF}\u{AC}\u{CC}\u{E5}", "楷体", "GBK-EUC-H", "GB1"),
+        ("\u{B7}\u{C2}\u{CB}\u{CE}", "仿宋", "GBK-EUC-H", "GB1"),
+        ("\u{C1}\u{A5}\u{CA}\u{E9}", "隶书", "GBK-EUC-H", "GB1"),
+        ("\u{D3}\u{D7}\u{D4}\u{B2}", "幼圆", "GBK-EUC-H", "GB1"),
+        ("\u{B1}\u{EA}\u{CB}\u{CE}", "标宋", "GBK-EUC-H", "GB1"),
+        ("\u{B1}\u{BC}\u{B8}\u{B2}", "굴림", "KSCms-UHC-H", "Korea1"),
+        ("\u{B5}\u{B8}\u{BF}\u{F2}", "돋움", "KSCms-UHC-H", "Korea1"),
+        ("\u{B9}\u{D9}\u{C5}\u{C1}", "바탕", "KSCms-UHC-H", "Korea1"),
+        ("\u{B1}\u{C3}\u{BC}\u{AD}", "궁서", "KSCms-UHC-H", "Korea1"),
+        ("\u{83}\u{53}\u{83}\u{56}\u{83}\u{62}\u{83}\u{4E}", "ゴシック", "90ms-RKSJ-H", "Japan1"),
+        ("\u{96}\u{BE}\u{92}\u{A9}", "明朝", "90ms-RKSJ-H", "Japan1"),
+        ("\u{B2}\u{D3}\u{A9}\u{FA}", "細明", "ETen-B5-H", "CNS1"),
+        ("\u{BC}\u{D0}\u{B7}\u{A2}", "標楷", "ETen-B5-H", "CNS1")
+    ] {
+        if base_font.contains(raw) || base_font.contains(name) { return .Some((cmap.clone(), ordering.clone())) }
+    }
+    .None
+}
+
+/// Whether a local name is the one of a sans serif face, or of one with serifs.
+priv fn local_gothic(base_font: str) -> Option<bool> {
+    for w in ["\u{BA}\u{DA}", "黑", "\u{D3}\u{D7}\u{D4}\u{B2}", "幼圆", "\u{B1}\u{BC}\u{B8}\u{B2}", "굴림", "\u{B5}\u{B8}\u{BF}\u{F2}", "돋움", "\u{83}\u{53}\u{83}\u{56}\u{83}\u{62}\u{83}\u{4E}", "ゴシック"] { if base_font.contains(w) { return .Some(true) } }
+    if local_font(base_font) is .Some(_) { .Some(false) } else { .None }
+}

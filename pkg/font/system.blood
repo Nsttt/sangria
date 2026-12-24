@@ -70,6 +70,7 @@ pub fn system_cjk(ordering: str, base_font: str, flags: i64) -> Vec<SystemFont> 
     let bold = has(n, b"bold") || has(n, b"heavy") || has(n, b"black") || flags & 0x40000 != 0
     let gothic = has(n, b"gothic") || has(n, b"kaku") || has(n, b"hei") && !has(n, b"heisei") || has(n, b"sans")
     let serif = !gothic && (flags & 2 != 0 || has(n, b"min") || has(n, b"song") || has(n, b"sun") || has(n, b"myeong") || has(n, b"batang") || has(n, b"ryumin"))
+    if local_gothic(base_font) is .Some(sans) { serif = !sans }
     let weight = if bold { "Bold" } else { "Regular" }
     let noto = if serif { NOTO_SERIF_CJK } else { NOTO_CJK }
     let family = if serif { "NotoSerifCJK" } else { "NotoSansCJK" }
