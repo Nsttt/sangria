@@ -313,6 +313,7 @@ fn lay_direct(book: Book, it: Item, box: geo.IRect, mut layer: Layer) -> bool {
     match book.sources[it.source.to_u64()] {
         .Film(g, tint) => film_over(g, if tint { .Some(it.rgb) } else { .None }, box, mut layer),
         .Web(w) => web_over(w, it.rgb, it.alpha, box, mut layer),
+        .Frieze(g) => frieze_over(g, box, mut layer),
         _ => return false,
     }
     true

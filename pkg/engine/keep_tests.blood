@@ -1,0 +1,74 @@
+/// Pages drawn one after another with a [[Keep]] against the same pages on their own.
+namespace engine
+
+/// Three pages with contents `c`, the same resources, and object 10 on.
+fn three(res: str, c: [str; 3], more: str) -> Vec<u8> {
+    let s = "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 5 0 R 7 0 R]/Count 3>>endobj\n"
+    for i in 0..3u64 {
+        s.push("${3 + i * 2} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents ${4 + i * 2} 0 R/Resources<<$res>>>>endobj\n")
+        s.push("${4 + i * 2} 0 obj<</Length ${c[i].len()}>>stream\n${c[i]}\nendstream endobj\n")
+    }
+    s.push("$more\ntrailer<</Root 1 0 R>>\n%%EOF")
+    std.bytes.of_str(s)
+}
+/// Draws pages 1, 2, 3, 3, 2 in a row; the largest difference with each one alone, and how many films there were at the end.
+fn in_a_row(b: Vec<u8>) -> (i32, u64) needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
+    let r = try cos.Doc.open(b)
+    let .Ok(d) = move r else { return (999, 0) }
+    let keep = Keep.new()
+    let most: i32 = 0
+    for n in [1u32, 2, 3, 3, 2] {
+        let got = try render_with(mut d, mut keep, n, 100)
+        let q = try cos.Doc.open(b)
+        let .Ok(e) = move q else { return (999, 0) }
+        let want = try render(mut e, n, 100)
+        let .Ok(x) = move got else { return (999, 0) }
+        let .Ok(y) = move want else { return (999, 0) }
+        if x.rgb.len() != y.rgb.len() || x.rgb.is_empty() { return (999, 0) }
+        for i in 0..x.rgb.len() { most = std.num.max(most, std.num.max(x.rgb[i], y.rgb[i]).to_i32() - std.num.min(x.rgb[i], y.rgb[i]).to_i32()) }
+    }
+    (most, keep.films.len())
+}
+/// Content of more than a kilobyte: discs and lines all over.
+fn border(tail: str) -> str {
+    let s = "q "
+    for i in 0..40u64 { let x = (i * 37) % 90; let y = (i * 53) % 90; s.push(".${i % 10} .5 .2 rg $x $y m ${x + 9} $y ${x + 9} ${y + 8} $x ${y + 7} c f 0.4 w $y $x m 50 ${x + 1} l S ") }
+    s.push("Q $tail")
+    s
+}
+
+test "a form that comes back on every page gives the same picture from its film" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let res = "/XObject<</X 10 0 R>>"
+        let (d, films) = in_a_row(three(res, ["1 .9 .8 rg 0 0 100 100 re f /X Do", "/X Do 1 0 0 rg 20 20 30 30 re f", "0 0 1 rg 0 0 50 50 re f /X Do 0 g 60 60 9 9 re f"], form(10, "", border(""))))
+        // It inherits a different color on every page: only pages drawn again find it as it was.
+        assert d <= 1 && films <= 2
+        let same = "0 1 0 rg 0 0 50 50 re f /X Do 1 0 0 rg 20 20 30 30 re f"
+        let (e, one) = in_a_row(three(res, ["$same", "$same 0 0 9 9 re f", "0 1 0 rg /X Do"], form(10, "", border(""))))
+        assert e <= 1 && one == 1
+    }
+}
+
+test "forms that depend on the page or blend with it are drawn every time" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let c = "1 .9 .8 rg 0 0 100 100 re f /X Do"
+        let named = in_a_row(three("/XObject<</X 10 0 R>>/ExtGState<</G<</CA .5>>>>", ["$c", "$c", "$c"], form(10, "", border("/G gs 5 w 0 0 m 99 99 l S"))))
+        assert named.0 == 0 && named.1 == 0
+        let blends = in_a_row(three("/XObject<</X 10 0 R>>", ["$c", "$c", "$c"], form(10, "/Resources<</ExtGState<</G<</BM/Multiply>>>>>>", border("/G gs 0 1 1 rg 0 0 50 50 re f"))))
+        assert blends.0 == 0 && blends.1 == 0
+        let clipped = "q 0 0 m 100 0 l 0 90 l h W n /X Do Q"
+        let clip = in_a_row(three("/XObject<</X 10 0 R>>", ["$clipped", "$clipped", "$clipped"], form(10, "", border(""))))
+        assert clip.0 == 0 && clip.1 == 0
+    }
+}
+
+test "a background is the same whether or not it is what a band begins with" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        for r in ["0 0 100 100", "0 0 99.4 100", "0.3 0 60 100", "20.6 -5 0.2 200", "0 7.5 100 60.2", "0 0 0.4 100", "-3 0 2 100"] {
+            let v = shot("", "", ".3 .6 .1 rg $r re f", "")
+            // A dot out of the way comes first, so that the rectangle is no longer the first thing.
+            let w = shot("", "", "1 g 40 40 .1 .1 re f .3 .6 .1 rg $r re f", "")
+            assert v.len() == 30_000 && v == w
+        }
+    }
+}

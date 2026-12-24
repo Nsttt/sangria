@@ -1,0 +1,50 @@
+/// The edges of a tile row from left to right.
+///
+/// The grid of points of a wide row takes megabytes, and edges come in the order of the path, all over it. Taken from left to
+/// right they walk through it once per line, and nearly every step finds its place in the nearest cache. The sums are the same.
+namespace rast
+
+/// Pixels to a bucket, as a power of two, on top of the 512 points of each.
+priv const PLACE_BITS: u32 = 9 + 1
+
+/// Sorts pairs (place at the top, change per row) by where they are half-way down the 16 rows, `w` pixels wide.
+@overflow(wrap)
+fn by_place(mut list: Vec<f32>, w: u64) {
+    let n = list.len() / 2
+    if n < 1024 { return }
+    let most = (w * 512) >> PLACE_BITS.to_u64()
+    let starts: Vec<u32> = Vec.filled(most + 2, 0u32)
+    let src: [f32] = list
+    for i in 0..n { starts[place_of(src, i, most) + 1] += 1 }
+    for k in 1..starts.len() { starts[k] += starts[k - 1] }
+    let out: Vec<f32> = Vec.filled(n * 2, 0.0f32)
+    for i in 0..n {
+        let k = place_of(src, i, most)
+        let to = starts[k].to_u64() * 2
+        starts[k] += 1
+        out[to] = src[i * 2]
+        out[to + 1] = src[i * 2 + 1]
+    }
+    list = move out
+}
+@inline(always) @overflow(wrap)
+priv fn place_of(l: [f32], i: u64, most: u64) -> u64 {
+    let k = (l[i * 2] + l[i * 2 + 1] * 8.0).to_i32()
+    let p = if k < 0 { 0u64 } else { k.to_u64() >> PLACE_BITS.to_u64() }
+    if p > most { most } else { p }
+}
+
+/// Adds `w` to the point `u` of each of the four lines. Numbers go from the vector side to the other two by two, which costs
+/// less than one by one.
+@inline(always) @overflow(wrap)
+fn put4(u: simd<f32, 4>, w: i16, mut g: [i16]) {
+    let q = (std.simd.f32x4.to_u32(u) << std.simd.u32x4.splat(2)) | std.simd.u32x4.from_array([0, 1, 2, 3])
+    let t = [0u8; 16]
+    std.simd.u32x4.store(q, mut t, 0)
+    let a = std.bytes.load_u64_le(t, 0)
+    let b = std.bytes.load_u64_le(t, 8)
+    g[a & 0xffff_ffff] += w
+    g[a >> 32] += w
+    g[b & 0xffff_ffff] += w
+    g[b >> 32] += w
+}

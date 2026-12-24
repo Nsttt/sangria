@@ -43,10 +43,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
             .Ok(d) => {
                 let pages = d.page_count()
                 std.sys.Stdio.write_out("{\"paso\":\"abrir\",\"s\":${fixed(secs(t0, std.perf.now_ns()), 6)},\"paginas\":$pages}\n")?
+                let keep = engine.Keep.new()
                 for i in 3..args.len() {
                     let n = (std.num.parse_u64(args[i]) ?? 0).to_u32()
                     let t1 = std.perf.now_ns()
-                    let r = try engine.render_as(mut d, n, side, plain)
+                    let r = if plain { try engine.render_as(mut d, n, side, true) } else { try engine.render_with(mut d, mut keep, n, side) }
                     let t2 = std.perf.now_ns()
                     match move r {
                         .Err(_) => { bad = 1; std.sys.Stdio.write_out("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"cannot draw the page\"}\n")? },
@@ -54,7 +55,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
                             let out = std.bytes.Bytes.with_capacity(b.rgb.len() + 32)
                             out.push_str("P6\n${b.w} ${b.h}\n255\n")
                             out.push_bytes(b.rgb)
-                            std.sys.Fs.write("${args[2]}_p$n.ppm", std.bytes.Bytes.into_vec(move out))?
+                            // Without waiting for the disk: the next page would find every worker asleep.
+                            std.sys.Fs.write_atomic("${args[2]}_p$n.ppm", out)?
                             std.sys.Stdio.write_out("{\"paso\":\"pagina\",\"n\":$n,\"s\":${fixed(secs(t1, t2), 6)},\"pt\":[${fixed(b.wpt, 3)},${fixed(b.hpt, 3)}],\"px\":[${b.w},${b.h}]}\n")?
                         },
                     }

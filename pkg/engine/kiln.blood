@@ -1,0 +1,98 @@
+/// Textures of nested groups, drawn when all their shapes are flat: those of a level only need the ones below, so a level is
+/// one job for all the workers instead of one per texture.
+namespace engine
+
+/// A square texture still to be drawn, `side` texels with its clear border: from a scene, or as half of another one.
+@derive(Copy) struct Kiln { source: u32, side: u32, scene: u32 = NONE, from: u32 = NONE, level: u32 }
+/// Textures this wide are shared out among the workers; smaller ones are drawn whole by one of them.
+const KILN_WIDE: u32 = 384
+
+/// Notes a texture down and answers its source.
+fn Ctx.kiln(mut c: Ctx, k: Kiln) -> u32 {
+    c.book.sources.push(.Texture(Texture { w: k.side, h: k.side, px: [], inv: geo.Mat.identity() }))
+    let at = (c.book.sources.len() - 1).to_u32()
+    c.kilns.push(Kiln { source: at, ..k })
+    c.levels.insert(at, k.level)
+    at
+}
+/// [[Ctx.seal]] for the scene of one of them: everything that needs flat shapes waits.
+fn Ctx.seal_kiln(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
+    let mine = std.mem.replace(mut c.items, move saved)
+    if mine.len() >= CHAIN_MIN || c.book.chains.len() > 0 { c.find_chains(mut mine) }
+    c.book.scenes.push(Scene { items: move mine })
+    (c.book.scenes.len() - 1).to_u32()
+}
+/// What the shapes of their scenes say, now that they are flat.
+fn Ctx.kiln_ready(mut c: Ctx, todo: Vec<Kiln>) {
+    for k in todo {
+        if k.scene == NONE { continue }
+        let mine = std.mem.take(mut c.book.scenes[k.scene.to_u64()].items)
+        c.fade(mut mine)
+        if c.faint.len() > 0 { c.loose += c.find_strips(mut mine, k.side, k.side) }
+        c.book.scenes[k.scene.to_u64()].items = move mine
+        c.book.plan_clips(k.scene.to_u64())
+    }
+}
+/// Draws those of one level and answers how many there were.
+fn Ctx.fire(mut c: Ctx, todo: Vec<Kiln>, level: u32) -> u64 needs { std.tasks.Tasks } {
+    let now = todo.filter { k => k.level == level }
+    if now.is_empty() { return 0 }
+    // Small ones whole or, when they have shapes to fill, in strips; big ones one after another, in place.
+    let jobs: Vec<KilnJob> = []
+    let wide: Vec<Kiln> = []
+    for k in now {
+        let shapes = k.scene != NONE && !thin_scene(c.book, k.scene)
+        if shapes && k.side < KILN_WIDE * 3 { let y: u32 = 0; while y < k.side { let n = std.num.min(KILN_ROWS, k.side - y); jobs.push(KilnJob { k: k, y: y, rows: n }); y += n } }
+        else if k.side < KILN_WIDE { jobs.push(KilnJob { k: k, y: 0, rows: k.side }) } else { wide.push(k) }
+    }
+    let book: view Book = c.book
+    let parts = std.tasks.par_map_dynamic(jobs, 1) { q =>
+        let out: Vec<f16> = Vec.filled(q.rows.to_u64() * q.k.side.to_u64() * 4, NIL16)
+        kiln_rows(book, q.k, q.y.to_u64(), mut out.view_of_mut())
+        out
+    }
+    let i: u64 = 0
+    let px: Vec<f16> = []
+    for v in move parts {
+        let q = jobs[i]
+        i += 1
+        if q.y == 0 { px = move v; px.reserve(q.k.side.to_u64() * q.k.side.to_u64() * 4 - px.len()) } else { px.append_copy(v) }
+        if q.y + q.rows == q.k.side { c.kiln_done(q.k, std.mem.take(mut px)) }
+    }
+    for k in wide {
+        let all: view Book = c.book
+        let row = k.side.to_u64() * 4
+        let rows: u64 = if k.scene == NONE { 128 } else { std.num.clamp(65_536 / k.side.to_u64(), 16, 64) }
+        let out: Vec<f16> = Vec.filled(row * k.side.to_u64(), NIL16)
+        std.tasks.par_for_chunks_mut(mut out.view_of_mut(), row * rows) { j, mut part => kiln_rows(all, k, j * rows, mut part) }
+        c.kiln_done(k, move out)
+    }
+    now.len()
+}
+/// Some rows of a texture.
+@derive(Copy) struct KilnJob { k: Kiln, y: u32, rows: u32 }
+const KILN_ROWS: u32 = 16
+fn Ctx.kiln_done(mut c: Ctx, k: Kiln, move v: Vec<f16>) {
+    c.book.sources[k.source.to_u64()] = .Texture(Texture { w: k.side, h: k.side, px: [], thin: move v, inv: geo.Mat.identity() })
+}
+/// Rows from `y0` on of a texture, over clear texels.
+@overflow(wrap)
+fn kiln_rows(book: Book, k: Kiln, y0: u64, mut part: [f16]) {
+    let w = k.side.to_u64()
+    let rows = part.len() / (w * 4)
+    if k.scene != NONE {
+        let box = geo.IRect { x0: 0, y0: y0.to_i32(), x1: k.side.to_i32(), y1: (y0 + rows).to_i32() }
+        if thin_scene(book, k.scene) { let wk = Worker.new(); thin_replay(book, k.scene, box, mut part, mut wk) } else { thin_of(rasterize_part(book, k.scene, box), mut part) }
+        return
+    }
+    let .Texture(t) = book.sources[k.from.to_u64()] else { return }
+    let n = w - 2
+    let row = (n * 2 + 2) * 4
+    if t.thin.len() < row * (n * 2 + 2) { return }
+    let px = t.thin.view_of()
+    for y in std.num.max(y0, 1)..std.num.min(y0 + rows, n + 1) {
+        let a = (y * 2 - 1) * row + 4
+        let to = (y - y0) * w * 4 + 4
+        thin_halve(px[a..a + n * 8], px[a + row..a + row + n * 8], n, mut part[to..to + n * 4])
+    }
+}

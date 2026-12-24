@@ -25,6 +25,10 @@ pub struct Worker {
     smasks: Vec<ClipEntry>,
     bits: Vec<u8>,
     kept: Kept,
+    /// The band it drew last, to use the memory again.
+    band: Vec<f32> = [],
+    /// Scene and item that is in the band already, as its background.
+    begun: [u32; 2] = [4294967295, 4294967295],
     ticks: u64 = 0,
     fs: Vec<f32> = [],
     op: Vec<f32> = [],
@@ -164,6 +168,7 @@ fn paint(book: Book, it: Item, m: rast.Mask, form: rast.Mask, mut layer: Layer, 
             .Fine(u) => paint_fine(book, u, b, mut rows, mut wk),
             .Film(g, tint) => film_rows(g, if tint { .Some(it.rgb) } else { .None }, b, mut rows),
             .Web(v) => web_rows(v, it.rgb, b, mut rows),
+            .Frieze(g) => frieze_rows(g, b, mut rows),
             .Stamps(v) => stamp_rows(v, it.rgb, b, mut rows),
             .Shade(s) => {
                 let again = book.again.contains(it.source)
@@ -330,6 +335,7 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
         if i < skip { if !some { at = skip }; continue }
         w.ticks += 1
         if ((w.ticks & 7) == 0 || it_is_slow(book, scene, i)) && std.perf.now_ns() > book.deadline { break }
+        if w.begun[1] == i.to_u32() && w.begun[0] == scene { continue }
         let it = book.scenes[scene.to_u64()].items[i]
         let top = layers.len() - 1
         let box = it.box.meet(layers[top].box)
@@ -445,20 +451,34 @@ fn bin(items: [Item], h: u32) -> Vec<Vec<u32>> {
 }
 
 /// Whole page over white, as RGB bytes.
-pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.tasks.Tasks } { let crew: Vec<Worker> = []; rasterize_with(book, scene, w, h, mut crew) }
+/// `crew`: workers from pages before, whose buffers are there already.
+fn rasterize_with(book: Book, scene: u32, w: u32, h: u32, mut crew: Vec<Worker>) -> Vec<u8> needs { std.tasks.Tasks } {
     let out: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 3)
     let bins = bin(book.scenes[scene.to_u64()].items, h)
+    let idle = std.sync.Mutex.new(std.mem.take(mut crew))
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w.to_u64() * 3 * BAND) { k, mut rows =>
         let y0 = (k * BAND).to_i32()
         let box = geo.IRect { x0: 0, y0: y0, x1: w.to_i32(), y1: y0 + (rows.len() / (w.to_u64() * 3)).to_i32() }
-        let layer = Layer { box: box, px: Vec.filled(area4(box), if book.clear { 0.0f32 } else { 1.0f32 }), base: [], alone: [], knockout: false }
-        let wk = Worker.new()
         if std.perf.now_ns() > book.deadline { std.slice.fill(mut rows, 255u8); return }
+        let wk = crew_take(idle)
+        let px = std.mem.take(mut wk.band)
+        if px.len() < area4(box) { px = Vec.filled(area4(box), 1.0f32) } else { px.truncate(area4(box)) }
+        let first = if bins.is_empty() { 0u32 } else if bins[k].is_empty() { NONE } else { bins[k][0] }
+        wk.begun = [scene, NONE]
+        let paper = if book.clear { 0.0f32 } else { 1.0f32 }
+        if backdrop_of(book, scene, first, box) is .Some(b) { wk.begun = [scene, first]; backdrop_fill(mut px.view_of_mut(), b, box, paper) }
+        else { std.slice.fill(mut px.view_of_mut(), paper) }
+        let layer = Layer { box: box, px: move px, base: [], alone: [], knockout: false }
         // An empty list would mean every item.
         if bins.is_empty() { replay(book, scene, [], mut layer, mut wk) } else if !bins[k].is_empty() { replay(book, scene, bins[k], mut layer, mut wk) }
         if book.clear { on_white(mut layer.px) }
         row_rgb8(layer.px, mut rows)
+        wk.band = std.mem.take(mut layer.px)
+        wk.smasks.clear()
+        crew_put(idle, move wk)
     }
+    crew = std.sync.Mutex.into_inner(move idle)
     out
 }
 

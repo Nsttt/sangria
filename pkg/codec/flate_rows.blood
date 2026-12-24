@@ -27,6 +27,8 @@ priv struct Rows<T> {
     /// Bytes of the piece already turned into rows by `work`.
     from: u64 = 0
     to: u64 = 0
+    /// How many rows those are.
+    solved: u64 = 0
     /// The total so far: next row, the undone row before it, and the start of a row cut in two.
     y: u64 = 0
     above: Vec<u8>
@@ -63,7 +65,7 @@ impl<T: RowFold> Stage for Rows<T> {
     /// A row that uses nothing from the row above (None or Sub) starts over, so everything from the first such row
     /// on can be undone right here, before the pieces ahead are.
     @overflow(wrap)
-    fn work(mut s: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64) {
+    fn work(mut s: Self, _proto: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64) {
         let y = (offset + s.stride - 1) / s.stride
         let at = head + (y * s.stride - offset)
         while s.png && y > 0 && at < len && buf[at] >= 2 && buf[at] <= 4 {
@@ -80,7 +82,20 @@ impl<T: RowFold> Stage for Rows<T> {
         if count > 0 {
             s.from = at
             s.to = at + count * s.stride
+            s.solved = count
         }
+    }
+    /// What comes before the rows already handed out, the last of them, and what comes after.
+    @overflow(wrap)
+    fn slim(mut s: Self, buf: Vec<u8>, head: u64, len: u64) -> Option<Vec<u8>> {
+        if s.solved == 0 || s.from < head || s.to > len || (s.from - head) + (len - s.to) > len / 2 { return .None }
+        let keep = s.to - s.stride
+        let out: Vec<u8> = Vec.with_capacity((s.from - head) + (len - keep))
+        out.push_bytes(buf.view_of()[head..s.from])
+        out.push_bytes(buf.view_of()[keep..len])
+        s.from -= head
+        s.to = s.from + s.stride
+        .Some(move out)
     }
     @overflow(wrap)
     fn merge(mut s: Self, move next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool {
@@ -118,7 +133,7 @@ impl<T: RowFold> Stage for Rows<T> {
         if done && s.y < s.rows {
             let Some(w) = next.value.try_pop() else { return false }
             RowFold.join(mut value, move w)
-            s.y += (next.to - next.from) / s.stride
+            s.y += next.solved
             at = next.to
             keep_above(mut s, buf, at)
         }
@@ -165,6 +180,13 @@ priv fn finish_row<T: RowFold>(mut s: Rows<T>, mut value: T) {
 @overflow(wrap)
 pub fn inflate_rows<T: RowFold + std.Portable + std.Storable + std.Shareable>(input: [u8], plan: RowPlan, fold: T) -> (T, u64, bool) needs { std.tasks.Tasks } {
     rows_in_pieces(input, plan, Cut {}, fold)
+}
+
+/// The same in pieces of about `piece` packed bytes, for folds that work much longer on their rows than it takes to unpack them:
+/// the smaller the pieces, the less there is to wait for at the end.
+@overflow(wrap)
+pub fn inflate_rows_by<T: RowFold + std.Portable + std.Storable + std.Shareable>(input: [u8], plan: RowPlan, piece: u64, fold: T) -> (T, u64, bool) needs { std.tasks.Tasks } {
+    rows_in_pieces(input, plan, Cut { piece: if piece * 8 > input.len() { 0u64 } else if piece < CHUNK_MIN { CHUNK_MIN } else { piece } }, fold)
 }
 
 @overflow(wrap)

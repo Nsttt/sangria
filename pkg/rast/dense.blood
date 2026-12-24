@@ -42,6 +42,7 @@ struct Dense {
     lines: Vec<f32> = []
     keys: Vec<u32> = []
 }
+fn Dense.bytes(d: Dense) -> u64 { (d.down.cap() + d.up.cap() + d.down_all.cap() + d.up_all.cap() + d.count.cap() + d.hits.cap() + d.lines.cap() + d.keys.cap() + d.whole.cap() + d.rest.cap()) * 4 + d.grid.cap() * 2 + d.out.cap() }
 
 /// Paints the rows of `sh` when they cross dense tiles, or answers false without touching anything.
 @overflow(wrap)
@@ -85,6 +86,8 @@ priv fn Dense.paint(
         if c >= DENSE { crowded += 1 }
     }
     if crowded == 0 { return false }
+    by_place(mut d.down_all, sh.w)
+    by_place(mut d.up_all, sh.w)
     let n = sh.w * sh.h
     if d.out.len() < n { d.out = Vec.filled(n, 0u8) }
     grow(mut d.hits, sh.w, 0.0f32)
@@ -221,10 +224,7 @@ priv fn cross_all(list: [f32], w: i16, depth: f32, shift: [f32; 4], mut g: [i16]
     while i < n {
         let u = std.simd.f32x4.splat(list[i]) + ys * std.simd.f32x4.splat(list[i + 1]) + shifts
         i += 2
-        g[u.lane(0).to_i32().to_u64() * 4] += w
-        g[u.lane(1).to_i32().to_u64() * 4 + 1] += w
-        g[u.lane(2).to_i32().to_u64() * 4 + 2] += w
-        g[u.lane(3).to_i32().to_u64() * 4 + 3] += w
+        put4(u, w, mut g)
     }
 }
 

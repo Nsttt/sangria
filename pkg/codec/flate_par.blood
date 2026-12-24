@@ -21,9 +21,13 @@ priv const RESERVE: u64 = 2
 priv trait Stage {
     fn fresh(proto: Self) -> Self from {};
     /// Runs on any worker, in any order: `buf[head..len]` are the bytes from `offset` on.
-    fn work(mut s: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64);
+    /// `proto` is the one all of them share.
+    fn work(mut s: Self, proto: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64);
     /// Runs alone and in stream order. `false` ends the decoding.
     fn merge(mut s: Self, move next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool;
+    /// After `work`: the few bytes that `merge` still needs, all of a new buffer, so that the big one can go on to other
+    /// pieces while this one waits for its turn. None: `merge` wants the piece as it is.
+    fn slim(mut s: Self, buf: Vec<u8>, head: u64, len: u64) -> Option<Vec<u8>>;
 }
 
 /// A decoder with its buffers, and the piece it holds.
@@ -50,7 +54,8 @@ priv fn slot_new() -> Slot { Slot { z: [flate_new(MAIN_BITS)], cells: [], buf: [
 priv enum Task { Decode, Gap, Finish }
 
 priv struct Job { task: Task, slot: Slot, from: u64, until: u64 }
-priv struct Done<S> { slot: Slot, out: S }
+/// A finished piece: with its slot, or with only the bytes that are left to merge.
+priv struct Done<S> { seq: u64, slot: Vec<Slot>, rest: Vec<u8>, out: S }
 
 /// Everything the workers share, passed from hand to hand through a one-place channel.
 priv struct Hub<S> {
@@ -74,6 +79,8 @@ priv struct Hub<S> {
     misses: u64 = 0
     made: u64 = 0
     max: u64
+    /// Most finished pieces that may wait for the one before them.
+    most: u64
     seq: u64 = 0
     merged: u64 = 0
     merging: bool = false
@@ -202,7 +209,7 @@ priv fn finish_piece<S: Stage>(mut s: Slot, proto: S) -> S {
         s.marked = 0
     }
     let out = Stage.fresh(proto)
-    Stage.work(mut out, mut s.buf, s.head, s.head + s.len, s.offset)
+    Stage.work(mut out, proto, mut s.buf, s.head, s.head + s.len, s.offset)
     out
 }
 
@@ -236,6 +243,8 @@ priv fn slide<S>(mut h: Hub<S>, s: Slot) {
 /// Takes the next piece in stream order: checks how it ended and sends it on to be finished.
 @overflow(wrap)
 priv fn accept<S>(mut h: Hub<S>, move piece: Slot, jobs: std.sync.Channel<Job>) {
+    // A gap that was still being decoded when the stage had enough.
+    if h.finished { h.free.push(move piece); return }
     let s = move piece
     s.window.clear()
     s.window.push_bytes(h.window)
@@ -293,7 +302,7 @@ priv fn advance<S>(mut h: Hub<S>, jobs: std.sync.Channel<Job>) {
             h.free.push(move s)
         }
     }
-    while !h.finished && h.next < h.chunks && h.free.len() > RESERVE {
+    while !h.finished && h.next < h.chunks && h.free.len() > RESERVE && h.done.len() < h.most {
         let Some(s) = h.free.try_pop() else { break }
         let from = chunk_from(h, h.next)
         let slot = move s
@@ -342,21 +351,29 @@ priv fn merge_ready<S: Stage + std.Portable + std.Storable>(hub: std.sync.Channe
     }
     while true {
         let found: u64 = NOWHERE
-        for i in 0..h.done.len() { if h.done[i].slot.seq == h.merged { found = i } }
+        for i in 0..h.done.len() { if h.done[i].seq == h.merged { found = i } }
         if found == NOWHERE { break }
         let Some(d) = (try h.done.swap_remove(found)).ok() else { break }
         let .Some(t) = h.total.try_pop() else { break }
         let total = move t
         h.merging = true
         put_hub(hub, move h, jobs)
-        let slot = move d.slot
-        let go = Stage.merge(mut total, move d.out, mut slot.buf, slot.head, slot.head + slot.len)
+        let kept = move d.slot
+        let go = if kept.try_pop() is .Some(own) {
+            let slot = move own
+            let more = Stage.merge(mut total, move d.out, mut slot.buf, slot.head, slot.head + slot.len)
+            kept.push(move slot)
+            more
+        } else {
+            let n = d.rest.len()
+            Stage.merge(mut total, move d.out, mut d.rest, 0, n)
+        }
         let .Some(back) = (try hub.recv()).ok() else { return }
         h = move back
         h.merging = false
         h.merged += 1
         h.total.push(move total)
-        h.free.push(move slot)
+        if kept.try_pop() is .Some(own) { h.free.push(move own) }
         if !go {
             h.finished = true
             h.ok = false
@@ -379,9 +396,15 @@ priv fn par_worker<S: Stage + std.Portable + std.Storable + std.Shareable>(input
         let slot = move job.slot
         if job.task is .Finish {
             let out = finish_piece(mut slot, proto)
+            let small = Stage.slim(mut out, slot.buf, slot.head, slot.head + slot.len)
             let .Some(got) = (try hub.recv()).ok() else { return }
             let h = move got
-            h.done.push(Done<S> { slot: move slot, out: move out })
+            let seq = slot.seq
+            if small is .Some(_) {
+                h.done.push(Done<S> { seq, slot: [], rest: small.unwrap_or([]), out: move out })
+                h.free.push(move slot)
+                advance(mut h, jobs)
+            } else { h.done.push(Done<S> { seq, slot: [move slot], rest: [], out: move out }) }
             merge_ready(hub, move h, jobs)
             continue
         }
@@ -415,10 +438,11 @@ priv fn run_stage<S: Stage + std.Portable + std.Storable + std.Shareable>(input:
     if cut.piece == 0 && chunk < CHUNK_MIN { chunk = CHUNK_MIN }
     if chunk > CHUNK_MAX { chunk = CHUNK_MAX }
     let chunks = if width < 2 { 0u64 } else { input.len() / chunk }
-    let slots = if chunks == 0 { 2u64 } else { width * 2 + 4 }
+    // Small pieces asked for: more of them, so that a slow one holds nobody up.
+    let slots = if chunks == 0 { 2u64 } else if cut.piece >= CHUNK_MIN && cut.piece < CHUNK_MAX { width * 4 } else { width * 2 + 4 }
     let h = Hub<S> {
         free: [], waiting: [], done: [], total: [Stage.fresh(proto)], window: [], z: [flate_new(MAIN_BITS)],
-        chunk, chunks, next: 1, front: 1, at: from, max,
+        chunk, chunks, next: 1, front: 1, at: from, max, most: slots,
     }
     for _ in 0..slots { h.free.push(slot_new()) }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)

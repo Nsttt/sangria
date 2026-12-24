@@ -489,3 +489,30 @@ test "filter chains" {
         assert d.stream(.Int(3), 10).data.len() == 0
     }
 }
+
+fn put_note(notes: [Atomic<u64>], a: u64, v: u64) { notes[a].store(v, .Relaxed) }
+
+test "a spine walked in stretches ends where one step after another does" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 400_000
+        for bad in [0u64, 123_457, 200_000] {
+            let notes = Vec.zeroed_atomic_u64(n + 1)
+            // Nodes numbered from the top, each with one to three pages before the next.
+            let a = n
+            let num: u64 = 7
+            let first = num
+            while a > 1 {
+                let ahead = std.num.min((a * 7919) % 3 + 1, a - 1)
+                let set = if a % 50_021 == 3 { 5u64 } else { 0 }
+                put_note(notes, a, (num << 37) | ((num + 1 + (if bad != 0 && a <= bad && a + 3 > bad { 1u64 } else { 0 })) << 10) | ((ahead + 1) << 4) | set)
+                a -= ahead
+                num += 1
+            }
+            for skip in [0u64, 99_999, 100_000, 150_003, 276_541, 276_544, 399_000, 399_990] {
+                let p = walk_notes(notes, first.to_u32(), n, skip)
+                let q = walk_along(notes, first.to_u32(), n, skip)
+                assert p.num == q.num && p.left == q.left && p.steps == q.steps && p.whole == q.whole && p.set == q.set
+            }
+        }
+    }
+}

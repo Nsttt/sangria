@@ -1,0 +1,319 @@
+/// What the pages of a document share: letterheads, borders and backgrounds that come back page after page, and fonts.
+///
+/// A form that the page before also drew, in the same place and with everything it inherits the same, is drawn once more on a
+/// clear film of the page, and from then on the film is laid instead ("over" is associative, and forms that blend or whose
+/// content depends on the page are left out). Films are sparse and bounded in number and bytes.
+namespace engine
+
+/// Bytes of packed content from which a form is worth a film.
+const FRIEZE_MIN: u64 = 1024
+const FRIEZE_BYTES: u64 = 67_108_864
+const FRIEZE_MOST: u64 = 8
+/// Forms noted down from the page before.
+const FRIEZE_SEEN: u64 = 64
+/// Fonts carried from page to page, and the bytes their files may take in all.
+const KEPT_FONTS: u64 = 32
+const KEPT_FONT_BYTES: u64 = 33_554_432
+
+/// Which form, what it inherits, on what surface, and where it goes.
+@derive(Copy)
+struct FriezeKey { id: u64, state: u64, size: [u32; 2], m: geo.Mat }
+
+/// Rows `TILE * k` on of the page: tiles that something touched.
+struct FriezeRow { index: Vec<u32>, px: Vec<f32> }
+pub struct Frieze { rows: Vec<FriezeRow>, box: geo.IRect }
+fn Frieze.none() -> Frieze { Frieze { rows: [], box: geo.IRect {} } }
+fn Frieze.bytes(g: Frieze) -> u64 { let n: u64 = 0; for r in g.rows { n += r.px.len() * 4 + r.index.len() * 4 }; n }
+
+struct FriezeFilm { key: FriezeKey, film: Frieze, bytes: u64, used: u64 }
+/// A film being made on this page (its scene is drawn when all shapes are flat), or lent to it.
+@derive(Copy) struct FriezeLoan { source: u32, scene: u32, key: FriezeKey }
+
+/// Goes from one [[render_with]] to the next, all of the same document.
+pub struct Keep {
+    films: Vec<FriezeFilm> = [],
+    /// Forms the page before drew the ordinary way, and those of this one with the shapes they made.
+    seen: Vec<FriezeKey> = [],
+    fresh: Vec<(FriezeKey, u32, u32)> = [],
+    loans: Vec<FriezeLoan> = [],
+    fonts: Vec<Font> = [],
+    font_ids: Map<u64, u32>,
+    crew: Vec<Worker> = [],
+    page: u64 = 0,
+    mended: bool = false,
+}
+pub fn Keep.new() -> Keep { Keep { font_ids: Map.new() } }
+
+/// Same place, give or take a millionth of a pixel anywhere on the page.
+fn same_place(a: FriezeKey, b: FriezeKey) -> bool {
+    if a.id != b.id || a.state != b.state || a.size != b.size { return false }
+    let s = std.num.max(a.size[0], a.size[1]).to_f64()
+    let near = 1.0e-9
+    // Coefficients are pixels per unit of the form, whose units are as many as it takes to cover the page.
+    let k = std.f64.max(a.m.mean_scale(), 1.0e-9) / std.f64.max(s, 1.0)
+    let far = near * std.f64.max(k, 1.0e-12)
+    let off = near * 100.0
+    std.f64.abs(a.m.a - b.m.a) <= far * s && std.f64.abs(a.m.b - b.m.b) <= far * s && std.f64.abs(a.m.c - b.m.c) <= far * s && std.f64.abs(a.m.d - b.m.d) <= far * s && std.f64.abs(a.m.e - b.m.e) <= off && std.f64.abs(a.m.f - b.m.f) <= off
+}
+
+/// Does this content take nothing by name from the resources of the page?
+fn nameless(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '/' { i += 1; continue }
+        let j = i + 1
+        while j < s.len() && (CLASS[s[j].to_u64()] & 7) == 0 { j += 1 }
+        let w = s[i + 1..j]
+        if !(std.slice.eq(w, b"DeviceRGB") || std.slice.eq(w, b"DeviceGray") || std.slice.eq(w, b"DeviceCMYK")) { return false }
+        i = j
+    }
+    true
+}
+
+/// The key of a form that could be kept, seen from the state it is drawn in.
+fn Ctx.frieze_key(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: State) -> Option<FriezeKey> {
+    let whole = geo.IRect { x0: 0, y0: 0, x1: c.size[0].to_i32(), y1: c.size[1].to_i32() }
+    let plain = s.fill_alpha >= 1.0 && s.line_alpha >= 1.0 && (s.blend is .Normal) && s.smask == NONE && s.clip == NONE && s.clip_box == whole
+    if !plain || c.knock || c.dense || c.locked || c.nest > 0 || c.deep > 0 || s.dash != NONE || s.font != NONE || s.fill.space > 2 || s.line.space > 2 { return .None }
+    if !(s.fill.pattern is .Null) || !(s.line.pattern is .Null) || s.fill.none || s.line.none { return .None }
+    if c.size[0].to_u64() * c.size[1].to_u64() * 16 > FRIEZE_BYTES { return .None }
+    let id = ref_key(f)
+    let (_, len, _) = d.stream_raw(f)
+    if id == 0 || len < FRIEZE_MIN { return .None }
+    let own = d.get(f, "Resources")
+    // Without resources of its own it sees those of the page, where colors by name may mean something else.
+    if own is .Null { let cs = d.get(res, "ColorSpace"); if !(cs is .Null) { return .None } }
+    .Some(FriezeKey { id: id, state: inherited(s, c), size: c.size, m: s.ctm })
+}
+
+/// Draws a form of the page from its film, or makes the film if the page before drew it too. False: the ordinary way.
+fn Ctx.frieze(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: State, depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    if depth != 0 || !c.keeping { return false }
+    let .Some(key) = c.frieze_key(mut d, res, f, s) else { return false }
+    // Twice on one page: the film is out already.
+    for l in c.keep.loans { if same_place(l.key, key) { return false } }
+    for i in 0..c.keep.films.len() {
+        if !same_place(c.keep.films[i].key, key) { continue }
+        c.keep.films[i].used = c.keep.page
+        let g = std.mem.replace(mut c.keep.films[i].film, Frieze.none())
+        let box = g.box
+        c.book.sources.push(.Frieze(move g))
+        let at = (c.book.sources.len() - 1).to_u32()
+        c.keep.loans.push(FriezeLoan { source: at, scene: NONE, key: key })
+        c.push(Item { op: .Image, source: at, box: box })
+        return true
+    }
+    let known = false
+    for k in c.keep.seen { if same_place(k, key) { known = true } }
+    if !known { return false }
+    let own = d.get(f, "Resources")
+    if own is .Null { let st = read(mut d, f, MAX_STREAM); if !nameless(st.data) { return false } }
+    let saved = std.mem.take(mut c.items)
+    let blended = c.blended
+    c.blended = false
+    let id = key.id
+    c.form(mut d, res, f, s, 0, false)
+    if c.blended || c.stopped || c.locked || c.items.is_empty() || c.deep > 0 {
+        // Not a thing to keep after all: its items go where they would have gone.
+        c.locked = false
+        let mine = std.mem.replace(mut c.items, move saved)
+        let base = c.items.len().to_u32()
+        for it in mine { let q = it; if q.op is .Push | .Pop { q.mate += base }; c.items.push(q) }
+        c.blended = c.blended || blended
+        c.keep.seen.retain { k => k.id != id }
+        return true
+    }
+    c.blended = blended
+    let box = geo.IRect {}
+    for it in c.items { if !(it.op is .Skip) { box = if box.is_empty() { it.box } else { join_box(box, it.box) } } }
+    let sc = c.seal_soon(move saved, 0)
+    c.book.sources.push(.Frieze(Frieze { rows: [], box: box }))
+    let at = (c.book.sources.len() - 1).to_u32()
+    c.keep.loans.push(FriezeLoan { source: at, scene: sc, key: key })
+    c.push(Item { op: .Image, source: at, box: box })
+    true
+}
+
+/// Notes a form that was drawn the ordinary way, with the shapes from number `from` on.
+fn Ctx.frieze_note(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: State, depth: u32, from: u32) {
+    if depth != 0 || !c.keeping || c.stopped || c.keep.fresh.len() >= FRIEZE_SEEN { return }
+    if c.frieze_key(mut d, res, f, s) is .Some(key) { c.keep.fresh.push((key, from, c.book.edges.len().to_u32())) }
+}
+
+/// Draws the films that this page makes: every shape has to be flat already.
+fn Ctx.frieze_bake(mut c: Ctx) needs { std.tasks.Tasks } {
+    for l in c.keep.loans {
+        if l.scene == NONE { continue }
+        let book: view Book = c.book
+        let w = c.size[0]
+        let h = c.size[1]
+        let ys: Vec<u32> = []
+        let y: u32 = 0
+        while y < h { ys.push(y); y += TILE.to_u32() }
+        let box = if c.book.sources[l.source.to_u64()] is .Frieze(g) { if !g.rows.is_empty() { continue }; g.box } else { continue }
+        let rows = std.tasks.par_map_dynamic(ys, 1) { y => frieze_row(book, l.scene, geo.IRect { x0: 0, y0: y.to_i32(), x1: w.to_i32(), y1: std.num.min(h, y + TILE.to_u32()).to_i32() }, box) }
+        c.book.sources[l.source.to_u64()] = .Frieze(Frieze { rows: move rows, box: box })
+    }
+}
+/// One row of tiles, all of `at`.
+@overflow(wrap)
+fn frieze_row(book: Book, scene: u32, at: geo.IRect, reach_: geo.IRect) -> FriezeRow {
+    let w = at.w().to_u64()
+    let cols = (w + TILE - 1) >> TILE_BITS
+    let out = FriezeRow { index: Vec.filled(cols, 0u32), px: [] }
+    if at.meet(reach_).is_empty() { return out }
+    let px = rasterize_part(book, scene, at)
+    let all: [f32] = px
+    let h = at.h().to_u64()
+    for k in 0..cols {
+        let x0 = k << TILE_BITS
+        let n = std.num.min(w - x0, TILE)
+        let any = false
+        for y in 0..h {
+            let r = all[(y * w + x0) * 4..(y * w + x0 + n) * 4]
+            for i in 0..n { if r[i * 4 + 3] != 0.0 { any = true } }
+        }
+        if !any { continue }
+        out.index[k] = (out.px.len() / (TILE * TILE * 4) + 1).to_u32()
+        for y in 0..TILE {
+            if y < h { for v in all[(y * w + x0) * 4..(y * w + x0 + n) * 4] { out.px.push(v) } }
+            let rest = (TILE - (if y < h { n } else { 0u64 })) * 4
+            for _ in 0..rest { out.px.push(0.0) }
+        }
+    }
+    out
+}
+
+/// Lays a film on a layer that needs no masks.
+@overflow(wrap)
+fn frieze_over(g: Frieze, box: geo.IRect, mut layer: Layer) {
+    if box.is_empty() || box.x0 < 0 || box.y0 < 0 { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    let one = std.simd.f32x4.splat(1.0)
+    for ty in (box.y0.to_u64() >> TILE_BITS)..std.num.min(g.rows.len(), ((box.y1.to_u64() + TILE - 1) >> TILE_BITS)) {
+        let row = g.rows[ty]
+        for tx in (x0 >> TILE_BITS)..std.num.min(row.index.len(), ((x1 + TILE - 1) >> TILE_BITS)) {
+            let t = row.index[tx].to_u64()
+            if t == 0 { continue }
+            let a = std.num.max(x0, tx << TILE_BITS)
+            let b = std.num.min(x1, (tx + 1) << TILE_BITS)
+            for y in std.num.max(box.y0.to_u64(), ty << TILE_BITS)..std.num.min(box.y1.to_u64(), (ty + 1) << TILE_BITS) {
+                let at = row_at(layer.box, a.to_i32(), y.to_i32()) * 4
+                let from = ((t - 1) * 256 + ((y & 15) << TILE_BITS) + (a & 15)) * 4
+                let n = (b - a) * 4
+                let src = row.px.view_of()[from..from + n]
+                let dst = layer.px.items.slice_mut(at, at + n)
+                let i: u64 = 0
+                while i + 4 <= n {
+                    let v = std.simd.f32x4.load_slice(src, i)
+                    std.simd.f32x4.store_slice(v + std.simd.f32x4.load_slice(dst, i) * (one - std.simd.f32x4.splat(src[i + 3])), mut dst, i)
+                    i += 4
+                }
+            }
+        }
+    }
+}
+/// The pixels of `box`, for what cannot be laid straight.
+fn frieze_rows(g: Frieze, box: geo.IRect, mut out: Vec<f32>) {
+    let l = Layer.clear(box)
+    frieze_over(g, box, mut l)
+    std.mem.swap(mut out, mut l.px)
+}
+
+/// The end of a page: films go home, and what it drew is noted for the next one. Not `done`: the page starts over.
+fn Ctx.give_back(mut c: Ctx, done: bool) -> Keep {
+    let k = std.mem.replace(mut c.keep, Keep.new())
+    for l in std.mem.take(mut k.loans) {
+        let s = std.mem.replace(mut c.book.sources[l.source.to_u64()], Source.Tile(TileUse { texture: 0, inv: geo.Mat.identity(), taps: 1 }))
+        match move s {
+            .Frieze(g) => {
+                if g.rows.is_empty() || c.stopped { continue }
+                let bytes = g.bytes()
+                let home = k.films.len()
+                for i in 0..k.films.len() { if k.films[i].film.rows.is_empty() && same_place(k.films[i].key, l.key) { home = i; break } }
+                if home < k.films.len() { k.films[home].film = move g } else { k.films.push(FriezeFilm { key: l.key, film: move g, bytes: bytes, used: k.page }) }
+            },
+            _ => {},
+        }
+    }
+    if !done { k.fresh.clear() }
+    k.films.retain { q => !q.film.rows.is_empty() }
+    loop {
+        let all: u64 = 0
+        let old: u64 = 0
+        for i in 0..k.films.len() { all += k.films[i].bytes; if k.films[i].used < k.films[old].used { old = i } }
+        if k.films.is_empty() || (all <= FRIEZE_BYTES && k.films.len() <= FRIEZE_MOST) { break }
+        let _ = try k.films.swap_remove(old)
+    }
+    if done { k.seen.clear() }
+    // Strokes that are a share of a line may ask for the whole page to be sampled again; those forms are never kept.
+    for q in std.mem.take(mut k.fresh) {
+        let odd = false
+        if !c.faint.is_empty() { for i in q.1..q.2 { if c.faint.contains(i) { odd = true; break } } }
+        if !odd && !c.stopped { k.seen.push(q.0) }
+    }
+    if done { k.page += 1 }
+    let size: u64 = 0
+    for f in c.fonts { size += if f.face is .Some(x) { x.data.len() } else { 0 }; size += if f.spare is .Some(x) { x.data.len() } else { 0 }; size += f.paths.len() * 1024 }
+    if c.fonts.len() <= KEPT_FONTS && size <= KEPT_FONT_BYTES { k.fonts = std.mem.take(mut c.fonts); k.font_ids = std.mem.replace(mut c.font_ids, Map.new()) }
+    k
+}
+/// Begins a page with what the ones before left.
+fn Ctx.borrow_keep(mut c: Ctx, move k: Keep) {
+    c.fonts = std.mem.take(mut k.fonts)
+    c.font_ids = std.mem.replace(mut k.font_ids, Map.new())
+    c.keeping = true
+    c.keep = move k
+}
+
+// ---- workers ----
+
+/// A plain rectangle that covers every row of a band, and maybe not all of its first and last columns.
+@derive(Copy) struct Backdrop { ink: [f32; 4], x0: f32, x1: f32 }
+
+/// Is item `i` a plain rectangle in one opaque color over all rows of `box`?
+fn backdrop_of(book: Book, scene: u32, i: u32, box: geo.IRect) -> Option<Backdrop> {
+    let items = book.scenes[scene.to_u64()].items.view_of()
+    if i.to_u64() >= items.len() { return .None }
+    let it = items[i.to_u64()]
+    if !(it.op is .Fill) || it.source != NONE || it.clip != NONE || it.smask != NONE || it.alpha < 1.0 || !(it.blend is .Normal) || !it.smooth || it.box.meet(box) != box { return .None }
+    let e: view rast.Edges = book.edges[it.shape.to_u64()]
+    if !e.rect || e.lines.len() != 16 { return .None }
+    let (x0, y0, x1, y1) = (e.lines[0], e.lines[1], e.lines[0], e.lines[1])
+    for k in 0..8u64 { let x = e.lines[k * 2]; let y = e.lines[k * 2 + 1]; x0 = std.f32.min(x0, x); x1 = std.f32.max(x1, x); y0 = std.f32.min(y0, y); y1 = std.f32.max(y1, y) }
+    if !(y0 <= box.y0.to_f32() && y1 >= box.y1.to_f32()) { return .None }
+    .Some(Backdrop { ink: [it.rgb[0], it.rgb[1], it.rgb[2], 1.0], x0: x0, x1: x1 })
+}
+/// A band as that rectangle leaves it on `paper`, which is the same in every channel.
+@overflow(wrap)
+fn backdrop_fill(mut px: [f32], b: Backdrop, box: geo.IRect, paper: f32) {
+    let c = b.ink
+    let two = std.simd.f32x8.from_array([c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]])
+    let i: u64 = 0
+    while i + 8 <= px.len() { std.simd.f32x8.store_slice(two, mut px, i); i += 8 }
+    while i < px.len() { px[i] = c[i & 3]; i += 1 }
+    let w = box.w().to_u64()
+    for x in 0..w {
+        let f = (box.x0 + x.to_i32()).to_f32()
+        if b.x0 <= f && b.x1 >= f + 1.0 { continue }
+        // Coverage in whole steps, as a mask would have it.
+        let part = std.f32.max(0.0, std.f32.min(b.x1, f + 1.0) - std.f32.max(b.x0, f))
+        let a = (part * 255.0f32 + 0.5f32).to_i32().to_f32() / 255.0f32
+        for y in 0..box.h().to_u64() { for k in 0..4u64 { px[(y * w + x) * 4 + k] = paper + (c[k] - paper) * a } }
+    }
+}
+
+/// A worker nobody is using, or a new one.
+fn crew_take(idle: std.sync.Mutex<Vec<Worker>>) -> Worker {
+    let one = idle.with { mut v => v.try_pop() }
+    match move one { .Some(w) => move w, .None => Worker.new() }
+}
+fn crew_put(idle: std.sync.Mutex<Vec<Worker>>, move w: Worker) { idle.with { mut v => v.push(move w) } }
+
+/// Workers for the next page: what they remember of this one goes, and so do those that grew too much.
+fn crew_rest(mut crew: Vec<Worker>) {
+    crew.retain { w => w.scratch.bytes() + (w.rows.cap() + w.band.cap()) * 4 + w.mask.data.cap() + w.bits.cap() < CREW_BYTES }
+    for i in 0..crew.len() { crew[i].kept = Kept {} }
+}
+const CREW_BYTES: u64 = 8_388_608

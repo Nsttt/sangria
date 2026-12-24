@@ -125,3 +125,26 @@ test "a path flattened in pieces covers what it covers whole" {
         }
     }
 }
+
+test "a table of strips says what the strips say" {
+    provide { std.tasks.PoolTasks } {
+        let ways: Vec<[f64; 2]> = [[0.6, 0.8], [1.0, 0.0], [0.9999, -0.0141], [0.05, -0.99875], [0.0, 1.0]]
+        for q in ways {
+            let s = Strips { nx: q[0], ny: q[1], cut: [], value: [0.0, 0.0, 0.0, 0.0] }
+            let at = -300.0
+            for i in 0..700u64 { at += 0.3 + ((i * 7919) % 100).to_f64() / 60.0; s.cut.push(at); let a = if i % 2 == 0 { 0.2f32 + (i % 5).to_f32() / 8.0 } else { 0.0f32 }; for c in 0..3u64 { s.value.push(a * (c + 1).to_f32() / 4.0) }; s.value.push(a) }
+            let book = Book.new()
+            let plain = Strips { nx: s.nx, ny: s.ny, cut: s.cut.clone(), value: s.value.clone() }
+            book.strips.push(move s)
+            ready_strips(mut book, 700, 500)
+            assert book.strips[0].table is .Some(_)
+            for y in 0..50i32 {
+                let a: Vec<f32> = Vec.filled(2800, 1.0f32)
+                let b: Vec<f32> = Vec.filled(2800, 1.0f32)
+                plain.over(0, y * 10, mut a.view_of_mut())
+                book.strips[0].over(0, y * 10, mut b.view_of_mut())
+                for i in 0..2800u64 { assert std.f32.abs(a[i] - b[i]) < 0.0021 }
+            }
+        }
+    }
+}

@@ -127,3 +127,18 @@ pkg/color/calc_*.blood, with pkg/jit for what needs the system. Everything gives
 - How far the arena's references are from much denser answers (mean difference, seed 88117): ovillo 0.14, babel 0.5, oraculo 0.35 (a point sample
   of chaos: another order of the same sums changes as much), infinito 0.53 to 0.60, fractal 0.46, cebolla 0.03. We are at 0.29,
   0.45 and 0.7 (page 2), 0.37, 0.37 to 0.55, 0.46 and 0.03: only ovillo and page 2 of babel have something left, and both cost time.
+
+## Speed notes
+- keep.blood: `render_with` passes a `Keep` from page to page. A form of the page (1 KB packed or more, nothing inherited but plain color,
+  no clip, nothing by name from the page's resources) that the page before also drew in the same place is drawn once on sparse films
+  (`Frieze`, 64 MB in all) and laid from then on; fonts and the bands' workers with their buffers go along too. Forms that blend, or
+  with strokes of partial coverage, never become films. A band begins with the page's background instead of white (`Backdrop`).
+- thin.blood, kiln.blood: groups made only of other groups' textures are composed in half precision, two samples at a time, look-up,
+  blend and store in one go. Their textures are put off (`Kiln`) and drawn level by level when all shapes are flat, each level being one
+  job for all the workers. Textures of groups live in `Texture.thin`, not in `px`.
+- codec/flate_par: a finished piece gives its buffers back before its turn to be merged (`Stage.slim`), so nobody waits for them.
+  flate_packed: a big cross-reference stream becomes one word per object, written by whoever unpacks it (`Sec` of kind 3).
+- strips_table: the mean color over strips is a function of the position along the normal, so it is tabulated.
+- rast/dense_order: the edges of a crowded tile row are sorted from left to right, to walk through the grid of points in order.
+- The adapter writes pages with `write_atomic`: `Fs.write` waits for the disk, and the next page finds every worker asleep.
+- The machine is never quiet: compare CPU seconds (getrusage) and percentiles of many alternated runs, not single times.

@@ -71,3 +71,21 @@ test "NoRotate annotations stand upright on a turned page" {
         assert at(v, 55, 55) == [255u8, 255, 255]
     }
 }
+
+test "blending groups four deep, straight and turned" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let g = "/Group<</S/Transparency/I true>>/Resources<</ExtGState<</M<</BM/Multiply>>/D<</BM/Difference/ca .5>>>>/XObject<</F"
+        // Halves side by side, and over them a copy at half the size that multiplies: red by red is red.
+        let c = "q .5 0 0 1 0 0 cm /M gs /F Do Q q .5 0 0 1 50 0 cm /M gs /F Do Q q .5 0 0 .5 25 25 cm /M gs /F Do Q"
+        let deep = "${form(10, "$g 11 0 R>>>>", c)}${form(11, "$g 12 0 R>>>>", c)}${form(12, "$g 13 0 R>>>>", c)}${form(13, "$g 14 0 R>>>>", c)}${form(14, "", "1 0 0 rg 0 0 100 100 re f")}"
+        let v = shot("", "/XObject<</X 10 0 R>>", "/X Do", deep)
+        assert at(v, 50, 50) == [255u8, 0, 0] && at(v, 3, 97) == [255u8, 0, 0] && at(v, 97, 3) == [255u8, 0, 0]
+        // Turned an eighth and half as big: a diamond.
+        let w = shot("", "/XObject<</X 10 0 R>>", "q .35355 .35355 -.35355 .35355 50 14.645 cm /X Do Q", deep)
+        assert at(w, 50, 50) == [255u8, 0, 0] && at(w, 30, 50) == [255u8, 0, 0] && at(w, 20, 20) == [255u8, 255, 255] && at(w, 80, 80) == [255u8, 255, 255]
+        // Half of red against red, and what the other half leaves.
+        let e = shot("", "/XObject<</X 10 0 R>>", "/X Do", "${form(10, "$g 11 0 R>>>>", "/F Do /D gs /F Do")}${form(11, "$g 12 0 R>>>>", c)}${form(12, "$g 13 0 R>>>>", c)}${form(13, "$g 14 0 R>>>>", c)}${form(14, "", "1 0 0 rg 0 0 100 100 re f")}")
+        let p = at(e, 50, 50)
+        assert p[0] >= 127 && p[0] <= 128 && p[1] == 0 && p[2] == 0
+    }
+}
