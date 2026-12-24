@@ -89,3 +89,20 @@ test "blending groups four deep, straight and turned" {
         assert p[0] >= 127 && p[0] <= 128 && p[1] == 0 && p[2] == 0
     }
 }
+
+test "a form or a glyph inside itself is drawn once" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let four = "q .5 0 0 .5 0 0 cm /X Do Q q .5 0 0 .5 50 0 cm /X Do Q q .5 0 0 .5 0 50 cm /X Do Q q .5 0 0 .5 50 50 cm /X Do Q"
+        // Without resources of its own, the form finds itself in those of the page.
+        let v = shot("", "/XObject<</X 10 0 R>>", "/X Do", form(10, "", "1 0 0 rg 0 0 20 20 re f $four"))
+        assert at(v, 10, 90) == [255u8, 0, 0]
+        assert at(v, 55, 95) == [255u8, 255, 255]
+        // Once more after it, side by side, is not inside it.
+        let w = shot("", "/XObject<</X 10 0 R>>", "/X Do 1 0 0 1 50 0 cm /X Do", form(10, "", "1 0 0 rg 0 0 20 20 re f"))
+        assert at(w, 60, 90) == [255u8, 0, 0]
+        let g = "1 0 d0 1 0 0 rg 0 0 .2 .2 re f BT /T .5 Tf .5 0 Td (aaaa) Tj ET"
+        let t = shot("", "/Font<</T 10 0 R>>", "BT /T 100 Tf (a) Tj ET", "10 0 obj<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97/Widths[1]/Encoding<</Differences[97/a]>>/CharProcs<</a 11 0 R>>/Resources<</Font<</T 10 0 R>>>>>>endobj\n11 0 obj<</Length ${g.len()}>>stream\n$g\nendstream endobj\n")
+        assert at(t, 10, 90) == [255u8, 0, 0]
+        assert at(t, 55, 95) == [255u8, 255, 255]
+    }
+}

@@ -91,6 +91,8 @@ pub struct Ctx {
     shadings: Map<u64, color.Shading>,
     /// What is known of each form XObject, by identity.
     forms: Map<u64, FormUse>,
+    /// The forms and glyph procedures being drawn now, outermost first.
+    within: Vec<u64> = [],
     /// Finished form tiles: (form, inherited state, size) to a texture source.
     tiles: Map<(u64, u64, u32), u32>,
     /// Matrix patterns are relative to: the one of the page, form or cell being run.
@@ -594,12 +596,16 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     c.blended = c.blended || blended
 }
 fn Ctx.form_content(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: State, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
-    if s.clip_box.is_empty() { return }
+    // A form inside itself is an error, and drawing it could take four times as many copies at every level.
+    let id = ref_key(f)
+    if s.clip_box.is_empty() || (id != 0 && c.within.contains(id)) { return }
     let own = d.get(f, "Resources")
     let st = read(mut d, f, MAX_STREAM)
     let base = c.base
     c.base = s.ctm
+    c.within.push(id)
     c.run(mut d, if own is .Null { res } else { own }, st.data, s, depth + 1)
+    let _ = c.within.pop() catch { _ => 0 }
     c.base = base
 }
 /// The form's BBox and content, for a caller that has already dealt with Matrix and Group.
@@ -737,14 +743,17 @@ fn Ctx.show(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut s: State, mut t: TextS
         if c.fonts[fi].type3 {
             let proc = if code < 256 && c.fonts[fi].procs.len() == 256 { c.fonts[fi].procs[code.to_u64()] } else { cos.Obj.Null }
             let fm = c.fonts[fi].matrix
-            if proc is .Stream(_) && depth < MAX_DEPTH && s.mode != 3 {
+            let id = ref_key(proc)
+            if proc is .Stream(_) && depth < MAX_DEPTH && s.mode != 3 && !c.within.contains(id) {
                 let q = s
                 q.ctm = fm.then(trm)
                 let own = c.fonts[fi].resources
                 let st = read(mut d, proc, 67_108_864)
                 let locked = c.locked
                 let base = c.base
+                c.within.push(id)
                 c.run(mut d, if own is .Null { res } else { own }, st.data, q, depth + 1)
+                let _ = c.within.pop() catch { _ => 0 }
                 c.locked = locked
                 c.base = base
             }
