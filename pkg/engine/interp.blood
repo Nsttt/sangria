@@ -45,6 +45,8 @@ pub struct Ctx {
     /// Pixels of the surface being drawn.
     size: [u32; 2] = [0, 0],
     pending: Vec<Pending> = [],
+    /// Shapes whose coverage is a share of what their edges say.
+    faint: Map<u32, f32>,
     dashes: Vec<Vec<f64>> = [],
     spaces: Vec<color.Space>,
     space_ids: Map<u64, u32>,
@@ -73,7 +75,7 @@ pub struct Ctx {
 fn Ctx.new() -> Ctx {
     Ctx {
         book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
-        base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
+        faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
 
@@ -289,6 +291,7 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
 fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
     c.settle()
     let mine = std.mem.replace(mut c.items, move saved)
+    if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
     if mine.len() >= CHAIN_MIN { c.bake_chains(mut mine, c.size[0], c.size[1]) }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1

@@ -23,6 +23,9 @@ pub fn flatten_in(p: geo.Path, m: geo.Mat, tol: f64, view: geo.IRect) -> Edges {
 /// Outline of the stroke of `p` (user space) under `m`, to be filled NonZero. Dashes and zero-length
 /// segments follow ISO 32000 8.4.3; `min_px` widens thinner lines to that many pixels (0 = never).
 pub fn stroke(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
+/// A stroke and the opacity it carries.
+pub struct Ink { pub edges: Edges, pub alpha: f64 = 1.0, pub error: f64 = 0.0 }
+pub fn stroke_ink(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64, view: geo.IRect) -> Ink { Ink { edges: stroke(p, s, m, tol, min_px) } }
 /// Exact area coverage inside `clip`; `out.box` is `e.box` meet `clip`. Overlapping subpaths follow `rule` exactly.
 pub fn fill(e: Edges, rule: Rule, clip: geo.IRect, anti_alias: bool, mut s: Scratch, mut out: Mask) {}
 /// `m *= n` over `m.box`; outside `n.box` the result is 0.
