@@ -2,7 +2,7 @@
 /// Opens the file once, draws every page asked for to PREFIX_pN.ppm and prints one JSON line per step.
 namespace app
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 fn secs(a: u64, b: u64) -> f64 { (b - a).to_f64() / 1.0e9 }
 /// Fixed notation with `digits` decimals: JSON readers want plain numbers.

@@ -117,3 +117,20 @@ test "a plain group inside a knockout group paints one object over another" {
         assert at(v, 75, 50) == [102u8, 255, 102]
     }
 }
+
+test "a picture too big to be held has the colors it says, through /Decode once" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        // 2000 x 2001: enough samples to be read a row at a time. Full cyan, written upside down.
+        let row: Vec<u8> = []
+        for _ in 0..2000u64 * 2001 { for b in [0u8, 255, 255, 255] { row.push(b) } }
+        let z = std.compress.deflate.deflate_zlib(row)
+        let s = std.bytes.of_str("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<</XObject<</I 5 0 R>>>>>>endobj\n4 0 obj<</Length 24>>stream\n100 0 0 100 0 0 cm /I Do\nendstream endobj\n5 0 obj<</Type/XObject/Subtype/Image/Width 2000/Height 2001/BitsPerComponent 8/ColorSpace/DeviceCMYK/Decode[1 0 1 0 1 0 1 0]/Filter/FlateDecode/Length ${z.len()}>>stream\n")
+        s.push_bytes(z)
+        s.push_bytes(b"\nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF")
+        let d = cos.Doc.open(s)?
+        let m = render(mut d, 1, 100)?
+        let big = at(m.rgb, 50, 50)
+        let plain = at(shot("", "", "1 0 0 0 k 0 0 100 100 re f", ""), 50, 50)
+        for i in 0..3u64 { assert std.i32.abs(big[i].to_i32() - plain[i].to_i32()) <= 1 }
+    }
+}

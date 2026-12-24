@@ -386,6 +386,8 @@ fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, g: SampleGrid, kind: u3
         after = .Some(space.clone())
     } else {
         n = 3
+        // The colors have been through /Decode already.
+        lo_hi = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
         let invert = space is .Indexed { .. } && decode.len() >= 2 && decode[0] > decode[1]
         form = .Other(Paints { space: space.clone(), comps: comps, bpc: bpc, decode: decode.clone(), invert: invert })
     }
@@ -395,10 +397,22 @@ fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, g: SampleGrid, kind: u3
     let v = all.means(g, lo_hi)
     if after is .Some(s) {
         let rgb: Vec<f32> = []
-        s.rgb_many(v, v.len() / n, mut rgb)
+        profiled(s, v, n, mut rgb)
         return .Some(move rgb)
     }
     .Some(move v)
+}
+
+/// Colors of `n` numbers each, one after another, as RGB in the same order: a space takes and gives them in planes.
+fn profiled(s: color.Space, v: [f32], n: u64, mut out: Vec<f32>) {
+    let count = v.len() / n
+    let xs: Vec<f32> = Vec.with_capacity(v.len())
+    for c in 0..n { for i in 0..count { xs.push(v[i * n + c]) } }
+    let ys: Vec<f32> = []
+    s.rgb_many(xs, count, mut ys)
+    out.clear()
+    out.reserve(count * 3)
+    for i in 0..count { for c in 0..3u64 { out.push(ys[c * count + i]) } }
 }
 
 /// An image of samples in memory, averaged. The same kinds as [[area_stream]]; None when it has to go sample by sample.

@@ -77,3 +77,8 @@ test "impossible places have no grid" {
     assert grid_of(Place { m: geo.Mat { a: 5.0, d: 5.0 }, box: geo.IRect {} }, 5, 5, 5.0, 5.0) is .None
     assert even_grid(10, 10, 11, 1) is .None
 }
+test "averages go through a profile color by color, not plane by plane" {
+    let out: Vec<f32> = []
+    profiled(.Rgb, [0.1, 0.5, 0.9, 0.2, 0.6, 1.0, 0.0, 0.25, 0.75], 3, mut out)
+    assert out == [0.1f32, 0.5, 0.9, 0.2, 0.6, 1.0, 0.0, 0.25, 0.75]
+}

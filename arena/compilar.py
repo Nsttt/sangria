@@ -1,5 +1,5 @@
 # Receta para `compilar()` de medir/arena.py. Las tres constantes van con las demás etiquetas, al principio del fichero.
-SANGRIA_TAG = 'v0.1.0'
+SANGRIA_TAG = 'v0.1.1'
 BLOOD_VERSION = '0.0.21'
 BLOOD_SHA256 = '6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a'  # blood-0.0.21-macos-arm64.tar.gz
 
