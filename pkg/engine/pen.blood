@@ -56,7 +56,7 @@ fn ink(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> rast.Ink {
         return rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter }, q.m, tol, 0.0, q.view)
     }
     if width == k.width { return rast.stroke_ink(p, k, q.m, tol, 0.0, q.view) }
-    rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter, dash: k.dash.clone(), phase: k.phase }, q.m, tol, 0.0, q.view)
+    rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter, dash: k.dash.clone(), phase: k.phase, fine: k.fine }, q.m, tol, 0.0, q.view)
 }
 
 /// About how many dashes the rasterizer would cut along `p`: those within reach of the view.
@@ -81,10 +81,36 @@ fn dash_count(p: geo.Path, q: Pending, k: rast.Stroke) -> f64 {
     // The shortest a user space unit can be on the page; dashes are never finer than 1/128 of a pixel.
     let thin = std.f64.max(std.f64.abs(m.det()) / std.f64.max(norm, 1.0e-300) * period, 1.0 / 128.0)
     let n = sum / thin * (k.dash.len() / 2 + 1).to_f64()
+    if norm * period <= k.fine { return 0.0 }
     // The rasterizer blurs fine patterns by itself rather than cut more than a million.
     if norm * period <= 0.125 { return std.f64.min(n, 1.0e6) }
     if n >= 0.0 { n } else { 1.0e18 }
 }
+/// Dashes cut for all the shapes of a page together, before finer patterns than usual are blurred.
+const ENOUGH_DASHES: f64 = 2.0e6
+/// Says from which period on, in pixels of the surface, patterns are blurred: a 128th of a page pixel, `zoom` of the surface's,
+/// or up to sixteen times that when there are too many dashes in all. A blurred pixel is off by half a period at most.
+fn tame_dashes(mut todo: Vec<Pending>, zoom: f64) {
+    let any = false
+    for q in todo { if q.pen is .Some(k) { if !k.dash.is_empty() { any = true } } }
+    if !any { return }
+    let fine = 0.0078125 * zoom
+    for _ in 0..5u64 {
+        let sum = 0.0
+        for i in 0..todo.len() {
+            if todo[i].pen is .Some(k) {
+                if k.dash.is_empty() { continue }
+                let pen = k.clone()
+                pen.fine = fine
+                if todo[i].font == NONE { sum += dash_count(todo[i].path, todo[i], pen) }
+                todo[i].pen = .Some(move pen)
+            }
+        }
+        if !(sum > ENOUGH_DASHES) { return }
+        fine *= 2.0
+    }
+}
+
 /// More dashes than this in one path come out as a solid line; with pens wider than the page, more than the second.
 const MOST_DASHES: f64 = 4.0e6
 const MOST_WIDE_DASHES: f64 = 1.0e5

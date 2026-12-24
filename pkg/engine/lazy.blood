@@ -40,6 +40,7 @@ const LAZY_MIN: u64 = 48
 fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     let todo = std.mem.take(mut c.pending)
     if todo.is_empty() { return }
+    tame_dashes(mut todo, c.zoom)
     let wide = wide_ops(todo)
     let work: u64 = 0
     for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }

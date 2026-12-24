@@ -149,7 +149,7 @@ struct Scan {
     /// `SLOT` bytes each.
     slots: [u8; 512],
     slot_len: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
-    /// How much of a color slot is the operator that picks the space.
+    /// How much of a color slot is the operator that picked the space.
     space_len: [u64; 2] = [0, 0],
     s: Known,
     saved: Vec<Known> = [],
@@ -162,6 +162,8 @@ struct Scan {
     /// Points that begin a subpath.
     breaks: u64 = 0,
     cur: [f64; 2] = [0.0, 0.0],
+    /// The last line of a long thin path: the same one again, either way, paints nothing new.
+    past: [f64; 4] = [1.0e300, 1.0e300, 1.0e300, 1.0e300],
     start: [f64; 2] = [0.0, 0.0],
     clipping: bool = false,
     web: Grid,

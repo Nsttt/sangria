@@ -162,6 +162,8 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
         one
     }
     for one in move read {
+        // An empty first stream leaves the top of the page to nobody, and what the next one read before it was sure would be lost.
+        if !all.seen && !one.seen { one.lead() }
         all.join(move one)
         // Tokens never span streams.
         all.feed([10])
@@ -186,7 +188,11 @@ fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s
         if !ok || c.stopped { continue }
         if !(q is .Dots(_)) { c.push_dots(mut dots, dots_at) }
         match move q {
-            .Text(t) => c.read_on(mut d, res, t, mut f, 0),
+            .Text(t) => {
+                // A name read from another text means nothing in this one.
+                f.name = (0, 0)
+                c.read_on(mut d, res, t, mut f, 0)
+            },
             .Film(g, tint) => {
                 let ink = if tint == 2 { f.s.line } else { f.s.fill }
                 if see_through(f.s) || (tint != 0 && !(ink.pattern is .Null)) { ok = false; continue }

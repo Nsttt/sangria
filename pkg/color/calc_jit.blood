@@ -140,10 +140,17 @@ pub fn Asm.finish(mut a: Asm) {
 }
 /// Conditional branch at `at` to `to`; `op` is b.cond, cbz or cbnz.
 @overflow(wrap) pub fn Asm.branch_to(mut a: Asm, op: u32, to: u64) {
+    if a.w.len() - to >= REACH { a.failed = true }
     let off = (to.to_i64() - a.w.len().to_i64()).to_u32() & 0x7_ffff
     a.put(op | (off << 5))
 }
-@overflow(wrap) pub fn Asm.patch(mut a: Asm, at: u64) { a.w[at] = a.w[at] | (((a.w.len() - at).to_u32() & 0x7_ffff) << 5) }
+@overflow(wrap) pub fn Asm.patch(mut a: Asm, at: u64) {
+    if a.w.len() - at >= REACH { a.failed = true }
+    a.w[at] = a.w[at] | (((a.w.len() - at).to_u32() & 0x7_ffff) << 5)
+}
+/// Words a conditional branch can jump, back or forward: its offset has 19 bits, one of them the sign. Code too long for that is
+/// left to the interpreter; cut to 19 bits it would jump out of the code.
+const REACH: u64 = 0x3_ffff
 const B_NE: u32 = 0x5400_0001
 const B_LO: u32 = 0x5400_0003
 const CBZ_X: u32 = 0xb400_0000

@@ -12,7 +12,7 @@ struct Dash {
     left: f64 = 0.0
 }
 
-/// Patterns with a period under this many pixels are never cut.
+/// Patterns with a period under this many pixels are never cut, unless the stroke says otherwise (`Stroke.fine`).
 const FINE: f64 = 0.0078125
 /// Those under this many are not when there would be too many dashes.
 const FINE_MANY: f64 = 0.125
@@ -62,8 +62,8 @@ fn Dash.blur(d: Dash, p: geo.Path, m: geo.Mat, pen: Pen, s: Stroke, view: Sink) 
     let q = ((m.a + m.d) * (m.a + m.d) + (m.b - m.c) * (m.b - m.c)).sqrt() * 0.5
     let r = ((m.a - m.d) * (m.a - m.d) + (m.b + m.c) * (m.b + m.c)).sqrt() * 0.5
     let px = d.period * (q + r)
-    if px > FINE_MANY { return (1.0, 0.0) }
-    if px > FINE && visible_length(p, m, view, pen.reach + 2.0) / px * (d.parts.len() / 2).to_f64() <= MANY_DASHES { return (1.0, 0.0) }
+    if px > std.f64.max(FINE_MANY, s.fine) { return (1.0, 0.0) }
+    if px > s.fine && visible_length(p, m, view, pen.reach + 2.0) / px * (d.parts.len() / 2).to_f64() <= MANY_DASHES { return (1.0, 0.0) }
     let half = std.f64.abs(s.width) * 0.5
     let ink: f64 = 0.0
     let i: u64 = 0

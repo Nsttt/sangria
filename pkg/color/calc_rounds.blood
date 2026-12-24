@@ -42,6 +42,7 @@ pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, fast: boo
     for _ in 0..2 { for j in 0..l.roles.len() { binds.push(row(l, base, j, 0).to_u32()) } }
     let done: u64 = 0
     for _ in 0..chunks {
+        if p.late() { break }
         for i in 0..k {
             if i + 1 == k {
                 for j in 0..l.roles.len() { if l.roles[j].class == C_STATE || l.roles[j].class == C_COUNTER { mem.copy_within(row(l, base, j, 2), row(l, base, j, 0), n) } }
@@ -105,7 +106,7 @@ pub fn Program.run_loop(p: Program, s: Step, n: u64, mut ws: Work) needs { Jit }
     let live = n
     let left = total
     let stage: u64 = 16
-    while live > 0 && left > 0 {
+    while live > 0 && left > 0 && !p.late() {
         let k = std.num.min(if stage == 16 { 8 } else { 16 }, left)
         let chunks = std.num.max(std.num.min(stage, left) / k, 1)
         for j in 0..vars { if l.roles[j].class == C_STATE { ws.mem.copy_within(row(l, base, j, 1), row(l, base, j, 0), live) } }
@@ -207,5 +208,5 @@ pub fn Program.finish_cycles(p: Program, l: Loop, binds: [u32], mut ws: Work, ba
 pub fn Program.plain_loop(p: Program, l: Loop, binds: [u32], total: u64, n: u64, mut mem: Vec<f64>) {
     let twice: Vec<u32> = []
     for _ in 0..2 { for j in 0..l.roles.len() { twice.push(binds[j]) } }
-    for _ in 0..total { l.kernel.interpret(mut mem, twice, p.temp, n) }
+    for i in 0..total { if i % 16 == 0 && p.late() { return }; l.kernel.interpret(mut mem, twice, p.temp, n) }
 }

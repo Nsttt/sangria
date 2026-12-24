@@ -35,7 +35,13 @@ pub struct Program {
     priv native: u64
     /// Lanes for temporaries after the variables, and where the variables of loops begin.
     priv temp: u64, priv scratch: u64, priv size: u64
+    /// Past this moment (monotonic nanoseconds) it does not run any more: its results are whatever they are.
+    priv until: u64
 }
+/// How long after it was compiled a program may still run: a few kilobytes can ask for hours. Programs live as long as a page,
+/// and drawing one stops 35 s after it began, so honest ones lose nothing.
+const RUN_NS: u64 = 30_000_000_000
+@inline pub fn Program.late(p: Program) -> bool { std.perf.now_ns() > p.until }
 
 /// How to run a program: `Auto` writes native code when the program is long enough to repay it.
 @derive(Copy, Eq) pub enum Engine { Auto, Interpret, Native }
@@ -74,7 +80,7 @@ pub fn Program.compile_with(src: [u8], domain: [f64], outputs: u32, engine: Engi
     if !c.complex && c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
     let p = Program {
         code: [], regs: 0, outputs: outputs, inputs: inputs.to_u32(), tokens: .None, steps: [], kernels: [], loops: [], shapes: [], binds: [],
-        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD,
+        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD, until: std.perf.now_ns() + RUN_NS,
     }
     if c.complex {
         p.tokens = .Some(std.mem.replace(mut c.t, Tokens { op: [], val: [] }))
@@ -395,7 +401,9 @@ pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64
         let m = p.outputs.to_u64()
         for _ in 0..m * n { out.push(0.0) }
         let y: Vec<f64> = []
+        let every = 100_000 / t.op.len() + 1
         for i in 0..n {
+            if i % every == 0 && p.late() { return }
             ws.point.clear()
             y.clear()
             for j in 0..p.inputs.to_u64() { ws.point.push(xs[j * n + i]) }
@@ -418,6 +426,7 @@ pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64
         let _ = to.copy_from(xs[j * n..(j + 1) * n])
     }
     for s in p.steps {
+        if p.late() { break }
         match s.op {
             S_CHAIN => if ws.fast { p.enter(mut ws.mem, s.a.to_u64(), n) } else { p.follow(s.a.to_u64(), n, mut ws) }
             S_KERNEL => p.kernels[s.a.to_u64()].interpret(mut ws.mem, p.binds[s.b.to_u64()..], p.temp, n)
