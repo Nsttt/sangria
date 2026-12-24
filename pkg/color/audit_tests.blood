@@ -1,0 +1,10 @@
+namespace color
+
+test "code longer than a branch reaches is left to the interpreter" {
+    // One fragment inside an `if`: a loop body of some hundred thousand instructions.
+    let s = "{ 2 copy gt { "
+    for _ in 0..270_000 { s.push("exch 1 index add ") }
+    s.push("} if 2 copy add }")
+    let p = Program.compile_in(s, [0.0, 1.0, 0.0, 1.0], 3)?
+    assert p.machine_code().len() < 1000
+}
