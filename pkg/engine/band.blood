@@ -59,10 +59,10 @@ fn clip_mask(book: Book, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEn
 
 /// Straight sampling of a texture for the pixels of `box`.
 @overflow(wrap)
-fn sample(t: Texture, box: geo.IRect, mut out: Vec<f32>) {
+fn sample(t: Texture, inv_: geo.Mat, taps: u32, box: geo.IRect, mut out: Vec<f32>) {
     out.clear()
     out.reserve(area4(box))
-    let n = std.num.clamp(t.taps, 1, 8).to_u64()
+    let n = std.num.clamp(taps, 1, 8).to_u64()
     let inv = 1.0 / (n * n).to_f64()
     let step = 1.0 / n.to_f64()
     let w = t.w.to_i64()
@@ -72,7 +72,7 @@ fn sample(t: Texture, box: geo.IRect, mut out: Vec<f32>) {
             let acc = std.simd.f32x4.splat(0.0)
             for j in 0..n {
                 for i in 0..n {
-                    let (u, v) = t.inv.apply(x.to_f64() + (i.to_f64() + 0.5) * step, y.to_f64() + (j.to_f64() + 0.5) * step)
+                    let (u, v) = inv_.apply(x.to_f64() + (i.to_f64() + 0.5) * step, y.to_f64() + (j.to_f64() + 0.5) * step)
                     if t.bilinear {
                         let fu = std.f64.floor(u - 0.5)
                         let fv = std.f64.floor(v - 0.5)
@@ -119,7 +119,8 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
     let w = b.w().to_u64()
     if it.source != NONE {
         match book.sources[it.source.to_u64()] {
-            .Texture(t) => sample(t, b, mut rows),
+            .Texture(t) => sample(t, t.inv, t.taps, b, mut rows),
+            .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, b, mut rows) } else { rows.clear() },
             .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
         }
         if rows.len() < area4(b) { return }
