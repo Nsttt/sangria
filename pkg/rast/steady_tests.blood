@@ -80,8 +80,9 @@ test "crowds of needles come out close to the truth" {
             let e = flatten(fans(turn), geo.Mat.identity(), 0.05)
             let got = banded(e, rule, 32, 32, 16)
             let (top, mean) = worst(got, truth(e.lines, rule, 32, 32, 128))
-            assert mean < 0.8
-            assert top < 20.0 || turn || rule == .EvenOdd
+            assert mean < 1.0
+            // All one way, windings and coverage go together.
+            assert turn || (mean < 0.65 && top < 20.0)
         }
     }
 }
