@@ -12,12 +12,17 @@ const SUPPLEMENTAL: str = "/System/Library/Fonts/Supplemental/"
 const NOTO_CJK: str = "/usr/share/fonts/opentype/noto/NotoSansCJK-"
 const NOTO_SERIF_CJK: str = "/usr/share/fonts/opentype/noto/NotoSerifCJK-"
 
-/// Candidates for a simple font, or for a composite one without an Adobe collection. The standard 14 and their aliases
-/// answer nothing: the built-in faces stand for them ([[substitute]]).
+/// Candidates for a simple font, or for a composite one without an Adobe collection. The standard 14 answer nothing: the
+/// built-in faces stand for them ([[substitute]]), as they do for Arial, Times New Roman and Courier New where the machine
+/// does not have them.
 pub fn system_fonts(base_font: str, flags: i64) -> Vec<SystemFont> {
-    if standard_font(base_font) is .Some(_) { return [] }
     let f = fold(base_font)
     let n: [u8] = f.all
+    if standard_font(base_font) is .Some(_) {
+        // Arial is not Helvetica, though it has its widths: who asks for the real one gets it.
+        for w in ["arial", "timesnewroman", "couriernew"] { if std.bytes.starts_with(n, w) { return [system_fallback(closest_font(base_font, flags))[0].clone()] } }
+        return []
+    }
     let s = closest_font(base_font, flags)
     // (start of the folded name, file name, whether it comes in four styles, in regular and bold, or alone)
     for (w, file, styles) in [
