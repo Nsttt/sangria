@@ -83,11 +83,11 @@ const SP_PATIENCE: u64 = 500
             for q in 0..stay { ws.ids[q] = ws.ids[ws.stay[q].to_u64()] }
         }
         // Where many stop, running without looking and going back costs more than it saves.
-        many = (live - stay) * 32 > live || chunks * k < 32
+        many = (live - stay) * 12 > live || chunks * k < 16
         live = stay
         left -= k * chunks
         since += k * chunks
-        stage = std.num.min(stage + stage / 2 + 2, if done > 1024 { 384 } else { 64 })
+        stage = std.num.min(stage * 2, if done > 1024 { 384 } else { 64 })
         if done > 256 { stage = stage / SP_LONG * SP_LONG + SP_LONG }
     }
     for i in 0..live {
