@@ -1,0 +1,370 @@
+/// Type 1 font programs: PFB wrappers, eexec in binary and hexadecimal, and the dictionaries (Adobe Type 1 Font Format).
+///
+/// The clear part and the decrypted private part end up in one buffer. Charstrings stay encrypted until they are drawn.
+namespace font
+
+/// A named range of the data.
+@derive(Copy) priv struct Glyph1 { name: u32, name_len: u32, at: u32, len: u32 }
+
+priv struct Type1 {
+    m: Xform = MILLI
+    /// Random bytes before each charstring; -1 when they are not encrypted.
+    len_iv: i32 = 4
+    /// Start and length of each subroutine.
+    subrs: Vec<(u32, u32)> = []
+    chars: Vec<Glyph1> = []
+    standard: bool = true
+    /// Names of the built-in encoding: start and length per code.
+    encoding: Vec<(u32, u32)> = []
+    /// Weights of a multiple master font, and how many designs it has.
+    weights: Vec<f64> = []
+}
+
+const T1_MAX: u32 = 65535
+
+@overflow(wrap) priv fn decrypt(d: [u8], key: u32, skip: u64, mut out: Vec<u8>) {
+    let r = key
+    let n = out.len()
+    out.resize_u8(n + d.len(), 0)
+    let o = out.slice_mut(n, n + d.len())
+    let i: u64 = 0
+    while i < d.len() && i < o.len() {
+        let c = d[i].to_u32()
+        o[i] = (c ^ (r >> 8)).to_u8()
+        r = ((c + r) * 52845 + 22719) & 65535
+        i += 1
+    }
+    // The first bytes are noise: blank them, so offsets stay simple.
+    for k in 0..std.num.min(skip, o.len()) { o[k] = ' ' }
+}
+
+/// Joins the segments of a PFB file.
+priv fn unwrap_pfb(d: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(d.len())
+    let at: u64 = 0
+    while at + 6 <= d.len() && d[at] == 0x80 && (d[at + 1] == 1 || d[at + 1] == 2) {
+        let n = d[at + 2].to_u64() | (d[at + 3].to_u64() << 8) | (d[at + 4].to_u64() << 16) | (d[at + 5].to_u64() << 24)
+        let body = cut(d, at + 6, n)
+        out.push_bytes(body)
+        at += 6 + body.len()
+    }
+    // Damaged after some segment: keep the rest as it is.
+    if at < d.len() && !(d[at] == 0x80) { out.push_bytes(d[at..d.len()]) }
+    out
+}
+
+/// The clear text followed by the decrypted private part.
+priv fn open_eexec(move raw: Vec<u8>) -> Vec<u8> {
+    let data = if raw.len() > 6 && raw[0] == 0x80 { unwrap_pfb(raw) } else { raw }
+    let d: [u8] = data
+    let at = std.bytes.find(d, 0, d.len(), b"eexec")
+    // "currentfile eexec" can be named in a comment or a string before the real one.
+    while at < d.len() {
+        let k = at + 5
+        if k < d.len() && is_space(d[k]) && (at == 0 || is_space(d[at - 1])) { break }
+        at = std.bytes.find(d, at + 5, d.len(), b"eexec")
+    }
+    if at >= d.len() { return data }
+    let k = at + 5
+    while k < d.len() && is_space(d[k]) && d[k] != 0 { k += 1 }
+    let body = d[k..d.len()]
+    let out = Vec.with_capacity_u8(d.len() + 64)
+    out.push_bytes(d[0..at])
+    out.push_byte('\n')
+    let hexa = body.len() >= 8
+    for i in 0..std.num.min(body.len(), 8) { if hex(body[i]) == 255 && !is_space(body[i]) { hexa = false } }
+    let from = out.len()
+    if hexa {
+        let bin = Vec.with_capacity_u8(body.len() / 2)
+        let hi: u8 = 255
+        for c in body {
+            let h = hex(c)
+            if h == 255 { if is_space(c) { continue } else { break } }
+            if hi == 255 { hi = h } else { bin.push_byte((hi << 4) | h); hi = 255 }
+        }
+        decrypt(bin, 55665, 4, mut out)
+    } else { decrypt(body, 55665, 4, mut out) }
+    // Some producers forget to encrypt.
+    if std.bytes.find(out, from, out.len(), b"/CharStrings") >= out.len() && std.bytes.find(body, 0, body.len(), b"/CharStrings") < body.len() {
+        out.truncate(from)
+        out.push_bytes(body)
+    }
+    out
+}
+
+/// PostScript scanner, just enough for the regular way in which Type 1 programs are written.
+@derive(Copy) priv struct Scan { at: u64 = 0 }
+
+/// Next token as a range; empty at the end. Names keep their slash; strings, comments and braces are single tokens.
+priv fn scan_next(mut s: Scan, d: [u8]) -> (u64, u64) {
+    let i = s.at
+    let n = d.len()
+    while i < n {
+        if is_space(d[i]) { i += 1 } else if d[i] == '%' { while i < n && d[i] != 10 && d[i] != 13 { i += 1 } } else { break }
+    }
+    let a = i
+    if i >= n { s.at = n; return (n, n) }
+    let c = d[i]
+    i += 1
+    if c == '(' {
+        let depth: u32 = 1
+        while i < n && depth > 0 {
+            if d[i] == 92 { i += 1 } else if d[i] == '(' { depth += 1 } else if d[i] == ')' { depth -= 1 }
+            i += 1
+        }
+        if i > n { i = n }
+    } else if !(c == '[' || c == ']' || c == '{' || c == '}') {
+        while i < n && !is_space(d[i]) {
+            let e = d[i]
+            if e == '/' || e == '[' || e == ']' || e == '{' || e == '}' || e == '(' || e == '%' { break }
+            i += 1
+        }
+    }
+    s.at = i
+    (a, i)
+}
+/// The next token when it is a plain number; the scanner stays when it is not.
+priv fn scan_int(mut s: Scan, d: [u8]) -> Option<i64> {
+    let was = s.at
+    let (a, b) = scan_next(mut s, d)
+    let i = a
+    let neg = i < b && d[i] == '-'
+    if neg { i += 1 }
+    let v: i64 = 0
+    if i >= b || b - i > 10 { s.at = was; return .None }
+    while i < b {
+        if !is_digit(d[i]) { s.at = was; return .None }
+        v = v * 10 + (d[i] - '0').to_i64()
+        i += 1
+    }
+    .Some(if neg { -v } else { v })
+}
+/// Numbers of an array in brackets or braces.
+priv fn scan_numbers(mut s: Scan, d: [u8], most: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let (a, b) = scan_next(mut s, d)
+    if a == b || !(d[a] == '[' || d[a] == '{') { return out }
+    while out.len() < most {
+        let (x, y) = scan_next(mut s, d)
+        if x == y || d[x] == ']' || d[x] == '}' { break }
+        out.push(decimal(d[x..y]))
+    }
+    out
+}
+
+/// Position after the next `key` that ends there, or the length of the data.
+priv fn find_key(d: [u8], from: u64, key: [u8]) -> u64 {
+    let at = from
+    while true {
+        at = std.bytes.find(d, at, d.len(), key)
+        if at >= d.len() { return d.len() }
+        at += key.len()
+        if at >= d.len() || is_space(d[at]) || d[at] == '[' || d[at] == '{' || d[at] == '/' || d[at] == '(' { return at }
+    }
+    d.len()
+}
+
+priv fn parse_type1(move raw: Vec<u8>) -> Face fails { Error } {
+    let data = open_eexec(move raw)
+    let d: [u8] = data
+    if d.len() > 0x7FFFFFFF { fail .Unsupported }
+    let t = Type1 {}
+    let k = find_key(d, 0, b"/FontMatrix")
+    if k < d.len() {
+        let s = Scan { at: k }
+        let v = scan_numbers(mut s, d, 6)
+        if v.len() == 6 { t.m = sane_matrix(Xform { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }) ?? MILLI }
+    }
+    let w = find_key(d, 0, b"/WeightVector")
+    if w < d.len() { let s = Scan { at: w }; t.weights = scan_numbers(mut s, d, 16) }
+    let iv = find_key(d, 0, b"/lenIV")
+    if iv < d.len() {
+        let s = Scan { at: iv }
+        if scan_int(mut s, d) is .Some(v) && v >= -1 && v < 64 { t.len_iv = v.to_i32() }
+    }
+    let e = find_key(d, 0, b"/Encoding")
+    if e < d.len() { read_encoding(d, e, mut t) }
+    // Synthetic fonts repeat the private part: the first copy is the good one, unless it is empty.
+    let c: u64 = 0
+    while t.chars.is_empty() {
+        c = find_key(d, c, b"/CharStrings")
+        if c >= d.len() { break }
+        read_chars(d, c, mut t)
+    }
+    let u = find_key(d, 0, b"/Subrs")
+    if u < d.len() { read_subrs(d, u, mut t) }
+    if t.chars.is_empty() { fail .Malformed }
+    // Glyph 0 is .notdef everywhere else, so make it so here.
+    let nd: u64 = t.chars.len()
+    for i in 0..t.chars.len() {
+        let g = t.chars[i]
+        if g.name_len == 7 && std.bytes.eq(d[g.name.to_u64()..g.name.to_u64() + 7], b".notdef") { nd = i; break }
+    }
+    if nd == t.chars.len() { t.chars.push(Glyph1 { name: 0, name_len: 0, at: 0, len: 0 }) }
+    let first = t.chars[0]
+    t.chars[0] = t.chars[nd]
+    t.chars[nd] = first
+    let n = t.chars.len().to_u32()
+    Face { kind: .Type1, data, glyphs: n, cid_keyed: false, symbolic_cmap: false, sfnt: Sfnt {}, cff: Cff {}, t1: t }
+}
+
+/// `/Encoding StandardEncoding def`, or an array filled with `dup CODE /NAME put`. Some write `[/a /b ...]`.
+priv fn read_encoding(d: [u8], at: u64, mut t: Type1) {
+    let s = Scan { at }
+    let (a, b) = scan_next(mut s, d)
+    if a == b || std.bytes.eq(d[a..b], b"StandardEncoding") { return }
+    let enc: Vec<(u32, u32)> = Vec.filled(256, (0u32, 0u32))
+    if d[a] == '[' {
+        for i in 0..256u64 {
+            let (x, y) = scan_next(mut s, d)
+            if x == y || d[x] != '/' { break }
+            enc[i] = ((x + 1).to_u32(), (y - x - 1).to_u32())
+        }
+        t.encoding = enc
+        t.standard = false
+        return
+    }
+    // The end is a `def` or `readonly` that follows no entry; tolerate anything in between.
+    let count: u32 = 0
+    for _ in 0..4096u32 {
+        let (x, y) = scan_next(mut s, d)
+        if x == y { break }
+        let w = d[x..y]
+        if std.bytes.eq(w, b"dup") {
+            let code = scan_int(mut s, d)
+            if code is .None {
+                // radix numbers such as 8#101
+                let back = s
+                let (p, q) = scan_next(mut s, d)
+                code = radix(d[p..q])
+                if code is .None { s = back; continue }
+            }
+            let (p, q) = scan_next(mut s, d)
+            if p < q && d[p] == '/' && code is .Some(v) && v >= 0 && v < 256 { enc[v.to_u64()] = ((p + 1).to_u32(), (q - p - 1).to_u32()); count += 1 }
+            continue
+        }
+        if std.bytes.eq(w, b"def") || std.bytes.eq(w, b"readonly") { break }
+        if std.bytes.eq(w, b"currentfile") || std.bytes.eq(w, b"end") { break }
+    }
+    t.encoding = enc
+    t.standard = false
+}
+priv fn radix(w: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    let base: i64 = 0
+    while i < w.len() && is_digit(w[i]) && base < 100 { base = base * 10 + (w[i] - '0').to_i64(); i += 1 }
+    if i >= w.len() || w[i] != '#' || base < 2 || base > 16 { return .None }
+    i += 1
+    let v: i64 = 0
+    while i < w.len() {
+        let h = hex(w[i]).to_i64()
+        if h >= base || v > 65535 { return .None }
+        v = v * base + h
+        i += 1
+    }
+    .Some(v)
+}
+
+/// `N RD bytes`: the length is read already. Answers the range of the bytes and moves past them.
+priv fn Scan.binary(mut s: Scan, d: [u8], len: i64) -> Option<(u32, u32)> {
+    let _ = scan_next(mut s, d)
+    let a = s.at + 1
+    if len < 0 || a > d.len() || len.to_u64() > d.len() - a { return .None }
+    s.at = a + len.to_u64()
+    .Some((a.to_u32(), len.to_u32()))
+}
+
+priv fn read_subrs(d: [u8], at: u64, mut t: Type1) {
+    let s = Scan { at }
+    let n = std.num.min(scan_int(mut s, d) ?? 0, 65536)
+    if n <= 0 { return }
+    let misses: u32 = 0
+    while misses < 8 {
+        let was = s
+        let (a, b) = scan_next(mut s, d)
+        if a == b { return }
+        let w = d[a..b]
+        if !std.bytes.eq(w, b"dup") {
+            // NP, |, noaccess put, array
+            if w[0] == '/' || std.bytes.eq(w, b"ND") || std.bytes.eq(w, b"|-") || std.bytes.eq(w, b"def") { s = was; return }
+            misses += 1
+            continue
+        }
+        misses = 0
+        let .Some(i) = scan_int(mut s, d) else { return }
+        let .Some(len) = scan_int(mut s, d) else { return }
+        let .Some(r) = s.binary(d, len) else { return }
+        if i < 0 || i >= 65536 { continue }
+        while t.subrs.len() <= i.to_u64() {
+            // sparse numbers must not cost memory that the file does not have
+            if t.subrs.len() > d.len() { return }
+            t.subrs.push((0, 0))
+        }
+        t.subrs[i.to_u64()] = r
+    }
+}
+
+priv fn read_chars(d: [u8], at: u64, mut t: Type1) {
+    let s = Scan { at }
+    let misses: u32 = 0
+    while t.chars.len().to_u32() < T1_MAX {
+        let (a, b) = scan_next(mut s, d)
+        if a == b { return }
+        if d[a] != '/' {
+            if t.chars.len() > 0 && std.bytes.eq(d[a..b], b"end") { return }
+            misses += 1
+            if misses > 64 { return }
+            continue
+        }
+        let .Some(len) = scan_int(mut s, d) else { misses += 1; if misses > 64 { return }; continue }
+        let was = s
+        let .Some(r) = s.binary(d, len) else { return }
+        // A real entry ends in ND, |- or noaccess def; anything else means that the length lied.
+        misses = 0
+        t.chars.push(Glyph1 { name: (a + 1).to_u32(), name_len: (b - a - 1).to_u32(), at: r.0, len: r.1 })
+        if s.at < d.len() && !is_space(d[s.at]) && !starts_end(d, s.at) {
+            s = was
+            if !resync(d, mut s) { return }
+        }
+    }
+}
+priv fn starts_end(d: [u8], at: u64) -> bool { let c = d[at]; c == 'N' || c == '|' || c == 'n' || c == 'd' || c == '/' }
+/// Moves to the next `/` that starts a charstring entry.
+priv fn resync(d: [u8], mut s: Scan) -> bool {
+    let i = s.at
+    let stop = std.num.min(d.len(), i + 65536)
+    while i < stop {
+        if d[i] == '/' && i > 0 && is_space(d[i - 1]) {
+            let t = Scan { at: i }
+            let _ = scan_next(mut t, d)
+            if scan_int(mut t, d) is .Some(_) { s.at = i; return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn t1_name(d: [u8], t: Type1, gid: u32) -> str {
+    let g = t.chars[gid.to_u64()]
+    if gid == 0 && g.name_len == 0 { return ".notdef" }
+    std.text.from_utf8_lossy(cut(d, g.name.to_u64(), g.name_len.to_u64()))
+}
+priv fn t1_gid_by_name(d: [u8], t: Type1, name: [u8]) -> Option<u32> {
+    for i in 0..t.chars.len() {
+        let g = t.chars[i]
+        if g.name_len.to_u64() == name.len() && std.bytes.eq(cut(d, g.name.to_u64(), g.name_len.to_u64()), name) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+priv fn t1_gid_by_code(d: [u8], t: Type1, code: u32) -> Option<u32> {
+    if code > 255 { return .None }
+    if t.standard {
+        let i = encoding_index(.Standard, code.to_u8())
+        return if i == NO_NAME { .None } else { t1_gid_by_name(d, t, name_str(i)) }
+    }
+    let (a, n) = t.encoding[code.to_u64()]
+    if n == 0 { return .None }
+    let name = cut(d, a.to_u64(), n.to_u64())
+    if std.bytes.eq(name, b".notdef") { return .None }
+    t1_gid_by_name(d, t, name)
+}

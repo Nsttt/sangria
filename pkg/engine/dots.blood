@@ -102,6 +102,12 @@ fn dots_mask(book: Book, q: Dots, box: geo.IRect, mut bits: Vec<u64>, mut out: r
 fn Ctx.dot_run(mut c: Ctx, f: Frame, tape: u32, from: u64, n: u64, v: [f64]) -> bool {
     let s = f.s
     let k = s.ctm
+    // A segment of no length at all paints nothing without round caps (ISO 32000-1, 8.5.3.2).
+    if !(s.cap is .Round) && f.path.is_empty() {
+        let i: u64 = 0
+        while i < v.len() && v[i] == v[i + 2] && v[i + 1] == v[i + 3] { i += 4 }
+        if i >= v.len() { return true }
+    }
     if n < 32 || !(s.cap is .Round) || s.dash != NONE || s.line_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE { return false }
     if !(s.line.pattern is .Null) || !f.path.is_empty() || c.hidden > 0 { return false }
     let size = std.f64.max(std.f64.abs(k.a) + std.f64.abs(k.c), 1.0e-300)
@@ -121,5 +127,130 @@ fn Ctx.dot_run(mut c: Ctx, f: Frame, tape: u32, from: u64, n: u64, v: [f64]) -> 
     }
     c.book.dots.push(move q)
     c.push(Item { op: .Dots, clip: s.clip, rgb: s.line.rgb, box: box.meet(s.clip_box), shape: (c.book.dots.len() - 1).to_u32() })
+    true
+}
+
+/// A run of small straight polygons filled one by one: the same union, sampled at the same 64 points.
+struct Polygons {
+    tape: u32,
+    m: geo.Mat,
+    /// Every `BLOCK` polygons: pixel box, first number, first size, how many.
+    blocks: Vec<PolyBlock>,
+}
+@derive(Copy) struct PolyBlock { box: geo.IRect, from: u64, size: u64, n: u64 }
+
+@overflow(wrap)
+fn polygons_mask(book: Book, q: Polygons, box: geo.IRect, mut bits: Vec<u64>, mut out: rast.Mask) {
+    let w = box.w().to_u64()
+    let h = box.h().to_u64()
+    bits.clear()
+    for _ in 0..w * h { bits.push(0) }
+    let v = book.tapes[q.tape.to_u64()].nums.view_of()
+    let sizes = book.tapes[q.tape.to_u64()].sizes.view_of()
+    let wi = (w * 8).to_i64()
+    let hi = (h * 8).to_i64()
+    let ox = box.x0.to_f64()
+    let oy = box.y0.to_f64()
+    let xs: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ys: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for b in q.blocks {
+        if b.box.meet(box).is_empty() { continue }
+        let i = b.from
+        for s in b.size..b.size + b.n {
+            let n = sizes[s].to_u64()
+            let lo = 1.0e30
+            let hi_ = -1.0e30
+            for k in 0..n {
+                let (px, py) = q.m.apply(v[i + k * 2], v[i + k * 2 + 1])
+                xs[k] = (px - ox) * 8.0 - 0.5
+                ys[k] = (py - oy) * 8.0 - 0.5
+                lo = std.f64.min(lo, ys[k])
+                hi_ = std.f64.max(hi_, ys[k])
+            }
+            i += n * 2
+            let y = std.num.max(0, std.f64.ceil(lo).to_i64())
+            let y1 = std.num.min(hi - 1, std.f64.floor(hi_).to_i64())
+            while y <= y1 {
+                let yf = y.to_f64()
+                // Crossings with their direction, sorted as they come: there are two in nearly every polygon.
+                let cx: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                let cd: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                let c: u64 = 0
+                let p = n - 1
+                for k in 0..n {
+                    if (ys[p] <= yf) != (ys[k] <= yf) {
+                        let x = xs[p] + (yf - ys[p]) / (ys[k] - ys[p]) * (xs[k] - xs[p])
+                        let j = c
+                        while j > 0 && cx[j - 1] > x { cx[j] = cx[j - 1]; cd[j] = cd[j - 1]; j -= 1 }
+                        cx[j] = x
+                        cd[j] = if ys[k] > ys[p] { 1 } else { -1 }
+                        c += 1
+                    }
+                    p = k
+                }
+                let wind: i32 = 0
+                let row = (y >> 3).to_u64() * w
+                let shift = ((y & 7) * 8).to_u32()
+                for k in 0..c {
+                    wind += cd[k]
+                    if wind == 0 || k + 1 >= c { continue }
+                    let x0 = std.num.max(0, std.f64.ceil(cx[k]).to_i64())
+                    let x1 = std.num.min(wi - 1, std.f64.ceil(cx[k + 1]).to_i64() - 1)
+                    while x0 <= x1 {
+                        let g = x0 >> 3
+                        let last = std.num.min(x1, g * 8 + 7)
+                        let ones = if last - x0 == 7 { 255u64 } else { ((1u64 << (last - x0 + 1).to_u32()) - 1) << (x0 & 7).to_u32() }
+                        bits[row + g.to_u64()] |= ones << shift
+                        x0 = last + 1
+                    }
+                }
+                y += 1
+            }
+        }
+    }
+    out.box = box
+    out.data.clear()
+    out.data.reserve(w * h)
+    for b in bits { out.data.push(((b.popcount().to_u32() * 255 + 32) >> 6).to_u8()) }
+}
+
+/// Polygons bigger than this go through the exact rasterizer.
+const SMALL: f64 = 6.0
+
+/// Takes a run of polygons for the sample masks; false to fill them one by one.
+fn Ctx.polygon_run(mut c: Ctx, f: Frame, t: Tape, tape: u32, from: u64, n: u64, size: u64) -> bool {
+    let s = f.s
+    if n < 32 || s.fill_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || !(s.fill.pattern is .Null) || !f.path.is_empty() || c.hidden > 0 { return false }
+    if s.fill.none { return true }
+    let q = Polygons { tape: tape, m: s.ctm, blocks: [] }
+    let all = geo.IRect {}
+    let i = from
+    let k = size
+    let left = n
+    while left > 0 {
+        let take = std.num.min(left, BLOCK)
+        let b = PolyBlock { box: geo.IRect {}, from: i, size: k, n: take }
+        let r = geo.Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
+        for _ in 0..take {
+            let x0 = 1.0e30
+            let y0 = 1.0e30
+            let x1 = -1.0e30
+            let y1 = -1.0e30
+            for _ in 0..t.sizes[k].to_u64() {
+                let (x, y) = s.ctm.apply(t.nums[i], t.nums[i + 1])
+                x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y)
+                i += 2
+            }
+            k += 1
+            if !(x1 - x0 <= SMALL) || !(y1 - y0 <= SMALL) { return false }
+            r = geo.Rect { x0: std.f64.min(r.x0, x0), y0: std.f64.min(r.y0, y0), x1: std.f64.max(r.x1, x1), y1: std.f64.max(r.y1, y1) }
+        }
+        b.box = r.cover()
+        all = if all.is_empty() { b.box } else { join_box(all, b.box) }
+        q.blocks.push(b)
+        left -= take
+    }
+    c.book.polygons.push(move q)
+    c.push(Item { op: .Polygons, clip: s.clip, rgb: s.fill.rgb, box: all.meet(s.clip_box), shape: (c.book.polygons.len() - 1).to_u32() })
     true
 }

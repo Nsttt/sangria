@@ -161,7 +161,7 @@ fn soft_mask(book: Book, id: u32, box: geo.IRect, mut w: Worker) -> u64 {
                 i += 4
             }
         }
-        replay(book, sm.scene, mut layer, mut w)
+        replay(book, sm.scene, [], mut layer, mut w)
         for y in inner.y0..inner.y1 {
             let s = row_at(inner, inner.x0, y) * 4
             let d = row_at(box, inner.x0, y)
@@ -200,24 +200,32 @@ fn solid_mask(box: geo.IRect, mut m: rast.Mask) {
     m.data.resize_u8(area4(box) / 4, 255)
 }
 
-pub fn replay(book: Book, scene: u32, mut root: Layer, mut w: Worker) {
+/// Replays a scene, or just the items listed in `order` (ascending) when it is not empty.
+pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Worker) {
     let stack: Vec<ClipEntry> = []
     let layers: Vec<Layer> = []
     let band = root.box
     layers.push(std.mem.replace(mut root, Layer { box: band, px: [], base: [], alone: [], knockout: false }))
     // Soft masks are cached for one band box; a nested scene has its own.
     let saved = std.mem.take(mut w.smasks)
-    let n = book.scenes[scene.to_u64()].items.len()
-    let i: u64 = 0
-    while i < n {
+    let some = order.len() > 0
+    let n = if some { order.len() } else { book.scenes[scene.to_u64()].items.len() }
+    let at: u64 = 0
+    // Items before this one are inside a group that this band does not reach.
+    let skip: u64 = 0
+    while at < n {
+        let i = if some { order[at].to_u64() } else { at }
+        at += 1
+        if i < skip { if !some { at = skip }; continue }
         let it = book.scenes[scene.to_u64()].items[i]
         let top = layers.len() - 1
         let box = it.box.meet(layers[top].box)
         match it.op {
             .Skip => {},
-            .Fill | .Shade | .Image | .Dots => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+            .Fill | .Shade | .Image | .Dots | .Polygons => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
                 let m = std.mem.replace(mut w.mask, rast.Mask.new())
                 if it.op is .Dots { dots_mask(book, book.dots[it.shape.to_u64()], box, mut w.bits, mut m) }
+                else if it.op is .Polygons { polygons_mask(book, book.polygons[it.shape.to_u64()], box, mut w.bits, mut m) }
                 else if it.shape != NONE {
                     rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
                 } else { solid_mask(box, mut m) }
@@ -228,7 +236,7 @@ pub fn replay(book: Book, scene: u32, mut root: Layer, mut w: Worker) {
                 w.mask = move m
             },
             .Push => {
-                if box.is_empty() { i = it.mate.to_u64() + 1; continue }
+                if box.is_empty() { skip = it.mate.to_u64() + 1; continue }
                 let l = Layer.clear(box)
                 l.knockout = it.knockout
                 if !it.isolated {
@@ -274,7 +282,6 @@ pub fn replay(book: Book, scene: u32, mut root: Layer, mut w: Worker) {
                 }
             },
         }
-        i += 1
     }
     w.smasks = move saved
     layers.truncate(1)
@@ -284,15 +291,35 @@ pub fn replay(book: Book, scene: u32, mut root: Layer, mut w: Worker) {
 /// Rows per band: small enough for the tile to stay in L2.
 const BAND: u64 = 16
 
+/// For scenes with many items, which ones each band has to look at.
+fn bin(items: [Item], h: u32) -> Vec<Vec<u32>> {
+    if items.len() < 512 { return [] }
+    let bands = (h.to_u64() + BAND - 1) / BAND
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..bands { out.push([]) }
+    let i: u32 = 0
+    for it in items {
+        if !(it.op is .Skip) && !it.box.is_empty() {
+            let a = std.num.max(0, it.box.y0).to_u64() / BAND
+            let b = std.num.min(h.to_i32(), it.box.y1)
+            if b > 0 { let e = std.num.min((b.to_u64() + BAND - 1) / BAND, bands); for k in a..e { out[k].push(i) } }
+        }
+        i += 1
+    }
+    out
+}
+
 /// Whole page over white, as RGB bytes.
 pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.tasks.Tasks } {
     let out: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 3)
+    let bins = bin(book.scenes[scene.to_u64()].items, h)
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w.to_u64() * 3 * BAND) { k, mut rows =>
         let y0 = (k * BAND).to_i32()
         let box = geo.IRect { x0: 0, y0: y0, x1: w.to_i32(), y1: y0 + (rows.len() / (w.to_u64() * 3)).to_i32() }
         let layer = Layer { box: box, px: Vec.filled(area4(box), 1.0f32), base: [], alone: [], knockout: false }
         let wk = Worker.new()
-        replay(book, scene, mut layer, mut wk)
+        // An empty list would mean every item.
+        if bins.is_empty() { replay(book, scene, [], mut layer, mut wk) } else if !bins[k].is_empty() { replay(book, scene, bins[k], mut layer, mut wk) }
         row_rgb8(layer.px, mut rows)
     }
     out
@@ -302,6 +329,6 @@ pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.
 pub fn rasterize_rgba(book: Book, scene: u32, w: u32, h: u32) -> Vec<f32> {
     let layer = Layer.clear(geo.IRect { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() })
     let wk = Worker.new()
-    replay(book, scene, mut layer, mut wk)
+    replay(book, scene, [], mut layer, mut wk)
     std.mem.take(mut layer.px)
 }

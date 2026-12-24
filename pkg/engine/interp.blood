@@ -802,6 +802,7 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
     let k: u64 = 0
     let slow: u64 = 0
     let run: u64 = 0
+    let size: u64 = 0
     let v = t.nums.view_of()
     for op in t.ops {
         if op == T_LINE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; if f.path.is_empty() { f.start = [x, y]; f.path.move_to(x, y) } else { f.path.line_to(x, y) } }
@@ -822,10 +823,30 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
         }
         else if op == T_STROKE || op == T_FILL { c.exec(mut d, res, src, mut f, if op == T_FILL { .Fill } else { .Stroke }, 0, depth); if !c.tick() { return false } }
         else if op == T_SEGMENTS {
-            let n = t.runs[run]
+            let (_, w) = t.runs[run]
+            let n = w / 4
             run += 1
             if !c.dot_run(f, id, k, n, v[k..k + n * 4]) { c.segments(mut d, res, mut f, v[k..k + n * 4], depth) }
             k += n * 4
+            if !c.tick() { return false }
+        }
+        else if op == T_POLYGONS {
+            let (n, w) = t.runs[run]
+            run += 1
+            if !c.polygon_run(f, t, id, k, n, size) {
+                let i = k
+                for z in size..size + n {
+                    let e = i + t.sizes[z].to_u64() * 2
+                    f.path.move_to(v[i], v[i + 1])
+                    i += 2
+                    while i < e { f.path.line_to(v[i], v[i + 1]); i += 2 }
+                    f.path.close()
+                    c.exec(mut d, res, src, mut f, .Fill, 0, depth)
+                    if !c.tick() { return false }
+                }
+            }
+            size += n
+            k += w
             if !c.tick() { return false }
         }
         else {

@@ -1,0 +1,82 @@
+namespace font
+
+test "Identity reads two bytes" {
+    let .Some(m) = CMap.named("Identity-H") else { assert false; return }
+    assert m.next(b"\x12\x34\x56", 0) == (0x1234, 2, 0x1234)
+    // a lone last byte still moves on
+    assert m.next(b"\x12\x34\x56", 2).1 == 1
+    assert m.next(b"", 0).1 == 1
+    assert !m.vertical
+    let .Some(v) = CMap.named("Identity-V") else { assert false; return }
+    assert v.vertical
+}
+
+test "predefined CMaps mix code lengths" {
+    let .Some(m) = CMap.named("90ms-RKSJ-H") else { assert false; return }
+    let s = b"A\x88\x9f\xb1"
+    assert m.next(s, 0) == (0x41, 1, 264)
+    assert m.next(s, 1) == (0x889F, 2, 1125)
+    assert m.next(s, 3) == (0xB1, 1, 343)
+    let .Some(u) = CMap.named("UniJIS-UTF16-H") else { assert false; return }
+    assert u.next(b"\x4e\x9c", 0) == (0x4E9C, 2, 1125)
+    // a surrogate pair is one code of four bytes
+    assert u.next(b"\xd8\x40\xdc\x0b", 0).1 == 4
+    assert CMap.named("NoSuchCMap") is .None
+}
+
+test "every CMap of ISO 32000 table 118 is here, and the vertical ones say so" {
+    for n in ["GB-EUC-H", "GB-EUC-V", "GBpc-EUC-H", "GBpc-EUC-V", "GBK-EUC-H", "GBK-EUC-V", "GBKp-EUC-H", "GBKp-EUC-V", "GBK2K-H", "GBK2K-V", "UniGB-UCS2-H", "UniGB-UCS2-V",
+            "UniGB-UTF16-H", "UniGB-UTF16-V", "B5pc-H", "B5pc-V", "HKscs-B5-H", "HKscs-B5-V", "ETen-B5-H", "ETen-B5-V", "ETenms-B5-H", "ETenms-B5-V", "CNS-EUC-H", "CNS-EUC-V",
+            "UniCNS-UCS2-H", "UniCNS-UCS2-V", "UniCNS-UTF16-H", "UniCNS-UTF16-V", "83pv-RKSJ-H", "90ms-RKSJ-H", "90ms-RKSJ-V", "90msp-RKSJ-H", "90msp-RKSJ-V", "90pv-RKSJ-H",
+            "Add-RKSJ-H", "Add-RKSJ-V", "EUC-H", "EUC-V", "Ext-RKSJ-H", "Ext-RKSJ-V", "H", "V", "UniJIS-UCS2-H", "UniJIS-UCS2-V", "UniJIS-UCS2-HW-H", "UniJIS-UCS2-HW-V",
+            "UniJIS-UTF16-H", "UniJIS-UTF16-V", "KSC-EUC-H", "KSC-EUC-V", "KSCms-UHC-H", "KSCms-UHC-V", "KSCms-UHC-HW-H", "KSCms-UHC-HW-V", "KSCpc-EUC-H", "UniKS-UCS2-H",
+            "UniKS-UCS2-V", "UniKS-UTF16-H", "UniKS-UTF16-V", "Identity-H", "Identity-V"] {
+        let .Some(m) = CMap.named(n) else { assert n == "missing"; continue }
+        assert m.vertical == n.ends_with("V")
+        assert m.ranges.len() > 0 && m.spaces.len() > 0
+    }
+}
+
+test "CIDs map to Unicode" {
+    assert cid_to_unicode("Japan1", 1125) == .Some(0x4E9C)
+    assert cid_to_unicode("Japan1", 34) == .Some(0x41)
+    assert cid_to_unicode("GB1", 34) == .Some(0x41)
+    assert cid_to_unicode("Korea1", 34) == .Some(0x41)
+    assert cid_to_unicode("CNS1", 34) == .Some(0x41)
+    assert cid_to_unicode("Japan1", 0) is .None
+    assert cid_to_unicode("Japan1", 4000000000) is .None
+    assert cid_to_unicode("Identity", 5) is .None
+}
+
+test "embedded CMaps: ranges, single codes, notdef and overlaps" {
+    let m = CMap.parse(b"/WMode 1 def 2 begincodespacerange <00> <7f> <8000> <ffff> endcodespacerange\n2 begincidrange <20><7e> 100 <8000> <80ff> 1000 endcidrange 2 begincidchar <41> 7 <8001>9 endcidchar 1 beginnotdefrange <00> <1f> 1 endnotdefrange", .None)
+    assert m.vertical
+    assert m.next(b"@", 0) == (0x40, 1, 132)
+    assert m.next(b"A", 0) == (0x41, 1, 7)
+    assert m.next(b"B", 0) == (0x42, 1, 134)
+    assert m.next(b"\x80\x00", 0) == (0x8000, 2, 1000)
+    assert m.next(b"\x80\x01", 0) == (0x8001, 2, 9)
+    assert m.next(b"\x80\x02", 0) == (0x8002, 2, 1002)
+    assert m.next(b"\x05", 0) == (5, 1, 1)
+    assert m.next(b"\x1f", 0) == (0x1F, 1, 1)
+    assert m.next(b"\x7f", 0) == (0x7F, 1, 0)
+}
+
+test "usecmap builds on a named map or on the one given" {
+    let m = CMap.parse(b"/UniJIS-UCS2-H usecmap 1 begincidchar <4e9c> 5 endcidchar", .None)
+    assert m.next(b"\x4e\x9c", 0).2 == 5
+    assert m.next(b"\x4e\x00", 0).2 == 1200
+    let own = CMap.parse(b"1 begincodespacerange <00> <ff> endcodespacerange 1 begincidrange <00> <ff> 10 endcidrange", .None)
+    let k = CMap.parse(b"/Other usecmap 1 begincidrange <10> <11> 900 endcidrange", .Some(own))
+    assert k.next(b"\x0f", 0).2 == 25
+    assert k.next(b"\x10", 0).2 == 900
+    assert k.next(b"\x11", 0).2 == 901
+    assert k.next(b"\x12", 0).2 == 28
+}
+
+test "damaged CMaps still move forward" {
+    for d in ["", "begincidrange <", "begincidrange <00> <ff>", "begincidrange <ff> <00> 3 endcidrange", "begincodespacerange <zz> <00>", "1 begincidrange <0000000000> <ff> 1", "((((", "<<<<"] {
+        let m = CMap.parse(d, .None)
+        assert m.next(b"abc", 0).1 >= 1
+    }
+}

@@ -1,0 +1,135 @@
+/// Glyph names: the Adobe Glyph List both ways, the encodings and the metrics of the standard fonts.
+namespace font
+
+@derive(Copy, Eq) pub enum Encoding { Standard, WinAnsi, MacRoman, MacExpert, Symbol, ZapfDingbats, PdfDoc }
+
+const NO_NAME: u32 = 65535
+
+priv fn name_str(i: u32) -> str {
+    if i.to_u64() >= NAME_COUNT { return "" }
+    NAMES[le16(NAME_OFF, i.to_u64()).to_u64()..le16(NAME_OFF, i.to_u64() + 1).to_u64()]
+}
+/// Index of `name` in the table of known names, or NO_NAME.
+priv fn name_index(name: [u8]) -> u32 {
+    let all: [u8] = NAMES
+    let lo: u64 = 0
+    let hi: u64 = NAME_COUNT
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(all[le16(NAME_OFF, mid).to_u64()..le16(NAME_OFF, mid + 1).to_u64()], name) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return mid.to_u32() }
+        }
+    }
+    NO_NAME
+}
+
+priv fn encoding_slot(e: Encoding) -> u64 {
+    match e { .Standard => 0, .WinAnsi => 1, .MacRoman => 2, .MacExpert => 3, .Symbol => 4, .ZapfDingbats => 5, .PdfDoc => 6 }
+}
+@inline priv fn encoding_index(e: Encoding, code: u8) -> u32 { le16(ENCODINGS, encoding_slot(e) * 256 + code.to_u64()) }
+
+/// Glyph name for `code`, or "" when the encoding leaves it empty.
+pub fn encoding_name(e: Encoding, code: u8) -> str { name_str(encoding_index(e, code)) }
+
+/// Unicode for a glyph name (AGL, uniXXXX, uXXXXX, suffixes after '.').
+pub fn name_to_unicode(name: str) -> Option<u32> { bytes_to_unicode(name) }
+
+priv fn bytes_to_unicode(name: [u8]) -> Option<u32> {
+    let end: u64 = 0
+    while end < name.len() && name[end] != '.' { end += 1 }
+    if end == 0 { return .None }
+    let i = name_index(name)
+    if i != NO_NAME && le16(NAME_UNI, i.to_u64()) != 0 { return .Some(le16(NAME_UNI, i.to_u64())) }
+    let base = name[0..end]
+    if end < name.len() {
+        let k = name_index(base)
+        if k != NO_NAME && le16(NAME_UNI, k.to_u64()) != 0 { return .Some(le16(NAME_UNI, k.to_u64())) }
+    }
+    if end >= 3 && end <= 5 && base[0] == 'f' && base[1] == '_' {
+        // the ligatures that have a code of their own
+        if std.bytes.eq(base, b"f_i") { return .Some(0xFB01) }
+        if std.bytes.eq(base, b"f_l") { return .Some(0xFB02) }
+        if std.bytes.eq(base, b"f_f") { return .Some(0xFB00) }
+        if std.bytes.eq(base, b"f_f_i") { return .Some(0xFB03) }
+        if std.bytes.eq(base, b"f_f_l") { return .Some(0xFB04) }
+    }
+    if end >= 7 && base[0] == 'u' && base[1] == 'n' && base[2] == 'i' { return hex_unicode(base[3..7]) }
+    if end >= 5 && end <= 7 && base[0] == 'u' { return hex_unicode(base[1..end]) }
+    .None
+}
+priv fn hex_unicode(d: [u8]) -> Option<u32> {
+    let v: u32 = 0
+    for c in d {
+        let h = hex(c)
+        if h == 255 { return .None }
+        v = (v << 4) | h.to_u32()
+    }
+    if v == 0 || v > 0x10FFFF { .None } else { .Some(v) }
+}
+
+/// First position in UNI_ORDER whose value is at least `u`.
+priv fn unicode_slot(u: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = UNI_COUNT
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if le16(NAME_UNI, le16(UNI_ORDER, mid).to_u64()) < u { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+/// The `k`-th name of a Unicode value, or NO_NAME.
+priv fn unicode_name_at(u: u32, k: u64) -> u32 {
+    let at = unicode_slot(u) + k
+    if at >= UNI_COUNT || u == 0 || u > 65535 { return NO_NAME }
+    let i = le16(UNI_ORDER, at)
+    if le16(NAME_UNI, i.to_u64()) == u { i } else { NO_NAME }
+}
+/// The usual glyph name of a Unicode value, `uniXXXX` when the glyph list has none.
+pub fn unicode_to_name(u: u32) -> str {
+    let i = unicode_name_at(u, 0)
+    if i != NO_NAME { return name_str(i) }
+    let b = std.bytes.Bytes.new()
+    if u < 65536 { b.push_str("uni"); push_hex(mut b, u, 4) } else { b.push_str("u"); push_hex(mut b, u, 5) }
+    b.to_str() ?? ""
+}
+priv fn push_hex(mut b: std.bytes.Bytes, v: u32, digits: u32) {
+    let k = digits
+    if v >= 0x100000 { k = 6 }
+    while k > 0 {
+        k -= 1
+        let h = ((v >> (k * 4)) & 15).to_u8()
+        b.push_byte(if h < 10 { h + '0' } else { h - 10 + 'A' })
+    }
+}
+
+/// Code of `name` index `i` in an encoding, or 256.
+priv fn encoding_code(e: Encoding, i: u32) -> u32 {
+    let base = encoding_slot(e) * 256
+    for c in 0..256u64 { if le16(ENCODINGS, base + c) == i { return c.to_u32() } }
+    256
+}
+
+/// Width (1/1000 em) of a standard-14 glyph by name, or `.None` when `base_font` is not one of them.
+pub fn standard_width(base_font: str, glyph: str) -> Option<f64> {
+    let .Some(s) = standard_font(base_font) else { return .None }
+    let slot: u64 = match s.family {
+        .Fixed => { return .Some(600.0) }
+        .Sans => if s.bold { 1 } else { 0 },
+        .Serif => 2 + (if s.bold { 1 } else { 0 }) + (if s.italic { 2 } else { 0 }),
+        .Symbol => 6,
+        .Dingbats => 7,
+    }
+    let i = name_index(glyph)
+    if i == NO_NAME { return .None }
+    let lo = le16(WIDTH_AT, slot).to_u64()
+    let hi = le16(WIDTH_AT, slot + 1).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = le16(WIDTHS, mid * 2)
+        if k == i { return .Some(le16(WIDTHS, mid * 2 + 1).to_f64()) }
+        if k < i { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}

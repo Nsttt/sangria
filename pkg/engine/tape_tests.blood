@@ -1,13 +1,34 @@
 namespace engine
 
-// A chunk boundary inside `m l S` leaves three operators instead of a run: both count as one stroke.
+/// Everything a tape says in one canonical form: a chunk boundary inside `m l S` or before `re f` leaves plain operators where
+/// the serial tape has a run, and both have to mean the same.
 fn total(v: Vec<Tape>) -> (u64, f64, u64, u64) {
     let n: u64 = 0
     let sum = 0.0
     let slow: u64 = 0
-    let segs: u64 = 0
-    for t in v { n += t.nums.len(); for x in t.nums { sum += x }; slow += t.slow.len(); for r in t.runs { segs += r }; for o in t.ops { if o == T_STROKE { segs += 1 } } }
-    (n, sum, slow, segs)
+    let paints: u64 = 0
+    for t in v {
+        let k: u64 = 0
+        let r: u64 = 0
+        slow += t.slow.len()
+        for o in t.ops {
+            if o == T_SLOW { continue }
+            if o == T_STROKE || o == T_FILL { paints += 1; continue }
+            if o == T_RECT {
+                let (x, y, w, h) = (t.nums[k], t.nums[k + 1], t.nums[k + 2], t.nums[k + 3])
+                k += 4
+                n += 8
+                for q in [x, y, x + w, y, x + w, y + h, x, y + h] { sum += q }
+                continue
+            }
+            let c: u64 = if o == T_SEGMENTS || o == T_POLYGONS { r += 1; paints += t.runs[r - 1].0; t.runs[r - 1].1 } else { [2u64, 2, 6, 4, 4, 0][o.to_u64()] }
+            for i in k..k + c { sum += t.nums[i] }
+            n += c
+            k += c
+        }
+        assert k == t.nums.len()
+    }
+    (n, sum, slow, paints)
 }
 
 test "a tape keeps operands, slow operators and stroke runs" {
@@ -15,7 +36,7 @@ test "a tape keeps operands, slow operators and stroke runs" {
     provide { std.tasks.PoolTasks } {
         let v = tapes(s, 1000)
         assert v.len() == 1
-        assert v[0].runs[0] == 2
+        assert v[0].runs[0].0 == 2 && v[0].runs[0].1 == 8
         assert v[0].nums.len() == 8 + 4 + 4
         assert v[0].slow.len() == 4
     }
@@ -37,7 +58,7 @@ test "chunked tapes equal the serial one wherever the boundaries fall, strings a
                     3 => { s.push_u64(roll(mut x, 1000)); s.push_str(" 7.25 m 8 -9 l S\n") },
                     4 => { s.push_u64(roll(mut x, 1000)); s.push_str(" .5 +3 -4.0 re f\n") },
                     5 => s.push_str("[1 (S m) 2] TJ "),
-                    6 => s.push_str("1 2 3 4 5 6 c h "),
+                    6 => s.push_str("1 2 3 4 5 6 c h 1 1 m 2 1 l 2 2 l h f 5 5 m 6 5 l 6 6 l f "),
                     _ => s.push_str("<41 42> Tj q 1 0 0 1 5 5 cm Q "),
                 }
             }

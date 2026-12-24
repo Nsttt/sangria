@@ -4,7 +4,7 @@ namespace engine
 pub const NONE: u32 = 4294967295
 
 @derive(Copy, Eq)
-pub enum Op { Fill, Shade, Image, Dots, Push, Pop, Skip }
+pub enum Op { Fill, Shade, Image, Dots, Polygons, Push, Pop, Skip }
 
 @derive(Copy, Eq)
 pub enum Blend { Normal, Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, Hard, Soft, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
@@ -85,8 +85,9 @@ pub struct Book {
     pub smasks: Vec<SoftMask>,
     pub tapes: Vec<Tape>,
     pub dots: Vec<Dots>,
+    pub polygons: Vec<Polygons>,
 }
-pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dots: [] } }
+pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dots: [], polygons: [] } }
 
 /// Works out which clip masks can be updated in place: walking a chain of clips then costs one mask, not one per node.
 pub fn Book.plan_clips(mut b: Book, scene: u64) {

@@ -1,0 +1,380 @@
+namespace font
+
+priv fn be16(mut b: std.bytes.Bytes, v: i64) { b.push_u16_be(v.to_u16()) }
+
+/// An sfnt with the given tables.
+priv fn sfnt_of(tables: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x00010000)
+    be16(mut b, tables.len().to_i64())
+    for _ in 0..3u32 { be16(mut b, 0) }
+    let at = 12 + tables.len() * 16
+    for i in 0..tables.len() {
+        b.push_str(tables[i].0)
+        b.push_u32_be(0)
+        b.push_u32_be(at.to_u32())
+        b.push_u32_be(tables[i].1.len().to_u32())
+        at += tables[i].1.len()
+    }
+    for i in 0..tables.len() { b.push_bytes(tables[i].1) }
+    b.into_vec()
+}
+
+/// Glyphs: 0 empty, 1 a square of 1000 units, 2 a circle of off-curve points, 3 glyph 1 at half size and moved,
+/// 4 glyphs 1 and 1 joined by points, 5 itself.
+priv fn glyphs_of() -> (Vec<u8>, Vec<u8>) {
+    let g = std.bytes.Bytes.new()
+    let l = std.bytes.Bytes.new()
+    l.push_u32_be(0)
+    l.push_u32_be(0)
+    for v in [1i64, 0, 0, 1000, 1000, 3, 0] { be16(mut g, v) }
+    // on-curve points with long coordinates: (0,0) (0,1000) (1000,1000) (1000,0)
+    g.push_bytes(b"\x01\x01\x01\x01")
+    for v in [0i64, 0, 1000, 0, 0, 1000, 0, -1000] { be16(mut g, v) }
+    l.push_u32_be(g.len().to_u32())
+    for v in [1i64, 0, 0, 1000, 1000, 3, 0] { be16(mut g, v) }
+    // the same corners off the curve, with one repeated flag
+    g.push_bytes(b"\x08\x03")
+    for v in [0i64, 0, 1000, 0, 0, 1000, 0, -1000] { be16(mut g, v) }
+    l.push_u32_be(g.len().to_u32())
+    for v in [-1i64, 0, 0, 0, 0, 0x000B, 1, 100, 200, 0x2000] { be16(mut g, v) }
+    l.push_u32_be(g.len().to_u32())
+    // point 2 of what is there (1000,1000) meets point 0 of the second one
+    for v in [-1i64, 0, 0, 0, 0, 0x0022, 1, 0, 0x0000, 1, 0x0200] { be16(mut g, v) }
+    l.push_u32_be(g.len().to_u32())
+    for v in [-1i64, 0, 0, 0, 0, 0x0022, 5, 0, 0x0022, 5, 0, 0x0002, 5, 0] { be16(mut g, v) }
+    l.push_u32_be(g.len().to_u32())
+    (g.into_vec(), l.into_vec())
+}
+
+priv fn head_of() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..27u32 { be16(mut b, if i == 9 { 1000 } else if i == 25 { 1 } else { 0 }) }
+    b.into_vec()
+}
+priv fn small_font(cmap: Vec<u8>) -> Vec<u8> {
+    let (g, l) = glyphs_of()
+    let maxp: Vec<u8> = b"\x00\x01\x00\x00\x00\x06"
+    let hhea = std.bytes.Bytes.zeroed(34)
+    be16(mut hhea, 2)
+    let hmtx = std.bytes.Bytes.new()
+    // glyph 2 gets a bearing of 50 units while its outline starts at 0
+    for v in [500i64, 0, 1100, 0, 50, 0, 0, 0] { be16(mut hmtx, v) }
+    let post = std.bytes.Bytes.new()
+    post.push_u32_be(0x00020000)
+    for _ in 0..14u32 { be16(mut post, 0) }
+    for v in [6i64, 0, 36, 258, 259, 3, 0] { be16(mut post, v) }
+    post.push_bytes(b"\x06square\x04disc")
+    sfnt_of([("cmap", cmap.clone()), ("glyf", g), ("head", head_of()), ("hhea", hhea.into_vec()), ("hmtx", hmtx.into_vec()), ("loca", l), ("maxp", maxp), ("post", post.into_vec())])
+}
+priv fn box(f: Face, g: u32) -> geo.Rect {
+    let p = geo.Path.new()
+    f.outline(g, mut p)
+    p.bounds(geo.Mat.scale(1000.0, 1000.0)) ?? geo.Rect {}
+}
+priv fn near(a: geo.Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    std.f64.abs(a.x0 - x0) < 0.01 && std.f64.abs(a.y0 - y0) < 0.01 && std.f64.abs(a.x1 - x1) < 0.01 && std.f64.abs(a.y1 - y1) < 0.01
+}
+
+test "TrueType outlines: simple, off-curve, scaled, joined by points and endless" {
+    let f = Face.parse(small_font([]))?
+    assert f.kind == .TrueType && f.glyphs == 6
+    let p = geo.Path.new()
+    f.outline(0, mut p)
+    assert p.is_empty()
+    f.outline(1, mut p)
+    assert p.ops.len() == 5 && p.ops[0] == geo.MOVE && p.ops[4] == geo.CLOSE
+    assert near(box(f, 1), 0.0, 0.0, 1000.0, 1000.0)
+    p.clear()
+    f.outline(2, mut p)
+    // starts half way between the first two points; four curves
+    assert p.ops.len() == 6 && p.ops[1] == geo.CUBIC
+    assert near(geo.Rect { x0: p.pts[0] * 1000.0, y0: p.pts[1] * 1000.0, x1: 0.0, y1: 0.0 }, 50.0, 500.0, 0.0, 0.0)
+    assert near(box(f, 3), 100.0, 200.0, 600.0, 700.0)
+    assert near(box(f, 4), 0.0, 0.0, 2000.0, 2000.0)
+    p.clear()
+    f.outline(5, mut p)
+    assert p.is_empty()
+    assert f.advance(1) == .Some(1.1)
+    assert f.advance(4) == .Some(1.1)
+    assert f.advance(99) is .None
+    assert f.gid_by_name("A") == .Some(1)
+    assert f.gid_by_name("square") == .Some(2)
+    assert f.gid_by_name("disc") == .Some(3)
+    assert f.gid_by_name("other") is .None
+    assert f.glyph_name(3) == "disc"
+    // no cmap: the code is the glyph
+    assert f.gid_by_code(3) == .Some(3)
+}
+
+/// A `cmap` with one subtable.
+priv fn cmap_of(platform: i64, encoding: i64, sub: Vec<i64>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [0i64, 1, platform, encoding, 0, 12] { be16(mut b, v) }
+    for v in sub { be16(mut b, v) }
+    b.into_vec()
+}
+priv fn with_cmap(platform: i64, encoding: i64, sub: Vec<i64>) -> Face fails { Error } { Face.parse(small_font(cmap_of(platform, encoding, sub)))? }
+
+test "cmap formats 4, 6, 10, 12, 13 and 2" {
+    let f4 = with_cmap(3, 1, [4, 40, 0, 6, 0, 0, 0, 0x42, 0x51, -1, 0, 0x41, 0x50, -1, -0x40, 0, 1, 0, 4, 0, 3, 4])?
+    assert f4.gid_by_unicode(0x41) == .Some(1) && f4.gid_by_unicode(0x42) == .Some(2)
+    assert f4.gid_by_unicode(0x50) == .Some(3) && f4.gid_by_unicode(0x51) == .Some(4)
+    assert f4.gid_by_unicode(0x43) is .None
+    let f6 = with_cmap(1, 0, [6, 16, 0, 65, 2, 4, 5])?
+    assert f6.gid_by_code(65) == .Some(4) && f6.gid_by_code(66) == .Some(5) && f6.gid_by_code(67) is .None
+    let f10 = with_cmap(3, 10, [10, 0, 0, 24, 0, 0, 1, 0, 0, 2, 3, 4])?
+    assert f10.gid_by_unicode(0x10001) == .Some(4)
+    let f12 = with_cmap(3, 10, [12, 0, 0, 28, 0, 0, 0, 1, 1, 0, 1, 2, 0, 3])?
+    assert f12.gid_by_unicode(0x10002) == .Some(5) && f12.gid_by_unicode(0x10003) is .None
+    let f13 = with_cmap(3, 10, [13, 0, 0, 28, 0, 0, 0, 1, 1, 0, 1, 2, 0, 3])?
+    assert f13.gid_by_unicode(0x10002) == .Some(3)
+    let sub: Vec<i64> = [2, 0, 0]
+    for i in 0..256u32 { sub.push(if i == 0x81 { 8 } else { 0 }) }
+    // sub-header 0: codes 0x41 and 0x42; sub-header 1: 0x8140
+    for v in [0x41i64, 2, 0, 10, 0x40, 1, 1, 6, 1, 2, 3] { sub.push(v) }
+    let f2 = with_cmap(3, 1, sub)?
+    assert f2.gid_by_unicode(0x41) == .Some(1) && f2.gid_by_unicode(0x42) == .Some(2)
+    assert f2.gid_by_unicode(0x8140) == .Some(4) && f2.gid_by_unicode(0x81) is .None
+}
+
+test "symbolic fonts keep their codes at 0xF000" {
+    let f = with_cmap(3, 0, [4, 32, 0, 4, 0, 0, 0, -0xFBF, -1, 0, -0xFBF, -1, 0xFC1, 1, 0, 0])?
+    assert f.symbolic_cmap
+    // code 0x41 is at 0xF041, which holds glyph 2
+    assert f.gid_by_code(0x41) == .Some(2)
+    assert f.simple_gids(SimpleEncoding { base: .Some(.WinAnsi), symbolic: true })[0x41] == 2
+}
+
+test "simple fonts: names first, codes as the last resort" {
+    let f = with_cmap(3, 1, [4, 40, 0, 6, 0, 0, 0, 0x42, 0x51, -1, 0, 0x41, 0x50, -1, -0x40, 0, 1, 0, 4, 0, 3, 4])?
+    let g = f.simple_gids(SimpleEncoding { base: .Some(.WinAnsi), differences: [(1, "A"), (2, "square"), (3, "uni0051"), (4, "g5"), (5, ".notdef")] })
+    assert g.len() == 256
+    assert g[0x41] == 1 && g[1] == 1 && g[2] == 2 && g[3] == 4 && g[4] == 5 && g[5] == 0 && g[0x7A] == 0
+    let s = substitute("Helvetica", 0)?
+    let h = s.face.simple_gids(SimpleEncoding { base: .Some(.WinAnsi), differences: [(65, "Euro")] })
+    assert s.face.glyph_name(h[0xE9]) == "eacute" && s.face.glyph_name(h[65]) == "Euro" && s.face.glyph_name(h[0xA0]) == "space"
+    let own = s.face.simple_gids(SimpleEncoding {})
+    assert s.face.glyph_name(own[0x27]) == "quoteright"
+}
+
+test "no prefix of a font traps" {
+    let whole = small_font(cmap_of(1, 0, [6, 16, 0, 65, 2, 4, 5]))
+    let cff = standard_program(StandardFont { family: .Sans, bold: false, italic: false })
+    for d in [whole, cff] {
+        let n: u64 = 0
+        while n < d.len() {
+            match try Face.parse(std.slice.to_vec(d[0..n])) {
+                .Err(e) => {}
+                .Ok(f) => {
+                    let p = geo.Path.new()
+                    for g in 0..std.num.min(f.glyphs, 12) { f.outline(g, mut p); let _ = f.advance(g); let _ = f.gid_by_name(f.glyph_name(g)) }
+                }
+            }
+            n += if n < 700 { 1 } else { 97 }
+        }
+    }
+    for junk in ["", "abc", "not a font at all, just text"] {
+        let r = try Face.parse(std.bytes.of_str(junk))
+        assert r.is_err()
+    }
+}
+
+/// Encrypts with 4 leading bytes, the way that eexec (55665) and charstrings (4330) want.
+@overflow(wrap) priv fn encrypt(d: [u8], key: u32) -> Vec<u8> {
+    let r = key
+    let out: Vec<u8> = []
+    for i in 0..d.len() + 4 {
+        let v = if i < 4 { 200 } else { d[i - 4] }
+        let c = v.to_u32() ^ (r >> 8)
+        out.push(c.to_u8())
+        r = ((c & 255) + r) * 52845 + 22719
+        r = r & 65535
+    }
+    out
+}
+/// Charstring from numbers (added to 139) and operators (given as 1000 + code).
+priv fn charstring(v: Vec<i64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v {
+        if x >= 2000 { out.push(12); out.push((x - 2000).to_u8()) }
+        else if x >= 1000 { out.push((x - 1000).to_u8()) }
+        else if x >= -107 && x <= 107 { out.push((x + 139).to_u8()) }
+        else if x > 0 { out.push((247 + (x - 108) / 256).to_u8()); out.push(((x - 108) % 256).to_u8()) }
+        else { out.push((251 + (-x - 108) / 256).to_u8()); out.push(((-x - 108) % 256).to_u8()) }
+    }
+    out
+}
+priv fn type1_font(hexa: bool) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_str("dup /Private 8 dict dup begin /RD {string currentfile exch readstring pop} executeonly def /lenIV 4 def /Subrs 5 array\n")
+    // 0 to 3 are the standard ones: flex end, flex begin, flex point, hint replacement; 4 draws a line
+    for (i, s) in [(0u64, charstring([3, 0, 2016, 2017, 2017, 2033, 1011])), (1u64, charstring([0, 1, 2016, 1011])), (2u64, charstring([0, 2, 2016, 1011])), (3u64, charstring([1011])),
+            (4u64, charstring([100, 1006, 1011]))] {
+        let c = encrypt(s, 4330)
+        p.push_str("dup $i ${c.len()} RD ")
+        p.push_bytes(c)
+        p.push_str(" NP\n")
+    }
+    p.push_str("ND 2 index /CharStrings 5 dict dup begin\n")
+    for (n, s) in [
+            // a square of 100 by way of subroutine 4 after hint replacement, and div
+            ("A", charstring([10, 500, 1013, 20, 1022, 4, 1, 3, 2016, 2017, 1010, 200, 2, 2012, 1007, -100, 1006, 1009, 1014])),
+            ("acute", charstring([30, 200, 1013, 0, 300, 1021, 50, 1006, 50, 1007, 1009, 1014])),
+            (".notdef", charstring([0, 250, 1013, 1014])),
+            ("Aacute", charstring([10, 500, 1013, 30, 40, 5, 65, 194, 2006])),
+            // flex: reference point and six more, with 50 as its height
+            ("flex", charstring([0, 600, 1013, 0, 100, 1021, 1, 1010, 50, 0, 1021, 2, 1010, -30, 0, 1021, 2, 1010, 10, 10, 1021, 2, 1010, 20, 0, 1021, 2, 1010, 20, 0, 1021, 2, 1010,
+                10, -10, 1021, 2, 1010, 20, 0, 1021, 2, 1010, 50, 100, 100, 0, 1010, 50, 1007, 1009, 1014]))] {
+        let c = encrypt(s, 4330)
+        p.push_str("/$n ${c.len()} RD ")
+        p.push_bytes(c)
+        p.push_str(" ND\n")
+    }
+    p.push_str("end end readonly put mark currentfile closefile\n")
+    let b = std.bytes.Bytes.new()
+    b.push_str("%!PS-AdobeFont-1.0: Test\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def /Encoding 256 array 0 1 255 {1 index exch /.notdef put} for\ndup 33 /A put dup 8#42 /flex put readonly def currentdict end currentfile eexec\n")
+    let e = encrypt(p, 55665)
+    if hexa {
+        for c in e { b.push_hex(c.to_u64(), 2, .Lower); if c % 16 == 0 { b.push_byte(10) } }
+    } else { b.push_bytes(e) }
+    b.into_vec()
+}
+
+test "Type 1: eexec in both forms, subroutines, seac and flex" {
+    for hexa in [false, true] {
+        let f = Face.parse(type1_font(hexa))?
+        assert f.kind == .Type1 && f.glyphs == 5
+        assert f.glyph_name(0) == ".notdef"
+        let a = f.gid_by_name("A") ?? 0
+        assert a != 0 && f.gid_by_code(33) == .Some(a) && f.gid_by_code(35) is .None
+        assert f.gid_by_code(34) == f.gid_by_name("flex")
+        assert f.gid_by_unicode(0x41) == .Some(a)
+        assert f.advance(a) == .Some(0.5)
+        assert near(box(f, a), 30.0, 0.0, 130.0, 100.0)
+        // the accent moves by adx + sb - asb, and up by ady
+        let p = geo.Path.new()
+        f.outline(f.gid_by_name("Aacute") ?? 0, mut p)
+        let .Some(r) = p.bounds(geo.Mat.scale(1000.0, 1000.0)) else { assert false; return }
+        assert near(r, 30.0, 0.0, 130.0, 355.0)
+        p.clear()
+        f.outline(f.gid_by_name("flex") ?? 0, mut p)
+        assert p.ops.len() == 5 && p.ops[1] == geo.CUBIC && p.ops[2] == geo.CUBIC
+        assert std.f64.abs(p.pts[12] * 1000.0 - 100.0) < 0.01 && std.f64.abs(p.pts[13] * 1000.0 - 100.0) < 0.01
+    }
+}
+
+test "Type 1 in PFB segments" {
+    let t = type1_font(false)
+    let k = std.bytes.find(t, 0, t.len(), b"eexec\n") + 6
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x80\x01")
+    b.push_u32_le(k.to_u32())
+    b.push_bytes(t[0..k])
+    b.push_bytes(b"\x80\x02")
+    b.push_u32_le((t.len() - k).to_u32())
+    b.push_bytes(t[k..t.len()])
+    b.push_bytes(b"\x80\x03")
+    let f = Face.parse(b.into_vec())?
+    assert f.gid_by_name("Aacute") is .Some(_)
+}
+
+priv fn index_of(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    be16(mut b, items.len().to_i64())
+    if items.is_empty() { return b.into_vec() }
+    b.push_byte(2)
+    let at: u64 = 1
+    be16(mut b, 1)
+    for i in items { at += i.len(); be16(mut b, at.to_i64()) }
+    for i in items { b.push_bytes(i) }
+    b.into_vec()
+}
+/// 16-bit number of a DICT.
+priv fn num16(v: u64) -> Vec<u8> { [28, (v / 256).to_u8(), (v % 256).to_u8()] }
+/// A CFF whose glyphs are `.notdef`, A and acute; `cid` makes it CID-keyed, with the CIDs 5 and 9.
+priv fn small_cff(glyphs: Vec<Vec<u8>>, cid: bool) -> Vec<u8> {
+    let names = index_of([b"T"])
+    let gsubrs = index_of([charstring([100, 1006, 1011])])
+    let strings = index_of([])
+    let chars = index_of(glyphs)
+    let charset: Vec<u8> = if cid { b"\x00\x00\x05\x00\x09" } else { b"\x00\x00\x22\x00\x7d" }
+    let private: Vec<u8> = [139 + 50, 20, 139 + 100, 21]
+    let top_len: u64 = if cid { 3 * 7 + 10 } else { 3 * 4 + 5 }
+    let at = 4 + names.len() + (2 + 1 + 4 + top_len) + strings.len() + gsubrs.len()
+    let top = std.bytes.Bytes.new()
+    if cid { for v in [391u64, 391u64, 0u64] { top.push_bytes(num16(v)) }; top.push_bytes(b"\x0c\x1e") }
+    top.push_bytes(num16(at))
+    top.push_byte(15)
+    top.push_bytes(num16(at + charset.len()))
+    top.push_byte(17)
+    let priv_at = at + charset.len() + chars.len()
+    let fd = std.bytes.Bytes.new()
+    fd.push_bytes(b"\x1e\x0a\x00\x2f\x8b\x8b\x1e\x0a\x00\x2f\x8b\x8b\x0c\x07")
+    fd.push_bytes(num16(private.len()))
+    fd.push_bytes(num16(priv_at))
+    fd.push_byte(18)
+    if cid { top.push_bytes(num16(priv_at + private.len())); top.push_bytes(b"\x0c\x24") }
+    else { top.push_bytes(num16(private.len())); top.push_bytes(num16(priv_at)); top.push_byte(18) }
+    while top.len() < top_len { top.push_byte(22) }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x01\x00\x04\x02")
+    b.push_bytes(names)
+    b.push_bytes(index_of([top.into_vec()]))
+    b.push_bytes(strings)
+    b.push_bytes(gsubrs)
+    assert b.len() == at
+    b.push_bytes(charset)
+    b.push_bytes(chars)
+    b.push_bytes(private)
+    if cid { b.push_bytes(index_of([fd.into_vec()])) }
+    b.into_vec()
+}
+
+test "Type 2: widths, subroutines, hint masks, arithmetic and endchar as seac" {
+    let a = charstring([20, 1, 2, 3, 4, 1018, 5, 6, 1019])
+    a.push(0xE0)
+    // moves to (0, 0) by hand, a global subroutine for the first side, and 100 made of several operators
+    for c in charstring([0, 0, 1021, -107, 1029, 50, 2, 2024, 1007, -10, 10, 2024, 1006, 1014]) { a.push(c) }
+    let acute = charstring([7, 300, 1004, 50, 1006, 50, 1007, 1014])
+    let f = Face.parse(small_cff([charstring([1014]), a.clone(), acute.clone()], false))?
+    assert f.glyphs == 3 && f.glyph_name(1) == "A" && f.glyph_name(2) == "acute"
+    // nominal width 100 plus 20; the default when the charstring has none
+    assert f.advance(1) == .Some(0.12)
+    assert f.advance(0) == .Some(0.05)
+    assert near(box(f, 1), 0.0, 0.0, 100.0, 100.0)
+    let both = Face.parse(small_cff([charstring([10, 20, 65, 194, 1014]), a.clone(), acute.clone()], false))?
+    assert near(box(both, 0), 0.0, 0.0, 100.0, 370.0)
+    // a call to nowhere drops the glyph
+    let bad = Face.parse(small_cff([charstring([0, 0, 1021, 10, 1006, 50, 1029, 1014]), a.clone(), acute.clone()], false))?
+    let p = geo.Path.new()
+    bad.outline(0, mut p)
+    assert p.is_empty()
+}
+
+test "Type 2: every curve operator ends where it should" {
+    // (operator, arguments, last point)
+    for (v, x, y) in [
+            (charstring([1, 2, 3, 4, 5, 6, 1008]), 9.0f64, 12.0f64), (charstring([1, 2, 3, 4, 5, 6, 7, 8, 1024]), 16.0, 20.0), (charstring([7, 8, 1, 2, 3, 4, 5, 6, 1025]), 16.0, 20.0),
+            (charstring([9, 1, 2, 3, 4, 1026]), 11.0, 8.0), (charstring([9, 1, 2, 3, 4, 1027]), 7.0, 12.0), (charstring([1, 2, 3, 4, 5, 1031]), 8.0, 7.0), (charstring([1, 2, 3, 4, 5, 1030]), 6.0, 9.0),
+            (charstring([1, 2, 3, 4, 5, 6, 7, 8, 1031]), 17.0, 19.0), (charstring([1, 2, 3, 4, 5, 6, 7, 2034]), 25.0, 0.0),
+            (charstring([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 50, 2035]), 36.0, 42.0), (charstring([1, 2, 3, 4, 5, 6, 7, 8, 9, 2036]), 31.0, 0.0),
+            (charstring([10, 2, 10, 4, 10, 6, 7, 8, 9, 10, 11, 2037]), 57.0, 0.0), (charstring([5, 6, 7, 1006]), 12.0, 6.0), (charstring([5, 6, 7, 1007]), 6.0, 12.0)] {
+        let c = charstring([0, 0, 1021])
+        for b in v { c.push(b) }
+        c.push(14)
+        let f = Face.parse(small_cff([c, [14], [14]], false))?
+        let p = geo.Path.new()
+        f.outline(0, mut p)
+        let n = p.pts.len()
+        assert n >= 4 && std.f64.abs(p.pts[n - 2] * 1000.0 - x) < 0.001 && std.f64.abs(p.pts[n - 1] * 1000.0 - y) < 0.001
+    }
+}
+
+test "CID-keyed CFF: CIDs go through the charset and the matrix of the font dictionary scales" {
+    let sq = charstring([0, 0, 1021, 100, 1006, 100, 1007, -100, 1006, 1014])
+    let f = Face.parse(small_cff([[14], sq.clone(), sq], true))?
+    assert f.cid_keyed && f.glyphs == 3
+    assert f.gid_by_cid(5) == 1 && f.gid_by_cid(9) == 2 && f.gid_by_cid(1) == 0 && f.gid_by_cid(0) == 0
+    assert f.gid_by_name("A") is .None
+}

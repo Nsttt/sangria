@@ -1,0 +1,341 @@
+/// The sfnt wrapper of TrueType and OpenType fonts: table directory, `cmap`, `post`, `name` and metrics.
+///
+/// Subsets inside PDFs lose tables, lie about lengths and offsets, and keep only the ones a printer needs. A table counts
+/// as present when it starts inside the data, and reads past its end answer 0.
+namespace font
+
+const TAG_TTCF: u32 = 0x74746366
+const TAG_OTTO: u32 = 0x4F54544F
+const TAG_TRUE: u32 = 0x74727565
+
+/// Offsets into the data. 0 means that the table is missing: the directory is always at the start.
+priv struct Sfnt {
+    scale: f64 = 0.001
+    glyf: u64 = 0
+    glyf_len: u64 = 0
+    loca: u64 = 0
+    /// Entries that `loca` holds.
+    loca_n: u64 = 0
+    loca_long: bool = false
+    hmtx: u64 = 0
+    hmtx_len: u64 = 0
+    hmetrics: u32 = 0
+    post: u64 = 0
+    post_len: u64 = 0
+    /// Best Unicode subtable, (3,0), (1,0) and format 14.
+    cmap_uni: u64 = 0
+    cmap30: u64 = 0
+    cmap10: u64 = 0
+    cmap14: u64 = 0
+}
+
+@inline priv fn is_sfnt(tag: u32) -> bool {
+    tag == 0x00010000 || tag == TAG_OTTO || tag == TAG_TRUE || tag == 0x00020000 || tag == 0x74797031
+}
+
+/// Offset of the directory of font `member`.
+priv fn directory(d: [u8], member: u32) -> u64 {
+    if rd32(d, 0) != TAG_TTCF { return 0 }
+    let n = rd32(d, 8)
+    let i = if member < n { member } else { 0 }
+    rd32(d, 12 + i.to_u64() * 4).to_u64()
+}
+/// Offset and usable length of a table, (0, 0) when it is missing.
+priv fn table(d: [u8], dir: u64, tag: u32) -> (u64, u64) {
+    let n = rd16(d, dir + 4).to_u64()
+    for i in 0..n {
+        let e = dir + 12 + i * 16
+        if rd32(d, e) == tag {
+            let at = rd32(d, e + 8).to_u64()
+            if at == 0 || at >= d.len() { continue }
+            return (at, std.num.min(rd32(d, e + 12).to_u64(), d.len() - at))
+        }
+    }
+    (0, 0)
+}
+
+priv fn parse_sfnt(move data: Vec<u8>, member: u32) -> Face fails { Error } {
+    let d: [u8] = data
+    let dir = directory(d, member)
+    let s = Sfnt {}
+    let (head, head_len) = table(d, dir, 0x68656164)
+    let (maxp, _) = table(d, dir, 0x6D617870)
+    let (hhea, _) = table(d, dir, 0x68686561)
+    let (hmtx, hmtx_len) = table(d, dir, 0x686D7478)
+    let (loca, loca_len) = table(d, dir, 0x6C6F6361)
+    let (glyf, glyf_len) = table(d, dir, 0x676C7966)
+    let (post, post_len) = table(d, dir, 0x706F7374)
+    let (cff, cff_len) = table(d, dir, 0x43464620)
+    let (cmap, cmap_len) = table(d, dir, 0x636D6170)
+    let upem = if head_len >= 20 { rd16(d, head + 18) } else { 0 }
+    if upem > 0 { s.scale = 1.0 / upem.to_f64() }
+    s.hmtx = hmtx
+    s.hmtx_len = hmtx_len
+    if hhea != 0 && hmtx_len >= 4 { s.hmetrics = std.num.min(rd16(d, hhea + 34).to_u64(), hmtx_len / 4).to_u32() }
+    s.post = post
+    s.post_len = post_len
+    if cmap_len >= 4 { find_cmaps(d, cmap, mut s) }
+    if cff != 0 && (glyf == 0 || rd32(d, dir) == TAG_OTTO) {
+        let c = parse_cff(d, cff, cff_len, s.scale)
+        if cff_glyphs(c) > 0 { return cff_face(move data, move c, move s) }
+    }
+    // Nobody draws a font without a size: the caller can still use a substitute.
+    if glyf == 0 || loca == 0 || upem == 0 { fail .Malformed }
+    s.glyf = glyf
+    s.glyf_len = glyf_len
+    s.loca = loca
+    let n: u64 = if maxp != 0 { rd16(d, maxp + 4).to_u64() } else { 0 }
+    let long = head != 0 && rd16(d, head + 50) != 0
+    // The format flag is wrong often enough: believe the size of the table when it only fits the other one.
+    if n > 0 {
+        if long && loca_len < n * 4 && loca_len >= n * 2 && !ascending32(d, loca, loca_len / 4) { long = false }
+        if !long && loca_len >= (n + 1) * 4 && !ascending16(d, loca, n + 1) { long = true }
+    }
+    s.loca_long = long
+    s.loca_n = if long { loca_len / 4 } else { loca_len / 2 }
+    // `loca` has one entry more than glyphs, but truncated ones keep only the starts.
+    if n == 0 { n = if s.loca_n > 0 { s.loca_n - 1 } else { 0 } }
+    if n == 0 { fail .Malformed }
+    let symbolic = s.cmap30 != 0
+    Face { kind: .TrueType, data, glyphs: std.num.min(n, 65535).to_u32(), cid_keyed: false, symbolic_cmap: symbolic, sfnt: s, cff: Cff {}, t1: Type1 {} }
+}
+
+priv fn ascending16(d: [u8], at: u64, n: u64) -> bool {
+    let last: u32 = 0
+    for i in 0..n {
+        let v = rd16(d, at + i * 2)
+        if v < last { return false }
+        last = v
+    }
+    true
+}
+
+priv fn ascending32(d: [u8], at: u64, n: u64) -> bool {
+    let last: u32 = 0
+    for i in 0..n {
+        let v = rd32(d, at + i * 4)
+        if v < last { return false }
+        last = v
+    }
+    true
+}
+
+/// Picks the subtables worth having.
+priv fn find_cmaps(d: [u8], cmap: u64, mut s: Sfnt) {
+    let n = std.num.min(rd16(d, cmap + 2), 64).to_u64()
+    let best: u32 = 0
+    for i in 0..n {
+        let e = cmap + 4 + i * 8
+        let p = rd16(d, e)
+        let k = rd16(d, e + 2)
+        let at = cmap + rd32(d, e + 4).to_u64()
+        if at + 6 > d.len() { continue }
+        let format = rd16(d, at)
+        if format == 14 {
+            if s.cmap14 == 0 { s.cmap14 = at }
+            continue
+        }
+        if format > 13 { continue }
+        if p == 3 && k == 0 {
+            if s.cmap30 == 0 { s.cmap30 = at }
+            continue
+        }
+        if p == 1 {
+            if s.cmap10 == 0 || k == 0 { s.cmap10 = at }
+            continue
+        }
+        let rank: u32 = if p == 3 && k == 10 { 6 } else if p == 0 && (k == 4 || k == 6) { 5 } else if p == 3 && k == 1 { 4 } else if p == 0 { 3 } else { 0 }
+        if rank > best { best = rank; s.cmap_uni = at }
+    }
+}
+
+/// Glyph of a code in the subtable at `at`, or 0.
+@overflow(wrap) priv fn cmap_lookup(d: [u8], at: u64, code: u32) -> u32 {
+    match rd16(d, at) {
+        0 => if code < 256 { rd8(d, at + 6 + code.to_u64()) } else { 0 },
+        2 => {
+            // High-byte mapping: codes below 256 use sub-header 0.
+            let hi = code >> 8
+            let lo = (code & 255).to_u64()
+            if hi > 255 { return 0 }
+            let key = rd16(d, at + 6 + hi.to_u64() * 2)
+            if code < 256 && rd16(d, at + 6 + lo * 2) != 0 { return 0 }
+            let sub = at + 518 + (if code < 256 { 0 } else { key }).to_u64()
+            let first = rd16(d, sub).to_u64()
+            if lo < first || lo >= first + rd16(d, sub + 2).to_u64() || (code >= 256 && key == 0) { return 0 }
+            let g = rd16(d, sub + 6 + rd16(d, sub + 6).to_u64() + (lo - first) * 2)
+            if g == 0 { 0 } else { (g + rd16(d, sub + 4)) & 65535 }
+        }
+        4 => cmap4(d, at, code),
+        6 => {
+            let first = rd16(d, at + 6)
+            if code < first || code - first >= rd16(d, at + 8) { return 0 }
+            rd16(d, at + 10 + (code - first).to_u64() * 2)
+        }
+        10 => {
+            let first = rd32(d, at + 12)
+            if code < first || code - first >= rd32(d, at + 16) { return 0 }
+            rd16(d, at + 20 + (code - first).to_u64() * 2)
+        }
+        8 | 12 | 13 => {
+            let format = rd16(d, at)
+            let base = at + (if format == 8 { 8204 } else { 12 })
+            let n = std.num.min(rd32(d, base).to_u64(), (d.len() - std.num.min(base, d.len())) / 12)
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let e = base + 4 + mid * 12
+                if code < rd32(d, e) { hi = mid } else if code > rd32(d, e + 4) { lo = mid + 1 } else {
+                    return if format == 13 { rd32(d, e + 8) } else { rd32(d, e + 8) + (code - rd32(d, e)) }
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+@overflow(wrap) priv fn cmap4(d: [u8], at: u64, code: u32) -> u32 {
+    if code > 65535 { return 0 }
+    let n = std.num.min(rd16(d, at + 6).to_u64() / 2, (d.len() - at) / 8)
+    let ends = at + 14
+    let starts = ends + n * 2 + 2
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rd16(d, ends + mid * 2) < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n && rd16(d, starts + lo * 2) <= code {
+        let g = cmap4_segment(d, starts, n, lo, code)
+        if g != 0 { return g }
+    }
+    // Subsetters leave the segments out of order or overlapping: on a miss, try them all.
+    if n > 4096 { return 0 }
+    for i in 0..n {
+        if i != lo && rd16(d, starts + i * 2) <= code && code <= rd16(d, ends + i * 2) {
+            let g = cmap4_segment(d, starts, n, i, code)
+            if g != 0 { return g }
+        }
+    }
+    0
+}
+@inline @overflow(wrap) priv fn cmap4_segment(d: [u8], starts: u64, n: u64, i: u64, code: u32) -> u32 {
+    let delta = rd16(d, starts + n * 2 + i * 2)
+    let ro_at = starts + n * 4 + i * 2
+    let ro = rd16(d, ro_at)
+    if ro == 65535 { return 0 }
+    if ro == 0 { return (code + delta) & 65535 }
+    let g = rd16(d, ro_at + ro.to_u64() + (code - rd16(d, starts + i * 2)).to_u64() * 2)
+    if g == 0 { 0 } else { (g + delta) & 65535 }
+}
+
+/// (3,0) subtables put codes at 0xF000, some at 0xF100 or 0xF200, and some leave them alone.
+priv fn symbol_lookup(d: [u8], at: u64, code: u32) -> u32 {
+    if code > 255 { return cmap_lookup(d, at, code) }
+    let g = cmap_lookup(d, at, 0xF000 + code)
+    if g == 0 { g = cmap_lookup(d, at, code) }
+    if g == 0 { g = cmap_lookup(d, at, 0xF100 + code) }
+    if g == 0 { g = cmap_lookup(d, at, 0xF200 + code) }
+    g
+}
+
+/// Format 14: the glyph of a non-default variation, or 0.
+priv fn variation_lookup(d: [u8], at: u64, u: u32, selector: u32) -> u32 {
+    let n = std.num.min(rd32(d, at + 6).to_u64(), (d.len() - at) / 11)
+    for i in 0..n {
+        let e = at + 10 + i * 11
+        if rdn(d, e, 3) != selector { continue }
+        let off = rd32(d, e + 7).to_u64()
+        if off == 0 { return 0 }
+        let lo: u64 = 0
+        let hi = rd32(d, at + off).to_u64()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let k = at + off + 4 + mid * 5
+            let v = rdn(d, k, 3)
+            if v == u { return rd16(d, k + 3) }
+            if v < u { lo = mid + 1 } else { hi = mid }
+        }
+        return 0
+    }
+    0
+}
+
+/// Name of a glyph by the `post` table, empty when it has none.
+priv fn post_name(d: [u8], s: Sfnt, gid: u32) -> str {
+    if s.post == 0 { return "" }
+    match rd32(d, s.post) {
+        0x00010000 => if gid < 258 { name_str(le16(MAC_ORDER, gid.to_u64())) } else { "" },
+        0x00020000 => {
+            let n = rd16(d, s.post + 32)
+            if gid >= n { return "" }
+            let i = rd16(d, s.post + 34 + gid.to_u64() * 2)
+            if i < 258 { return name_str(le16(MAC_ORDER, i.to_u64())) }
+            let at = s.post + 34 + n.to_u64() * 2
+            let end = s.post + s.post_len
+            for _ in 258..i {
+                if at >= end { return "" }
+                at += 1 + rd8(d, at).to_u64()
+            }
+            if at >= end { return "" }
+            std.text.from_utf8_lossy(cut(d, at + 1, rd8(d, at).to_u64()))
+        }
+        _ => "",
+    }
+}
+/// First glyph with that name by the `post` table.
+priv fn post_gid(d: [u8], s: Sfnt, glyphs: u32, name: [u8]) -> Option<u32> {
+    if s.post == 0 { return .None }
+    let version = rd32(d, s.post)
+    if version != 0x00010000 && version != 0x00020000 { return .None }
+    let known = name_index(name)
+    let mac = if known == NO_NAME { NO_NAME } else { le16(NAME_MAC, known.to_u64()) }
+    if version == 0x00010000 { return if mac < glyphs && mac < 258 { .Some(mac) } else { .None } }
+    let n = rd16(d, s.post + 32).to_u64()
+    let end = s.post + s.post_len
+    if mac < 258 { for g in 0..std.num.min(n, glyphs.to_u64()) { if rd16(d, s.post + 34 + g * 2) == mac { return .Some(g.to_u32()) } } }
+    // Subsetters also spell the standard names out.
+    let want: u32 = 65536
+    {
+        let at = s.post + 34 + n * 2
+        let i: u32 = 258
+        while at < end {
+            let len = rd8(d, at).to_u64()
+            if len == name.len() && at + 1 + len <= d.len() && std.bytes.eq(d[at + 1..at + 1 + len], name) { want = i; break }
+            at += 1 + len
+            i += 1
+        }
+    }
+    if want == 65536 { return .None }
+    for g in 0..std.num.min(n, glyphs.to_u64()) { if rd16(d, s.post + 34 + g * 2) == want { return .Some(g.to_u32()) } }
+    .None
+}
+
+/// Font of a collection by PostScript or full name; 0 when nothing matches.
+priv fn collection_member(d: [u8], want: [u8]) -> u32 {
+    if rd32(d, 0) != TAG_TTCF || want.is_empty() { return 0 }
+    let n = std.num.min(rd32(d, 8), 256)
+    for i in 0..n {
+        let (at, len) = table(d, directory(d, i), 0x6E616D65)
+        if len < 6 { continue }
+        let count = std.num.min(rd16(d, at + 2), 1024).to_u64()
+        let text = at + rd16(d, at + 4).to_u64()
+        for k in 0..count {
+            let e = at + 6 + k * 12
+            let id = rd16(d, e + 6)
+            if id != 6 && id != 4 { continue }
+            let s = cut(d, text + rd16(d, e + 10).to_u64(), rd16(d, e + 8).to_u64())
+            if same_name(s, want, rd16(d, e) != 1) { return i }
+        }
+    }
+    0
+}
+/// Compares a `name` record, UTF-16 when `wide`, with ASCII text.
+priv fn same_name(s: [u8], want: [u8], wide: bool) -> bool {
+    if !wide { return std.bytes.eq(s, want) }
+    if s.len() != want.len() * 2 { return false }
+    for i in 0..want.len() { if s[i * 2] != 0 || s[i * 2 + 1] != want[i] { return false } }
+    true
+}

@@ -1,0 +1,323 @@
+/// Type 2 charstrings (Adobe Technical Note 5177).
+namespace font
+
+const T2_STACK: u64 = 64
+const T2_CALLS: u64 = 12
+/// Operators per glyph. Nested subroutines can multiply the work of a small file without end.
+const T2_STEPS: u32 = 200000
+const T2_SEGMENTS: u32 = 100000
+
+/// The point, the contour and the map to ems, shared by both kinds of charstring.
+priv struct Pen { x: f64 = 0.0, y: f64 = 0.0, open: bool = false, m: Xform = MILLI, segments: u32 = 0 }
+
+@inline priv fn pen_move_by(mut p: Pen, dx: f64, dy: f64, mut out: geo.Path) {
+    pen_finish(mut p, mut out)
+    p.x += dx
+    p.y += dy
+}
+/// The contour starts with its first segment, so a lone moveto draws nothing.
+@inline priv fn pen_begin(mut p: Pen, mut out: geo.Path) {
+    if !p.open {
+        p.open = true
+        out.move_to(p.x * p.m.a + p.y * p.m.c + p.m.e, p.x * p.m.b + p.y * p.m.d + p.m.f)
+    }
+}
+@inline priv fn pen_line_by(mut p: Pen, dx: f64, dy: f64, mut out: geo.Path) {
+    pen_begin(mut p, mut out)
+    p.x += dx
+    p.y += dy
+    p.segments += 1
+    out.line_to(p.x * p.m.a + p.y * p.m.c + p.m.e, p.x * p.m.b + p.y * p.m.d + p.m.f)
+}
+@inline priv fn pen_curve_by(mut p: Pen, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64, mut out: geo.Path) {
+    pen_begin(mut p, mut out)
+    let m = p.m
+    let x1 = p.x + dx1
+    let y1 = p.y + dy1
+    let x2 = x1 + dx2
+    let y2 = y1 + dy2
+    p.x = x2 + dx3
+    p.y = y2 + dy3
+    p.segments += 1
+    out.cubic_to(x1 * m.a + y1 * m.c + m.e, x1 * m.b + y1 * m.d + m.f, x2 * m.a + y2 * m.c + m.e, x2 * m.b + y2 * m.d + m.f,
+        p.x * m.a + p.y * m.c + m.e, p.x * m.b + p.y * m.d + m.f)
+}
+/// Curve with absolute coordinates, in glyph units.
+priv fn pen_curve_to(mut p: Pen, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64, mut out: geo.Path) {
+    let m = p.m
+    p.x = x
+    p.y = y
+    p.segments += 1
+    out.cubic_to(x1 * m.a + y1 * m.c + m.e, x1 * m.b + y1 * m.d + m.f, x2 * m.a + y2 * m.c + m.e, x2 * m.b + y2 * m.d + m.f,
+        x * m.a + y * m.c + m.e, x * m.b + y * m.d + m.f)
+}
+@inline priv fn pen_finish(mut p: Pen, mut out: geo.Path) {
+    if p.open { p.open = false; out.close() }
+}
+
+priv fn cff_advance(d: [u8], c: Cff, gid: u32) -> Option<f64> {
+    let skip = geo.Path.new()
+    let fd = c.fds[cff_fd(c, d, gid)]
+    let w = type2_run(d, c, fd, gid, 0.0, 0.0, true, 0, mut skip)
+    .Some((w ?? fd.default_w) * fd.m.a)
+}
+
+/// Draws a glyph and answers its width in glyph units, when the charstring has one.
+priv fn cff_outline(d: [u8], c: Cff, gid: u32, mut out: geo.Path) -> Option<f64> {
+    if c.fds.is_empty() { return .None }
+    type2_run(d, c, c.fds[cff_fd(c, d, gid)], gid, 0.0, 0.0, false, 0, mut out)
+}
+
+@inline priv fn subr_bias(n: u32) -> i32 { if n < 1240 { 107 } else if n < 33900 { 1131 } else { 32768 } }
+
+/// `width_only` stops at the first operator that settles the width.
+priv fn type2_run(d: [u8], c: Cff, fd: Fd, gid: u32, ox: f64, oy: f64, width_only: bool, depth: u32, mut out: geo.Path) -> Option<f64> {
+    let s: [f64; 64] = [0.0; 64]
+    let mem: [f64; 32] = [0.0; 32]
+    let ret_at: [u64; 12] = [0; 12]
+    let ret_end: [u64; 12] = [0; 12]
+    let calls: u64 = 0
+    let n: u64 = 0
+    let stems: u64 = 0
+    let width: Option<f64> = .None
+    let settled = false
+    let p = Pen { x: ox, y: oy, m: fd.m }
+    let (at, end) = index_get(c.chars, d, gid)
+    let steps = T2_STEPS
+    let bad = false
+    let had = (out.ops.len(), out.pts.len())
+    loop {
+        if at >= end {
+            // A subroutine may lack its return, and a charstring its endchar.
+            if calls == 0 { break }
+            calls -= 1
+            at = ret_at[calls]
+            end = ret_end[calls]
+            continue
+        }
+        let b = d[at].to_i32()
+        at += 1
+        if b >= 32 || b == 28 {
+            let v: f64 = 0.0
+            if b >= 32 && b <= 246 { v = (b - 139).to_f64() }
+            else if b == 28 { v = rs16(d, at).to_f64(); at += 2 }
+            else if b <= 250 { v = ((b - 247) * 256 + rd8(d, at).to_i32() + 108).to_f64(); at += 1 }
+            else if b <= 254 { v = (0 - (b - 251) * 256 - rd8(d, at).to_i32() - 108).to_f64(); at += 1 }
+            else { v = rd32(d, at).to_i32().to_f64() / 65536.0; at += 4 }
+            if n >= T2_STACK { bad = true; break }
+            s[n] = v
+            n += 1
+            continue
+        }
+        steps -= 1
+        if steps == 0 || p.segments > T2_SEGMENTS { break }
+        // The first operator that clears the stack may have the width under its arguments.
+        if !settled {
+            let extra = match b {
+                1 | 3 | 18 | 23 | 19 | 20 => n % 2 == 1,
+                21 => n > 2,
+                4 | 22 => n > 1,
+                14 => n == 1 || n == 5,
+                _ => false,
+            }
+            if extra {
+                width = .Some(s[0] + fd.nominal_w)
+                for i in 1..n { s[i - 1] = s[i] }
+                n -= 1
+            }
+            if b == 1 || b == 3 || b == 4 || b == 14 || (b >= 18 && b <= 23) {
+                settled = true
+                if width_only { return width }
+            }
+        }
+        match b {
+            1 | 3 | 18 | 23 => { stems += n / 2; n = 0 }
+            19 | 20 => {
+                stems += n / 2
+                n = 0
+                at += (stems + 7) / 8
+            }
+            21 => { if n >= 2 { pen_move_by(mut p, s[n - 2], s[n - 1], mut out) }; n = 0 }
+            22 => { if n >= 1 { pen_move_by(mut p, s[n - 1], 0.0, mut out) }; n = 0 }
+            4 => { if n >= 1 { pen_move_by(mut p, 0.0, s[n - 1], mut out) }; n = 0 }
+            5 => {
+                let i: u64 = 0
+                while i + 2 <= n { pen_line_by(mut p, s[i], s[i + 1], mut out); i += 2 }
+                n = 0
+            }
+            6 | 7 => {
+                let across = b == 6
+                for i in 0..n {
+                    if across { pen_line_by(mut p, s[i], 0.0, mut out) } else { pen_line_by(mut p, 0.0, s[i], mut out) }
+                    across = !across
+                }
+                n = 0
+            }
+            8 => {
+                let i: u64 = 0
+                while i + 6 <= n { pen_curve_by(mut p, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], mut out); i += 6 }
+                n = 0
+            }
+            24 => {
+                let i: u64 = 0
+                while i + 8 <= n { pen_curve_by(mut p, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], mut out); i += 6 }
+                if i + 2 <= n { pen_line_by(mut p, s[i], s[i + 1], mut out) }
+                n = 0
+            }
+            25 => {
+                let i: u64 = 0
+                while i + 8 <= n { pen_line_by(mut p, s[i], s[i + 1], mut out); i += 2 }
+                if i + 6 <= n { pen_curve_by(mut p, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], mut out) }
+                n = 0
+            }
+            26 => {
+                let i: u64 = n % 4
+                let dx = if i > 0 { s[0] } else { 0.0 }
+                if i > 1 { i = 1 }
+                while i + 4 <= n { pen_curve_by(mut p, dx, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3], mut out); dx = 0.0; i += 4 }
+                n = 0
+            }
+            27 => {
+                let i: u64 = n % 4
+                let dy = if i > 0 { s[0] } else { 0.0 }
+                if i > 1 { i = 1 }
+                while i + 4 <= n { pen_curve_by(mut p, s[i], dy, s[i + 1], s[i + 2], s[i + 3], 0.0, mut out); dy = 0.0; i += 4 }
+                n = 0
+            }
+            30 | 31 => {
+                let across = b == 31
+                let i: u64 = 0
+                while i + 4 <= n {
+                    let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+                    if across { pen_curve_by(mut p, s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3], mut out) }
+                    else { pen_curve_by(mut p, 0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last, mut out) }
+                    across = !across
+                    i += 4
+                }
+                n = 0
+            }
+            10 | 29 => {
+                if n == 0 { continue }
+                n -= 1
+                let subrs = if b == 10 { fd.subrs } else { c.gsubrs }
+                let i = s[n].to_i32() + subr_bias(subrs.count)
+                // Other readers drop the whole glyph here, and what follows would be noise.
+                if i < 0 || calls >= T2_CALLS || i.to_u32() >= subrs.count { bad = true; break }
+                let (a, z) = index_get(subrs, d, i.to_u32())
+                if a == z { continue }
+                ret_at[calls] = at
+                ret_end[calls] = end
+                calls += 1
+                at = a
+                end = z
+            }
+            11 => {
+                if calls == 0 { continue }
+                calls -= 1
+                at = ret_at[calls]
+                end = ret_end[calls]
+            }
+            14 => {
+                pen_finish(mut p, mut out)
+                if n >= 4 && depth == 0 {
+                    // Accented letter in the way of Type 1's seac: adx ady bchar achar
+                    let base = seac_gid(d, c, s[n - 2])
+                    let accent = seac_gid(d, c, s[n - 1])
+                    if base != 0 { let _ = type2_run(d, c, fd, base, ox, oy, false, 1, mut out) }
+                    if accent != 0 { let _ = type2_run(d, c, fd, accent, ox + s[n - 4], oy + s[n - 3], false, 1, mut out) }
+                }
+                break
+            }
+            12 => {
+                let e = rd8(d, at)
+                at += 1
+                if e >= 34 && e <= 37 { flex2(e, s, n, mut p, mut out); n = 0 }
+                else { n = arithmetic(e, mut s, n, mut mem) }
+            }
+            _ => { n = 0 }
+        }
+    }
+    pen_finish(mut p, mut out)
+    if bad { out.ops.truncate(had.0); out.pts.truncate(had.1) }
+    width
+}
+
+priv fn seac_gid(d: [u8], c: Cff, code: f64) -> u32 {
+    let k = code.to_u32()
+    if k > 255 { return 0 }
+    let i = encoding_index(.Standard, k.to_u8())
+    if i == NO_NAME { return 0 }
+    if c.cid { return 0 }
+    cff_gid_by_name(d, c, name_str(i)) ?? 0
+}
+
+/// hflex, flex, hflex1 and flex1.
+priv fn flex2(op: u32, s: [f64; 64], n: u64, mut p: Pen, mut out: geo.Path) {
+    match op {
+        34 => if n >= 7 {
+            pen_curve_by(mut p, s[0], 0.0, s[1], s[2], s[3], 0.0, mut out)
+            pen_curve_by(mut p, s[4], 0.0, s[5], -s[2], s[6], 0.0, mut out)
+        },
+        35 => if n >= 12 {
+            pen_curve_by(mut p, s[0], s[1], s[2], s[3], s[4], s[5], mut out)
+            pen_curve_by(mut p, s[6], s[7], s[8], s[9], s[10], s[11], mut out)
+        },
+        36 => if n >= 9 {
+            pen_curve_by(mut p, s[0], s[1], s[2], s[3], s[4], 0.0, mut out)
+            pen_curve_by(mut p, s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]), mut out)
+        },
+        _ => if n >= 11 {
+            let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+            let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+            let flat = std.f64.abs(dx) > std.f64.abs(dy)
+            pen_curve_by(mut p, s[0], s[1], s[2], s[3], s[4], s[5], mut out)
+            pen_curve_by(mut p, s[6], s[7], s[8], s[9], if flat { s[10] } else { -dx }, if flat { -dy } else { s[10] }, mut out)
+        },
+    }
+}
+
+/// The arithmetic, storage and conditional operators. Answers the new stack depth; too few operands leave it alone.
+priv fn arithmetic(op: u32, mut s: [f64; 64], n: u64, mut mem: [f64; 32]) -> u64 {
+    let need: u64 = match op { 3 | 4 | 10 | 11 | 12 | 15 | 20 | 24 | 28 | 30 => 2, 5 | 9 | 14 | 18 | 21 | 26 | 27 | 29 => 1, 22 => 4, _ => 0 }
+    if n < need { return n }
+    let a = if n >= 2 { s[n - 2] } else { 0.0 }
+    let b = if n >= 1 { s[n - 1] } else { 0.0 }
+    match op {
+        3 => { s[n - 2] = if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 }; n - 1 }
+        4 => { s[n - 2] = if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 }; n - 1 }
+        5 => { s[n - 1] = if b == 0.0 { 1.0 } else { 0.0 }; n }
+        9 => { s[n - 1] = std.f64.abs(b); n }
+        10 => { s[n - 2] = a + b; n - 1 }
+        11 => { s[n - 2] = a - b; n - 1 }
+        12 => { s[n - 2] = if b != 0.0 { a / b } else { 0.0 }; n - 1 }
+        14 => { s[n - 1] = -b; n }
+        15 => { s[n - 2] = if a == b { 1.0 } else { 0.0 }; n - 1 }
+        18 => n - 1,
+        20 => { let i = b.to_u32().to_u64(); if i < 32 { mem[i] = a }; n - 2 }
+        21 => { let i = b.to_u32().to_u64(); s[n - 1] = if i < 32 { mem[i] } else { 0.0 }; n }
+        22 => { if a > b { s[n - 4] = s[n - 3] }; n - 3 }
+        // random: any number in (0, 1] is right, and the same one every time draws the same page
+        23 => if n < 64 { s[n] = 0.5; n + 1 } else { n },
+        24 => { s[n - 2] = a * b; n - 1 }
+        26 => { s[n - 1] = if b > 0.0 { b.sqrt() } else { 0.0 }; n }
+        27 => if n < 64 { s[n] = b; n + 1 } else { n },
+        28 => { s[n - 2] = b; s[n - 1] = a; n }
+        29 => {
+            let i = if b > 0.0 { b.to_u32().to_u64() } else { 0 }
+            if i + 2 <= n { s[n - 1] = s[n - 2 - i] }
+            n
+        }
+        30 => {
+            // roll: `count` elements, `by` places towards the top
+            let m = n - 2
+            let count = if a > 0.0 { a.to_u32().to_u64() } else { 0 }
+            if count == 0 || count > m { return m }
+            let by = b.to_i32().to_i64() % count.to_i64()
+            if by < 0 { by += count.to_i64() }
+            let t = s
+            for i in 0..count { s[m - count + (i + by.to_u64()) % count] = t[m - count + i] }
+            m
+        }
+        _ => 0,
+    }
+}

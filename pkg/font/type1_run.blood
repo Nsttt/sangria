@@ -1,0 +1,202 @@
+/// Type 1 charstrings: hints are skipped, flex and hint replacement go through the standard OtherSubrs.
+namespace font
+
+priv fn t1_advance(d: [u8], t: Type1, gid: u32) -> Option<f64> {
+    let skip = geo.Path.new()
+    let r = t1_run(d, t, gid, 0.0, 0.0, true, 0, mut skip)
+    if r is .Some(w) { .Some(w.0 * t.m.a) } else { .None }
+}
+/// Draws a glyph and answers its width in glyph units.
+priv fn t1_outline(d: [u8], t: Type1, gid: u32, mut out: geo.Path) -> Option<(f64, f64)> { t1_run(d, t, gid, 0.0, 0.0, false, 0, mut out) }
+
+/// Decrypts a charstring byte by byte.
+@derive(Copy) priv struct Cipher { at: u64 = 0, end: u64 = 0, r: u32 = 4330, plain: bool = false }
+priv fn t1_open(d: [u8], t: Type1, at: u32, len: u32) -> Cipher {
+    let c = Cipher { at: at.to_u64(), end: std.num.min(at.to_u64() + len.to_u64(), d.len()), plain: t.len_iv < 0 }
+    for _ in 0..t.len_iv { let _ = c.next(d) }
+    c
+}
+/// Next byte; 0 past the end.
+@inline @overflow(wrap) priv fn Cipher.next(mut c: Cipher, d: [u8]) -> u32 {
+    if c.at >= c.end || c.at >= d.len() { c.at = c.end; return 0 }
+    let v = d[c.at].to_u32()
+    c.at += 1
+    if c.plain { return v }
+    let p = v ^ (c.r >> 8)
+    c.r = ((v + c.r) * 52845 + 22719) & 65535
+    p & 255
+}
+
+/// Answers width and left side bearing in glyph units.
+priv fn t1_run(d: [u8], t: Type1, gid: u32, ox: f64, oy: f64, width_only: bool, depth: u32, mut out: geo.Path) -> Option<(f64, f64)> {
+    if gid.to_u64() >= t.chars.len() { return .None }
+    let g = t.chars[gid.to_u64()]
+    if g.len == 0 { return .None }
+    let s: [f64; 64] = [0.0; 64]
+    let n: u64 = 0
+    // What the OtherSubrs leave for `pop`.
+    let ps: [f64; 32] = [0.0; 32]
+    let pn: u64 = 0
+    let calls: [Cipher; 12] = [Cipher {}; 12]
+    let depth_now: u64 = 0
+    let flex = false
+    let fx: [f64; 14] = [0.0; 14]
+    let marks: u64 = 0
+    let p = Pen { x: ox, y: oy, m: t.m }
+    let width: Option<(f64, f64)> = .None
+    let c = t1_open(d, t, g.at, g.len)
+    let steps = T2_STEPS
+    let bad = false
+    let had = (out.ops.len(), out.pts.len())
+    loop {
+        if c.at >= c.end {
+            if depth_now == 0 { break }
+            depth_now -= 1
+            c = calls[depth_now]
+            continue
+        }
+        let b = c.next(d)
+        if b >= 32 {
+            let v: f64 = 0.0
+            if b <= 246 { v = (b.to_i32() - 139).to_f64() }
+            else if b <= 250 { v = ((b.to_i32() - 247) * 256 + c.next(d).to_i32() + 108).to_f64() }
+            else if b <= 254 { v = (0 - (b.to_i32() - 251) * 256 - c.next(d).to_i32() - 108).to_f64() }
+            else {
+                let w: u32 = 0
+                for _ in 0..4u32 { w = (w << 8) | c.next(d) }
+                v = w.to_i32().to_f64()
+            }
+            if n >= 64 { bad = true; break }
+            s[n] = v
+            n += 1
+            continue
+        }
+        steps -= 1
+        if steps == 0 || p.segments > T2_SEGMENTS { break }
+        match b {
+            1 | 3 => { n = 0 }
+            4 | 21 | 22 => {
+                let dx = if b == 4 || n == 0 { 0.0 } else if b == 22 { s[n - 1] } else if n >= 2 { s[n - 2] } else { 0.0 }
+                let dy = if b == 22 || n == 0 { 0.0 } else { s[n - 1] }
+                n = 0
+                // Inside flex a moveto only marks a point.
+                if flex { p.x += dx; p.y += dy } else { pen_move_by(mut p, dx, dy, mut out) }
+            }
+            5 => { if n >= 2 { pen_line_by(mut p, s[n - 2], s[n - 1], mut out) }; n = 0 }
+            6 => { if n >= 1 { pen_line_by(mut p, s[n - 1], 0.0, mut out) }; n = 0 }
+            7 => { if n >= 1 { pen_line_by(mut p, 0.0, s[n - 1], mut out) }; n = 0 }
+            8 => { if n >= 6 { pen_curve_by(mut p, s[n - 6], s[n - 5], s[n - 4], s[n - 3], s[n - 2], s[n - 1], mut out) }; n = 0 }
+            30 => { if n >= 4 { pen_curve_by(mut p, 0.0, s[n - 4], s[n - 3], s[n - 2], s[n - 1], 0.0, mut out) }; n = 0 }
+            31 => { if n >= 4 { pen_curve_by(mut p, s[n - 4], 0.0, s[n - 3], s[n - 2], 0.0, s[n - 1], mut out) }; n = 0 }
+            9 => { pen_finish(mut p, mut out); n = 0 }
+            10 => {
+                if n == 0 { continue }
+                n -= 1
+                let i = s[n]
+                if i < 0.0 || i.to_u64() >= t.subrs.len() || depth_now >= 12 { bad = true; break }
+                let (a, len) = t.subrs[i.to_u64()]
+                if len == 0 { continue }
+                calls[depth_now] = c
+                depth_now += 1
+                c = t1_open(d, t, a, len)
+            }
+            11 => {
+                if depth_now == 0 { continue }
+                depth_now -= 1
+                c = calls[depth_now]
+            }
+            13 => {
+                if n >= 2 {
+                    width = .Some((s[n - 1], s[n - 2]))
+                    if width_only { return width }
+                    p.x = ox + s[n - 2]
+                }
+                n = 0
+            }
+            14 => { break }
+            12 => {
+                match c.next(d) {
+                    6 => {
+                        // seac: asb adx ady bchar achar
+                        if n >= 5 && depth == 0 {
+                            pen_finish(mut p, mut out)
+                            let sb = if width is .Some(w) { w.1 } else { 0.0 }
+                            let base = t1_standard(d, t, s[n - 2])
+                            let accent = t1_standard(d, t, s[n - 1])
+                            if base is .Some(k) { let _ = t1_run(d, t, k, ox, oy, false, 1, mut out) }
+                            if accent is .Some(k) { let _ = t1_run(d, t, k, ox + sb - s[n - 5] + s[n - 4], oy + s[n - 3], false, 1, mut out) }
+                        }
+                        return width
+                    }
+                    7 => {
+                        if n >= 4 {
+                            width = .Some((s[n - 2], s[n - 4]))
+                            if width_only { return width }
+                            p.x = ox + s[n - 4]
+                            p.y = oy + s[n - 3]
+                        }
+                        n = 0
+                    }
+                    12 => { if n >= 2 { s[n - 2] = if s[n - 1] != 0.0 { s[n - 2] / s[n - 1] } else { 0.0 }; n -= 1 } }
+                    16 => {
+                        if n < 2 { n = 0; continue }
+                        let which = s[n - 1].to_i32()
+                        let count = if s[n - 2] > 0.0 { std.num.min(s[n - 2].to_u64(), n - 2) } else { 0 }
+                        n -= 2
+                        let from = n - count
+                        n = from
+                        pn = 0
+                        match which {
+                            1 => { pen_begin(mut p, mut out); flex = true; marks = 0 }
+                            2 => { if flex && marks < 14 { fx[marks] = p.x; fx[marks + 1] = p.y; marks += 2 } }
+                            0 => {
+                                if flex && marks == 14 {
+                                    // The first of the seven points is only the reference.
+                                    pen_curve_to(mut p, fx[2], fx[3], fx[4], fx[5], fx[6], fx[7], mut out)
+                                    pen_curve_to(mut p, fx[8], fx[9], fx[10], fx[11], fx[12], fx[13], mut out)
+                                }
+                                flex = false
+                                // pop pop setcurrentpoint
+                                ps[0] = if count >= 1 { s[from + count - 1] } else { p.y }
+                                ps[1] = if count >= 2 { s[from + count - 2] } else { p.x }
+                                pn = 2
+                            }
+                            14 | 15 | 16 | 17 | 18 => {
+                                // blend: the values of the first design, and then the differences of the others
+                                let k: u64 = match which { 14 => 1, 15 => 2, 16 => 3, 17 => 4, _ => 6 }
+                                let designs = t.weights.len()
+                                if designs == 0 || count < k * designs { continue }
+                                for i in 0..k {
+                                    let v = s[from + i]
+                                    for j in 1..designs { v += s[from + k + i * (designs - 1) + j - 1] * t.weights[j] }
+                                    ps[k - 1 - i] = v
+                                }
+                                pn = k
+                            }
+                            _ => {
+                                // Hint replacement (3) answers its subroutine; for an unknown one, its arguments come back.
+                                let k = std.num.min(count, 32)
+                                for i in 0..k { ps[k - 1 - i] = s[from + i] }
+                                pn = k
+                            }
+                        }
+                    }
+                    17 => { if n < 64 { if pn > 0 { pn -= 1; s[n] = ps[pn] } else { s[n] = 0.0 }; n += 1 } }
+                    33 => { n = 0 }
+                    _ => { n = 0 }
+                }
+            }
+            _ => { n = 0 }
+        }
+    }
+    pen_finish(mut p, mut out)
+    if bad { out.ops.truncate(had.0); out.pts.truncate(had.1) }
+    width
+}
+
+priv fn t1_standard(d: [u8], t: Type1, code: f64) -> Option<u32> {
+    if code < 0.0 || code > 255.0 { return .None }
+    let i = encoding_index(.Standard, code.to_u8())
+    if i == NO_NAME { return .None }
+    t1_gid_by_name(d, t, name_str(i))
+}

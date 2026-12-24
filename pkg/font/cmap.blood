@@ -1,0 +1,366 @@
+/// CMaps: character codes of composite fonts to CIDs, and the CIDs of the Adobe collections to Unicode.
+namespace font
+
+/// Code to CID map of a Type0 font. `ranges` are in order of code length and code, and do not overlap.
+pub struct CMap { pub vertical: bool, pub ranges: Vec<CMapRange>, pub spaces: Vec<CodeSpace> }
+@derive(Copy, Eq) pub struct CMapRange { pub bytes: u8, pub lo: u32, pub hi: u32, pub cid: u32 }
+@derive(Copy, Eq) pub struct CodeSpace { pub bytes: u8, pub lo: u32, pub hi: u32 }
+
+const DELETED: u32 = 0xFFFFFFFF
+const MAX_SPACES: u64 = 256
+
+priv fn identity(vertical: bool) -> CMap {
+    CMap { vertical, ranges: [CMapRange { bytes: 2, lo: 0, hi: 65535, cid: 0 }], spaces: [CodeSpace { bytes: 2, lo: 0, hi: 65535 }] }
+}
+
+/// Predefined CMap by name (Identity-H/V and the ones in ISO 32000 table 118 that we carry).
+pub fn CMap.named(name: str) -> Option<CMap> {
+    if name == "Identity-H" || name == "Identity" { return .Some(identity(false)) }
+    if name == "Identity-V" { return .Some(identity(true)) }
+    let want: [u8] = name
+    let at: u64 = 0
+    let slot: u32 = 0
+    while at < CMAP_INDEX.len() {
+        let n = CMAP_INDEX[at].to_u64()
+        if n == want.len() && std.bytes.eq(CMAP_INDEX[at + 1..at + 1 + n], want) { return .Some(unpack(slot)) }
+        at += n + 5
+        slot += 1
+    }
+    .None
+}
+
+/// Offset in CMAP_DATA of a predefined CMap.
+priv fn packed_at(slot: u32) -> u64 {
+    let at: u64 = 0
+    for _ in 0..slot { at += CMAP_INDEX[at].to_u64() + 5 }
+    at += CMAP_INDEX[at].to_u64() + 1
+    le16(CMAP_INDEX[at..at + 4], 0).to_u64() | (le16(CMAP_INDEX[at..at + 4], 1).to_u64() << 16)
+}
+/// Each packed CMap may be the changes to an earlier one; the generator keeps those chains to 4 at most.
+priv fn unpack(slot: u32) -> CMap {
+    let d: [u8] = CMAP_DATA
+    let at = packed_at(slot)
+    let m = CMap { vertical: d[at] != 0, ranges: [], spaces: [] }
+    let base = d[at + 1].to_u32()
+    let spaces = d[at + 2].to_u64()
+    at += 3
+    for _ in 0..spaces {
+        let lo = le16(d[at + 1..at + 9], 0) | (le16(d[at + 1..at + 9], 1) << 16)
+        let hi = le16(d[at + 1..at + 9], 2) | (le16(d[at + 1..at + 9], 3) << 16)
+        m.spaces.push(CodeSpace { bytes: d[at], lo, hi })
+        at += 9
+    }
+    let own = unpack_ranges(d, at)
+    m.ranges = if base < slot { overlay(unpack(base).ranges, own) } else { own }
+    m
+}
+@overflow(wrap) priv fn unpack_ranges(d: [u8], from: u64) -> Vec<CMapRange> {
+    let at = from
+    let out: Vec<CMapRange> = []
+    for bytes in 1..5u32 {
+        let n = varint(d, mut at)
+        out.reserve(n.to_u64())
+        let next: u32 = 0
+        let want: u32 = 0
+        for _ in 0..n {
+            let lo = next + varint(d, mut at)
+            let k = varint(d, mut at)
+            let hi = lo + (k >> 1)
+            let cid = DELETED
+            if k & 1 == 0 {
+                cid = want + unzigzag(varint(d, mut at))
+                want = cid + (k >> 1) + 1
+            }
+            out.push(CMapRange { bytes: bytes.to_u8(), lo, hi, cid })
+            next = hi + 1
+        }
+    }
+    out
+}
+
+/// `over` on top of `base`, both in order and without overlaps; deletions take the code out.
+priv fn overlay(base: Vec<CMapRange>, over: Vec<CMapRange>) -> Vec<CMapRange> {
+    let out: Vec<CMapRange> = Vec.with_capacity(base.len() + over.len() * 2)
+    let k: u64 = 0
+    for b in base {
+        let lo = b.lo.to_u64()
+        let hi = b.hi.to_u64()
+        while k < over.len() && before(over[k], b) {
+            if over[k].cid != DELETED { out.push(over[k]) }
+            k += 1
+        }
+        // `over[k]` is now the first one that ends at or after the start of `b`.
+        let j = k
+        while j < over.len() && over[j].bytes == b.bytes && over[j].lo.to_u64() <= hi && lo <= hi {
+            let o = over[j]
+            if o.lo.to_u64() > lo { out.push(CMapRange { bytes: b.bytes, lo: lo.to_u32(), hi: o.lo - 1, cid: shift_cid(b, lo) }) }
+            lo = o.hi.to_u64() + 1
+            if o.hi.to_u64() > hi { break }
+            if o.cid != DELETED { out.push(o) }
+            j += 1
+        }
+        k = j
+        if lo <= hi { out.push(CMapRange { bytes: b.bytes, lo: lo.to_u32(), hi: b.hi, cid: shift_cid(b, lo) }) }
+    }
+    while k < over.len() {
+        if over[k].cid != DELETED { out.push(over[k]) }
+        k += 1
+    }
+    out
+}
+@inline @overflow(wrap) priv fn shift_cid(b: CMapRange, lo: u64) -> u32 { b.cid + (lo.to_u32() - b.lo) }
+@inline priv fn before(a: CMapRange, b: CMapRange) -> bool { a.bytes < b.bytes || (a.bytes == b.bytes && a.hi < b.lo) }
+
+/// Puts ranges in order; where they overlap, the one written last wins.
+priv fn flatten(move v: Vec<CMapRange>) -> Vec<CMapRange> {
+    let tidy = for i in 1..v.len() { if !before(v[i - 1], v[i]) { break false } } else { true }
+    if tidy { return v }
+    // (length and code, position): the keys sort as plain numbers
+    let keys: Vec<(u64, u32)> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { keys.push(((v[i].bytes.to_u64() << 32) | v[i].lo.to_u64(), i.to_u32())) }
+    keys.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<CMapRange> = Vec.with_capacity(v.len())
+    // Ranges open at `at`, as a heap with the last written on top.
+    let heap: Vec<u32> = []
+    let k: u64 = 0
+    let at: u64 = 0
+    while true {
+        while k < keys.len() && keys[k].0 <= at { heap_push(mut heap, keys[k].1); k += 1 }
+        while !heap.is_empty() && range_end(v[heap[0].to_u64()]) < at { heap_pop(mut heap) }
+        if heap.is_empty() {
+            if k >= keys.len() { break }
+            at = keys[k].0
+            continue
+        }
+        let r = v[heap[0].to_u64()]
+        let stop = range_end(r) + 1
+        if k < keys.len() && keys[k].0 < stop { stop = keys[k].0 }
+        let lo = (at & 0xFFFFFFFF)
+        let piece = CMapRange { bytes: r.bytes, lo: lo.to_u32(), hi: ((stop - 1) & 0xFFFFFFFF).to_u32(), cid: shift_cid(r, lo) }
+        let joined = false
+        if out.len() > 0 {
+            let p = out[out.len() - 1]
+            if p.bytes == piece.bytes && p.hi.to_u64() + 1 == lo && p.cid.to_u64() + lo - p.lo.to_u64() == piece.cid.to_u64() {
+                out[out.len() - 1].hi = piece.hi
+                joined = true
+            }
+        }
+        if !joined { out.push(piece) }
+        at = stop
+    }
+    out
+}
+@inline priv fn range_end(r: CMapRange) -> u64 { (r.bytes.to_u64() << 32) | r.hi.to_u64() }
+priv fn heap_push(mut h: Vec<u32>, x: u32) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 && h[(i - 1) / 2] < h[i] { h.swap(i, (i - 1) / 2); i = (i - 1) / 2 }
+}
+priv fn heap_pop(mut h: Vec<u32>) {
+    let n = h.len() - 1
+    h.swap(0, n)
+    h.truncate(n)
+    let i: u64 = 0
+    while i * 2 + 1 < n {
+        let c = i * 2 + 1
+        if c + 1 < n && h[c + 1] > h[c] { c += 1 }
+        if h[i] >= h[c] { break }
+        h.swap(i, c)
+        i = c
+    }
+}
+
+/// A code in angle brackets: its value and how many bytes it has, 0 for anything else.
+priv fn hex_code(w: [u8]) -> (u32, u8) {
+    let v: u32 = 0
+    let n: u32 = 0
+    if w.is_empty() || w[0] != '<' { return (0, 0) }
+    for c in w {
+        let h = hex(c)
+        if h == 255 { continue }
+        if n >= 8 { return (0, 0) }
+        v = (v << 4) | h.to_u32()
+        n += 1
+    }
+    // An odd digit at the end counts as if a 0 followed.
+    if n % 2 == 1 { v = v << 4; n += 1 }
+    (v, (n / 2).to_u8())
+}
+/// Tokens of a CMap file: like the ones of a font program, plus strings in angle brackets.
+priv fn cmap_token(d: [u8], mut s: Scan) -> [u8] {
+    while s.at < d.len() && is_space(d[s.at]) { s.at += 1 }
+    if s.at < d.len() && d[s.at] == '<' {
+        let a = s.at
+        if a + 1 < d.len() && d[a + 1] == '<' { s.at = a + 2; return d[a..a + 2] }
+        while s.at < d.len() && d[s.at] != '>' { s.at += 1 }
+        if s.at < d.len() { s.at += 1 }
+        return d[a..s.at]
+    }
+    if s.at < d.len() && d[s.at] == '>' { s.at += 1; return d[s.at - 1..s.at] }
+    let (a, b) = scan_next(mut s, d)
+    // Names and numbers may touch a string: `1<00>`
+    let i = a + 1
+    while i < b && d[a] != '(' { if d[i] == '<' || d[i] == '>' { s.at = i; return d[a..i] }; i += 1 }
+    d[a..b]
+}
+
+/// Embedded CMap stream; `usecmap` resolves through [[CMap.named]] or `base`.
+pub fn CMap.parse(data: [u8], base: Option<CMap>) -> CMap {
+    let m = CMap { vertical: false, ranges: [], spaces: [] }
+    let own: Vec<CMapRange> = []
+    let notdef: Vec<CMapRange> = []
+    let under: Option<CMap> = .None
+    let used = false
+    let s = Scan {}
+    let last: [u8] = data[0..0]
+    let wmode = false
+    while s.at < data.len() {
+        let w = cmap_token(data, mut s)
+        if w.is_empty() { break }
+        if wmode {
+            wmode = false
+            if is_digit(w[0]) { m.vertical = w[0] == '1' && w.len() == 1; continue }
+        }
+        if std.bytes.eq(w, b"/WMode") { wmode = true }
+        else if std.bytes.eq(w, b"usecmap") {
+            used = true
+            if last.len() > 1 && last[0] == '/' { under = CMap.named(std.text.from_utf8_lossy(last[1..last.len()])) }
+        } else if std.bytes.eq(w, b"begincodespacerange") {
+            while m.spaces.len() < MAX_SPACES {
+                let (lo, n) = hex_code(cmap_token(data, mut s))
+                if n == 0 { break }
+                let (hi, k) = hex_code(cmap_token(data, mut s))
+                if k == 0 { break }
+                m.spaces.push(CodeSpace { bytes: std.num.max(n, k), lo, hi })
+            }
+        } else if std.bytes.eq(w, b"begincidrange") || std.bytes.eq(w, b"beginnotdefrange") {
+            let nd = w[5] == 'n'
+            while true {
+                let (lo, n) = hex_code(cmap_token(data, mut s))
+                if n == 0 { break }
+                let (hi, k) = hex_code(cmap_token(data, mut s))
+                let cid = scan_int(mut s, data)
+                if k == 0 || cid is .None { break }
+                let c = std.num.clamp(cid ?? 0, 0, 0x7FFFFFFF).to_u32()
+                if hi < lo { continue }
+                if !nd { own.push(CMapRange { bytes: std.num.max(n, k), lo, hi, cid: c }) }
+                // The same CID for every code. Big ones only say what to do with codes that do not exist.
+                else if hi - lo < 256 { for v in lo..hi + 1 { notdef.push(CMapRange { bytes: n, lo: v, hi: v, cid: c }) } }
+            }
+        } else if std.bytes.eq(w, b"begincidchar") || std.bytes.eq(w, b"beginnotdefchar") {
+            let nd = w[5] == 'n'
+            while true {
+                let (lo, n) = hex_code(cmap_token(data, mut s))
+                if n == 0 { break }
+                let .Some(cid) = scan_int(mut s, data) else { break }
+                let r = CMapRange { bytes: n, lo, hi: lo, cid: std.num.clamp(cid, 0, 0x7FFFFFFF).to_u32() }
+                if nd { notdef.push(r) } else { own.push(r) }
+            }
+        }
+        last = w
+    }
+    // What the file says wins over its .notdef ranges, and both over the map that it builds on.
+    let all = if notdef.is_empty() { flatten(move own) } else { overlay(flatten(move notdef), flatten(move own)) }
+    let below: Vec<CMapRange> = []
+    if (used || base is .Some(_)) && under is .None { if base is .Some(b) { under = .Some(b.clone()) } }
+    if under is .Some(u) {
+        if m.spaces.is_empty() { m.spaces = u.spaces.clone() }
+        below = u.ranges.clone()
+        if !has_key(data, b"/WMode") { m.vertical = u.vertical }
+    }
+    m.ranges = if below.is_empty() { all } else { overlay(below, all) }
+    if m.spaces.is_empty() {
+        for n in 1..5u32 {
+            let k = n.to_u8()
+            if m.ranges.any({ r => r.bytes == k }) { m.spaces.push(CodeSpace { bytes: k, lo: 0, hi: if n == 4 { 0xFFFFFFFF } else { (1u32 << (n * 8)) - 1 } }) }
+        }
+        if m.spaces.is_empty() { m.spaces.push(CodeSpace { bytes: 2, lo: 0, hi: 65535 }) }
+    }
+    m
+}
+priv fn has_key(d: [u8], key: [u8]) -> bool { std.bytes.find(d, 0, d.len(), key) < d.len() }
+
+/// Whether the first `n` bytes of a code fit the range, byte by byte.
+@inline priv fn CodeSpace.fits(c: CodeSpace, code: u32, n: u32) -> bool {
+    let k = c.bytes.to_u32()
+    let i: u32 = 0
+    while i < n {
+        let shift = (k - 1 - i) * 8
+        let b = (code >> ((n - 1 - i) * 8)) & 255
+        if b < (c.lo >> shift) & 255 || b > (c.hi >> shift) & 255 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Next code at `at`: (code, bytes used >= 1, CID).
+pub fn CMap.next(m: CMap, s: [u8], at: u64) -> (u32, u64, u32) {
+    if at >= s.len() { return (0, 1, 0) }
+    let left = s.len() - at
+    let code: u32 = 0
+    for n in 1..5u32 {
+        if n.to_u64() > left { break }
+        code = (code << 8) | s[at + n.to_u64() - 1].to_u32()
+        for c in m.spaces { if c.bytes.to_u32() == n && c.fits(code, n) { return (code, n.to_u64(), m.lookup(n.to_u8(), code)) } }
+    }
+    // No such code. Skip as much as the closest code space would take: the longest partial match, or the shortest one.
+    let best: u32 = 0
+    let size: u32 = 0
+    let least: u32 = 4
+    for c in m.spaces {
+        let k: u32 = 0
+        let part: u32 = 0
+        while k < c.bytes.to_u32() && k.to_u64() < left {
+            part = (part << 8) | s[at + k.to_u64()].to_u32()
+            if !c.fits(part, k + 1) { break }
+            k += 1
+        }
+        if k > best { best = k; size = c.bytes.to_u32() }
+        if c.bytes.to_u32() < least { least = c.bytes.to_u32() }
+    }
+    if best == 0 { size = least }
+    let n = std.num.max(std.num.min(size.to_u64(), left), 1)
+    (rdn(s, at, n.to_u32()), n, 0)
+}
+
+/// CID of a code of `bytes` bytes, 0 when the map lacks it.
+pub fn CMap.lookup(m: CMap, bytes: u8, code: u32) -> u32 {
+    let r: [CMapRange] = m.ranges
+    let lo: u64 = 0
+    let hi = r.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = r[mid]
+        if e.bytes < bytes || (e.bytes == bytes && e.hi < code) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < r.len() && r[lo].bytes == bytes && r[lo].lo <= code { shift_cid(r[lo], code.to_u64()) } else { 0 }
+}
+
+/// Unicode for a CID of an Adobe collection ("Japan1", "GB1", "CNS1", "Korea1").
+pub fn cid_to_unicode(ordering: str, cid: u32) -> Option<u32> {
+    match ordering {
+        "Japan1" => cid_in(JAPAN1_AT, JAPAN1_UNI, cid),
+        "GB1" => cid_in(GB1_AT, GB1_UNI, cid),
+        "CNS1" => cid_in(CNS1_AT, CNS1_UNI, cid),
+        "Korea1" => cid_in(KOREA1_AT, KOREA1_UNI, cid),
+        "KR" => cid_in(KR_AT, KR_UNI, cid),
+        _ => .None,
+    }
+}
+@overflow(wrap) priv fn cid_in(starts: [u8], d: [u8], cid: u32) -> Option<u32> {
+    let block = (cid / 128).to_u64()
+    if block * 2 >= starts.len() { return .None }
+    let at = le16(starts, block).to_u64()
+    let end = if block * 2 + 2 < starts.len() { le16(starts, block + 1).to_u64() } else { d.len() }
+    let k = cid % 128
+    let want: u32 = 0
+    while at < end {
+        let h = varint(d, mut at)
+        let n = h >> 1
+        if h & 1 != 0 { want += unzigzag(varint(d, mut at)) }
+        if k < n { return if h & 1 != 0 { .Some(want + k) } else { .None } }
+        if h & 1 != 0 { want += n }
+        k -= n
+    }
+    .None
+}

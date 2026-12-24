@@ -1,0 +1,68 @@
+namespace font
+
+const STANDARD_14: [str; 14] = ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic",
+    "Times-BoldItalic", "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Symbol", "ZapfDingbats"]
+
+test "the 14 standard fonts draw every glyph of their encoding with the standard width" {
+    let p = geo.Path.new()
+    for name in STANDARD_14 {
+        let s = substitute(name, 0)?
+        assert s.face.kind == .Cff && !s.fake_bold && !s.fake_italic
+        for c in 33..255u32 {
+            let n = encoding_name(s.encoding, c.to_u8())
+            if n.is_empty() { continue }
+            let .Some(g) = s.face.gid_by_name(n) else { assert false; return }
+            p.clear()
+            s.face.outline(g, mut p)
+            if !(name == "Symbol" && c == 160) { assert !p.is_empty() }
+            let w = (s.face.advance(g) ?? 0.0) * 1000.0
+            let want = standard_width(name, n) ?? 0.0
+            // Some punctuation of the substitutes is wider or narrower; letters and digits are exact, but for one
+            // digit of the bold italic sans, 28 units narrow.
+            if n.len() == 1 || c < 58 { assert !(s.encoding is .Standard) || std.f64.abs(w - want) <= (if n == "five" { 28.0 } else { 2.0 }) }
+        }
+    }
+}
+
+test "the outline of a letter has the size of the letter" {
+    let s = substitute("Arial", 0)?
+    let p = geo.Path.new()
+    s.face.outline(s.face.gid_by_unicode(0x48) ?? 0, mut p)
+    let .Some(b) = p.bounds(geo.Mat.identity()) else { assert false; return }
+    assert b.y0 == 0.0 && b.y1 > 0.68 && b.y1 < 0.76
+    assert b.x0 > 0.05 && b.x1 < 0.7
+}
+
+priv fn pick(name: str, flags: i64) -> StandardFont { closest_font(name, flags) }
+
+test "names choose family, weight and slant" {
+    assert pick("ArialMT", 0) == StandardFont { family: .Sans, bold: false, italic: false }
+    assert pick("Arial-BoldItalicMT", 0) == StandardFont { family: .Sans, bold: true, italic: true }
+    assert pick("TimesNewRoman,Bold", 0) == StandardFont { family: .Serif, bold: true, italic: false }
+    assert pick("CourierNewPS-ItalicMT", 0) == StandardFont { family: .Fixed, bold: false, italic: true }
+    assert pick("Courier New", 0).family == .Fixed
+    assert pick("Calibri", 0).family == .Sans
+    assert pick("Verdana-Bold", 0) == StandardFont { family: .Sans, bold: true, italic: false }
+    assert pick("Georgia", 0).family == .Serif
+    assert pick("Unknown", 2).family == .Serif
+    assert pick("Unknown", 1).family == .Fixed
+    assert pick("Unknown", 0x40040) == StandardFont { family: .Sans, bold: true, italic: true }
+    assert pick("SymbolMT", 4).family == .Symbol
+    assert pick("ZapfDingbats", 4).family == .Dingbats
+    assert pick("HelveticaNeueLTStd-Bd", 32).bold && pick("MyriadPro-It", 0).italic && !pick("Kitty", 0).italic
+    assert pick("", 0).family == .Sans
+    assert standard_font("ArialNarrow") is .None
+}
+
+test "system candidates name files and members" {
+    assert system_fonts("Verdana-BoldItalic", 0)[0].path == "/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf"
+    assert system_fonts("Wingdings", 4)[0].path.ends_with("Wingdings.ttf")
+    assert system_fonts("ArialMT", 0).is_empty()
+    assert system_fonts("Unknown", 0).is_empty()
+    assert system_identity("Arial-ItalicMT", 4)[0].path.ends_with("Arial Italic.ttf")
+    assert windows_cid_to_unicode(36) == .Some(65) && windows_cid_to_unicode(2) is .None
+    assert system_cjk("GB1", "STSong-Light", 6)[0].name == "STSongti-SC-Regular"
+    assert system_cjk("Japan1", "MS-Gothic", 4)[0].path.ends_with("W3.ttc")
+    assert system_cjk("Identity", "X", 4).is_empty()
+    assert system_fallback(pick("Arial,Bold", 0))[0].path.ends_with("Arial Bold.ttf")
+}

@@ -1,0 +1,95 @@
+/// Codes of simple fonts to glyphs (ISO 32000 9.6.5), with the fallbacks that broken files need.
+namespace font
+
+/// What the PDF says about the codes of a simple font.
+pub struct SimpleEncoding {
+    /// /BaseEncoding, or /Encoding when it is a name. `.None` leaves the codes to the font program.
+    pub base: Option<Encoding> = .None
+    /// /Differences, as code and glyph name; the last one wins.
+    pub differences: Vec<(u8, str)> = []
+    /// Flag 3 (Symbolic) of the descriptor.
+    pub symbolic: bool = false
+}
+
+/// Glyph of each of the 256 codes, 0 (`.notdef`) for the ones without any.
+pub fn Face.simple_gids(f: Face, e: SimpleEncoding) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    let named: Vec<u32> = Vec.filled(256, NO_NAME)
+    for k in 0..e.differences.len() { named[e.differences[k].0.to_u64()] = k.to_u32() }
+    for c in 0..256u32 {
+        let k = named[c.to_u64()]
+        if k == NO_NAME && f.kind is .Cff && !f.cff.cid && e.base is .Some(b) {
+            // The usual case, without going through the text of the name.
+            let i = encoding_index(b, c.to_u8())
+            let g = if i == NO_NAME { 0 } else { cff_gid_by_sid(f.data, f.cff, le16(NAME_SID, i.to_u64())) }
+            if i == NO_NAME || g != 0 { out[c.to_u64()] = g; continue }
+        }
+        let name = if k != NO_NAME { e.differences[k.to_u64()].1.clone() } else if e.base is .Some(b) { encoding_name(b, c.to_u8()) } else { "" }
+        let g: u32 = if f.kind is .TrueType {
+            if name.is_empty() { plain_gid(f, c, e.symbolic && e.base is .None, e.base is .Some(_)) } else { truetype_gid(f, c, name, e.symbolic) }
+        } else if name.is_empty() {
+            // With a base encoding, a code that it leaves empty has no glyph.
+            if e.base is .Some(_) { 0 } else { f.gid_by_code(c) ?? 0 }
+        } else { named_gid(f, name) }
+        out[c.to_u64()] = g
+    }
+    out
+}
+
+/// Glyph of a name in a program whose glyphs have names, 0 when it lacks it.
+priv fn named_gid(f: Face, name: str) -> u32 {
+    if name == ".notdef" { return 0 }
+    if f.gid_by_name(name) is .Some(g) { return g }
+    // Another name for the same character: `Delta` and `uni0394`, `space` and `nbspace`.
+    if name_to_unicode(name) is .Some(u) { return f.gid_by_unicode(u) ?? 0 }
+    0
+}
+
+/// Glyph of a code without a name. A (3,0) subtable leaves the others out, and nonsymbolic fonts take the code as Unicode.
+priv fn plain_gid(f: Face, code: u32, symbolic: bool, encoded: bool) -> u32 {
+    if f.sfnt.cmap30 != 0 { return symbol_lookup(f.data, f.sfnt.cmap30, code) }
+    if !symbolic && f.sfnt.cmap_uni != 0 { return cmap_lookup(f.data, f.sfnt.cmap_uni, code) }
+    // Without any subtable the code is the glyph, unless the PDF gives names and the font has them too.
+    if encoded && f.sfnt.cmap10 == 0 && f.sfnt.post != 0 { return 0 }
+    f.gid_by_code(code) ?? 0
+}
+
+/// The code itself only counts in symbolic fonts and where names cannot help: other readers draw `.notdef` for a name that
+/// the font lacks, even when its (1,0) subtable has some glyph at that code.
+priv fn truetype_gid(f: Face, code: u32, name: str, symbolic: bool) -> u32 {
+    let uni = f.sfnt.cmap_uni != 0
+    let by_code = if f.sfnt.cmap30 != 0 { symbolic || !uni } else { symbolic && !uni && f.sfnt.cmap10 != 0 }
+    if by_code {
+        let g = plain_gid(f, code, symbolic, false)
+        if g != 0 { return g }
+        if symbolic { return f.gid_by_name(name) ?? 0 }
+    }
+    if name == ".notdef" { return 0 }
+    let u = name_to_unicode(name) ?? 0
+    if u != 0 {
+        if uni {
+            if f.gid_by_unicode(u) is .Some(g) { return g }
+        } else if f.sfnt.cmap10 != 0 && mac_lookup(f, u) is .Some(g) { return g }
+    }
+    if f.gid_by_name(name) is .Some(g) { return g }
+    if numbered(name) is .Some(g) && g < f.glyphs { return g }
+    if u != 0 && f.gid_by_unicode(u) is .Some(g) { return g }
+    if uni || f.sfnt.cmap10 != 0 || f.sfnt.post != 0 { 0 } else { f.gid_by_code(code) ?? 0 }
+}
+
+/// Names that only count glyphs, such as `g12`, `glyph12`, `cid12` or `index12`.
+priv fn numbered(name: str) -> Option<u32> {
+    let d: [u8] = name
+    let i: u64 = 0
+    while i < d.len() && !is_digit(d[i]) { i += 1 }
+    let w = d[0..i]
+    if !(std.bytes.eq(w, b"g") || std.bytes.eq(w, b"G") || std.bytes.eq(w, b"glyph") || std.bytes.eq(w, b"cid") || std.bytes.eq(w, b"index") || std.bytes.eq(w, b"gid")) { return .None }
+    if i == d.len() || d.len() - i > 5 { return .None }
+    let v: u32 = 0
+    while i < d.len() {
+        if !is_digit(d[i]) { return .None }
+        v = v * 10 + (d[i] - '0').to_u32()
+        i += 1
+    }
+    .Some(v)
+}

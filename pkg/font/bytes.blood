@@ -1,0 +1,52 @@
+/// Big-endian reads that answer 0 past the end, so damaged tables never trap.
+namespace font
+
+@inline priv fn rd8(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+@inline @overflow(wrap) priv fn rd16(d: [u8], at: u64) -> u32 {
+    let n = d.len()
+    if at < n && n - at >= 2 { std.bytes.load_u16_be(d, at).to_u32() } else { 0 }
+}
+@inline @overflow(wrap) priv fn rd32(d: [u8], at: u64) -> u32 {
+    let n = d.len()
+    if at < n && n - at >= 4 { std.bytes.load_u32_be(d, at) } else { 0 }
+}
+/// Signed 16-bit value.
+@inline priv fn rs16(d: [u8], at: u64) -> i32 { rd16(d, at).to_i16().to_i32() }
+/// Little-endian u16 at index `i` of a packed constant.
+@inline priv fn le16(d: [u8], i: u64) -> u32 {
+    let at = i * 2
+    if at + 1 < d.len() { d[at].to_u32() | (d[at + 1].to_u32() << 8) } else { 0 }
+}
+/// `n` bytes, 0 to 4, big-endian.
+@inline priv fn rdn(d: [u8], at: u64, n: u32) -> u32 {
+    let v: u32 = 0
+    for i in 0..n.to_u64() { v = (v << 8) | rd8(d, at + i) }
+    v
+}
+/// The part of `d` from `at` that is `len` long, cut where the data ends.
+@inline priv fn cut(d: [u8], at: u64, len: u64) -> [u8] {
+    let n = d.len()
+    if at >= n { return d[0..0] }
+    if len > n - at { d[at..n] } else { d[at..at + len] }
+}
+@inline priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0 }
+@inline priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// Value of a hexadecimal digit, or 255.
+@inline priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+/// Reads a LEB128 number of a generated table and moves `at` past it.
+@inline priv fn varint(d: [u8], mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while at < d.len() && shift < 32 {
+        let b = d[at].to_u32()
+        at += 1
+        v = v | ((b & 127) << shift)
+        if b < 128 { break }
+        shift += 7
+    }
+    v
+}
+@inline @overflow(wrap) priv fn unzigzag(v: u32) -> u32 { (v >> 1) ^ (0 - (v & 1)) }

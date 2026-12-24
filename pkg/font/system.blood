@@ -1,0 +1,85 @@
+/// Where the system keeps fonts that a PDF names but does not embed. Optional: this package reads no files, so the caller
+/// tries the paths in order and hands the bytes to [[Face.parse_named]].
+namespace font
+
+pub struct SystemFont {
+    pub path: str
+    /// Font of the collection, for [[Face.parse_named]]; empty for a file with one font.
+    pub name: str = ""
+}
+
+const SUPPLEMENTAL: str = "/System/Library/Fonts/Supplemental/"
+const NOTO_CJK: str = "/usr/share/fonts/opentype/noto/NotoSansCJK-"
+const NOTO_SERIF_CJK: str = "/usr/share/fonts/opentype/noto/NotoSerifCJK-"
+
+/// Candidates for a simple font, or for a composite one without an Adobe collection. The standard 14 and their aliases
+/// answer nothing: the built-in faces stand for them ([[substitute]]).
+pub fn system_fonts(base_font: str, flags: i64) -> Vec<SystemFont> {
+    if standard_font(base_font) is .Some(_) { return [] }
+    let f = fold(base_font)
+    let n: [u8] = f.all
+    let s = closest_font(base_font, flags)
+    // (start of the folded name, file name, whether it comes in four styles, in regular and bold, or alone)
+    for (w, file, styles) in [
+            ("arialnarrow", "Arial Narrow", 4u8), ("arialblack", "Arial Black", 1u8), ("arialunicode", "Arial Unicode", 1u8), ("arialroundedmtbold", "Arial Rounded Bold", 1u8),
+            ("verdana", "Verdana", 4u8), ("georgia", "Georgia", 4u8), ("trebuchet", "Trebuchet MS", 4u8), ("tahoma", "Tahoma", 2u8),
+            ("comicsans", "Comic Sans MS", 2u8), ("impact", "Impact", 1u8), ("webdings", "Webdings", 1u8), ("wingdings2", "Wingdings 2", 1u8),
+            ("wingdings3", "Wingdings 3", 1u8), ("wingdings", "Wingdings", 1u8)] {
+        if !std.bytes.starts_with(n, w) { continue }
+        let path = "$SUPPLEMENTAL$file"
+        if styles >= 2 && s.bold { path.push(" Bold") }
+        if styles == 4 && s.italic { path.push(" Italic") }
+        path.push(".ttf")
+        return [SystemFont { path }]
+    }
+    []
+}
+
+/// Candidates for a composite font with Identity ordering that is not embedded. Its CIDs are glyphs of the very font that it
+/// names, so the standard names need the real file too: glyph = CID. Without one, [[windows_cid_to_unicode]] still finds the
+/// letters in a substitute.
+pub fn system_identity(base_font: str, flags: i64) -> Vec<SystemFont> {
+    if standard_font(base_font) is .Some(s) { return system_fallback(s) }
+    system_fonts(base_font, flags)
+}
+
+/// Character of a glyph number in the usual Windows fonts (Arial, Times New Roman, Courier New, Verdana...): ASCII from 3 on.
+pub fn windows_cid_to_unicode(cid: u32) -> Option<u32> { if cid >= 3 && cid <= 97 { .Some(cid + 29) } else { .None } }
+
+/// The face to draw characters that a substitute lacks (Greek, Cyrillic, Hebrew...): the widest one of the same style.
+pub fn system_fallback(s: StandardFont) -> Vec<SystemFont> {
+    let path = match s.family { .Serif => "${SUPPLEMENTAL}Times New Roman", .Fixed => "${SUPPLEMENTAL}Courier New", _ => "${SUPPLEMENTAL}Arial" }
+    let linux = match s.family { .Serif => "/usr/share/fonts/truetype/dejavu/DejaVuSerif", .Fixed => "/usr/share/fonts/truetype/dejavu/DejaVuSansMono", _ => "/usr/share/fonts/truetype/dejavu/DejaVuSans" }
+    if s.bold { path.push(" Bold"); linux.push("-Bold") }
+    if s.italic { path.push(" Italic") }
+    path.push(".ttf")
+    linux.push(".ttf")
+    [SystemFont { path }, SystemFont { path: linux }]
+}
+
+/// Candidates for a font of an Adobe collection ("Japan1", "GB1", "CNS1", "Korea1", "KR"). CIDs reach their glyphs through
+/// [[cid_to_unicode]] and [[Face.gid_by_unicode]].
+pub fn system_cjk(ordering: str, base_font: str, flags: i64) -> Vec<SystemFont> {
+    let f = fold(base_font)
+    let n: [u8] = f.all
+    let bold = has(n, b"bold") || has(n, b"heavy") || has(n, b"black") || flags & 0x40000 != 0
+    let gothic = has(n, b"gothic") || has(n, b"kaku") || has(n, b"hei") && !has(n, b"heisei") || has(n, b"sans")
+    let serif = !gothic && (flags & 2 != 0 || has(n, b"min") || has(n, b"song") || has(n, b"sun") || has(n, b"myeong") || has(n, b"batang") || has(n, b"ryumin"))
+    let weight = if bold { "Bold" } else { "Regular" }
+    let noto = if serif { NOTO_SERIF_CJK } else { NOTO_CJK }
+    let family = if serif { "NotoSerifCJK" } else { "NotoSansCJK" }
+    let pack = "$noto$weight.ttc"
+    match ordering {
+        "Japan1" => {
+            if serif { return [SystemFont { path: "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc", name: if bold { "HiraMinProN-W6" } else { "HiraMinProN-W3" } }, SystemFont { path: pack, name: "${family}jp-$weight" }] }
+            [SystemFont { path: if bold { "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc" } else { "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc" } }, SystemFont { path: pack, name: "${family}jp-$weight" }]
+        }
+        "GB1" => {
+            if serif { return [SystemFont { path: "${SUPPLEMENTAL}Songti.ttc", name: if bold { "STSongti-SC-Bold" } else { "STSongti-SC-Regular" } }, SystemFont { path: pack, name: "${family}sc-$weight" }] }
+            [SystemFont { path: "/System/Library/Fonts/Hiragino Sans GB.ttc", name: if bold { "HiraginoSansGB-W6" } else { "HiraginoSansGB-W3" } }, SystemFont { path: pack, name: "${family}sc-$weight" }]
+        }
+        "CNS1" => [SystemFont { path: "/System/Library/Fonts/STHeiti Medium.ttc", name: "STHeitiTC-Medium" }, SystemFont { path: pack, name: "${family}tc-$weight" }],
+        "Korea1" | "KR" => [SystemFont { path: "/System/Library/Fonts/AppleSDGothicNeo.ttc", name: if bold { "AppleSDGothicNeo-Bold" } else { "AppleSDGothicNeo-Regular" } }, SystemFont { path: pack, name: "${family}kr-$weight" }],
+        _ => [],
+    }
+}

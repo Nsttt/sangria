@@ -1,0 +1,376 @@
+/// Compact Font Format: headers, INDEX and DICT data, charsets and encodings (Adobe Technical Note 5176).
+/// All offsets kept here are absolute positions in the data of the face.
+namespace font
+
+/// An INDEX: `count` objects whose offsets, `size` bytes each, start at `at`. Offset 1 is the byte at `base + 1`.
+@derive(Copy) priv struct Index { count: u32 = 0, size: u32 = 1, at: u64 = 0, base: u64 = 0 }
+
+/// A Private DICT with the matrix of its font dictionary.
+priv struct Fd {
+    subrs: Index = Index {}
+    default_w: f64 = 0.0
+    nominal_w: f64 = 0.0
+    m: Xform = MILLI
+}
+const MILLI: Xform = Xform { a: 0.001, b: 0.0, c: 0.0, d: 0.001, e: 0.0, f: 0.0 }
+
+priv struct Cff {
+    end: u64 = 0
+    strings: Index = Index {}
+    gsubrs: Index = Index {}
+    chars: Index = Index {}
+    /// 0, 1 or 2 for the predefined ones.
+    charset: u64 = 0
+    encoding: u64 = 0
+    cid: bool = false
+    /// 0 when there is none.
+    fdselect: u64 = 0
+    fds: Vec<Fd> = []
+}
+@inline priv fn cff_glyphs(c: Cff) -> u32 { std.num.min(c.chars.count, 65535) }
+
+/// Reads an INDEX header and answers it with the position after its data.
+priv fn read_index(d: [u8], at: u64, end: u64) -> (Index, u64) {
+    let n = rd16(d, at)
+    if n == 0 || at + 3 > end { return (Index {}, at + 2) }
+    let size = rd8(d, at + 2)
+    if size == 0 || size > 4 { return (Index {}, end) }
+    let first = at + 3
+    // A count past the end of the data is cut to the offsets that exist.
+    let fit = (end - std.num.min(first, end)) / size.to_u64()
+    let count = n
+    if fit < n.to_u64() + 1 { count = if fit > 1 { (fit - 1).to_u32() } else { 0 } }
+    let base = first + (n.to_u64() + 1) * size.to_u64() - 1
+    let last = rdn(d, first + n.to_u64() * size.to_u64(), size).to_u64()
+    (Index { count, size, at: first, base }, std.num.min(base + last, end))
+}
+/// Range of object `i`, empty when it is missing or damaged.
+@inline priv fn index_get(x: Index, d: [u8], i: u32) -> (u64, u64) {
+    if i >= x.count { return (0, 0) }
+    let e = x.at + i.to_u64() * x.size.to_u64()
+    let a = x.base + rdn(d, e, x.size).to_u64()
+    let b = x.base + rdn(d, e + x.size.to_u64(), x.size).to_u64()
+    if a > d.len() || b < a { return (0, 0) }
+    (a, std.num.min(b, d.len()))
+}
+
+/// What the DICTs of a font program say. Offsets are still relative to the start of the CFF.
+priv struct Dict {
+    ros: bool = false
+    charset: u64 = 0
+    encoding: u64 = 0
+    chars: u64 = 0
+    private: u64 = 0
+    private_len: u64 = 0
+    fdarray: u64 = 0
+    fdselect: u64 = 0
+    subrs: u64 = 0
+    default_w: f64 = 0.0
+    nominal_w: f64 = 0.0
+    matrix: Option<Xform> = .None
+}
+
+priv fn offset_of(v: f64) -> u64 { if v > 0.0 { v.to_u64() } else { 0 } }
+
+priv fn read_dict(d: [u8]) -> Dict {
+    let r = Dict {}
+    let s: [f64; 48] = [0.0; 48]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i].to_u32()
+        i += 1
+        if b <= 21 {
+            let op = b
+            if b == 12 { op = 256 + rd8(d, i); i += 1 }
+            let top = if n > 0 { s[n - 1] } else { 0.0 }
+            match op {
+                15 => { r.charset = offset_of(top) }
+                16 => { r.encoding = offset_of(top) }
+                17 => { r.chars = offset_of(top) }
+                18 => if n >= 2 { r.private_len = offset_of(s[n - 2]); r.private = offset_of(top) },
+                19 => { r.subrs = offset_of(top) }
+                20 => { r.default_w = top }
+                21 => { r.nominal_w = top }
+                263 => if n >= 6 { r.matrix = sane_matrix(Xform { a: s[0], b: s[1], c: s[2], d: s[3], e: s[4], f: s[5] }) },
+                286 => { r.ros = true }
+                292 => { r.fdarray = offset_of(top) }
+                293 => { r.fdselect = offset_of(top) }
+                _ => {}
+            }
+            n = 0
+            continue
+        }
+        let v: f64 = 0.0
+        if b >= 32 && b <= 246 { v = (b.to_i32() - 139).to_f64() }
+        else if b >= 247 && b <= 250 { v = ((b.to_i32() - 247) * 256 + rd8(d, i).to_i32() + 108).to_f64(); i += 1 }
+        else if b >= 251 && b <= 254 { v = (0 - (b.to_i32() - 251) * 256 - rd8(d, i).to_i32() - 108).to_f64(); i += 1 }
+        else if b == 28 { v = rs16(d, i).to_f64(); i += 2 }
+        else if b == 29 { v = rd32(d, i).to_i32().to_f64(); i += 4 }
+        else if b == 30 { v = read_real(d, mut i) }
+        else { continue }
+        if n < 48 { s[n] = v; n += 1 }
+    }
+    r
+}
+/// A matrix that would draw something, or nothing.
+priv fn sane_matrix(m: Xform) -> Option<Xform> {
+    let k = m.a * m.d - m.b * m.c
+    if std.f64.is_finite(k) && k != 0.0 && std.f64.is_finite(m.e + m.f) { .Some(m) } else { .None }
+}
+/// Packed decimal number.
+priv fn read_real(d: [u8], mut i: u64) -> f64 {
+    let b = std.bytes.Bytes.new()
+    let done = false
+    while !done && i < d.len() && b.len() < 40 {
+        let v = d[i]
+        i += 1
+        for h in [v >> 4, v & 15] {
+            if done { continue }
+            match h {
+                10 => { b.push_byte('.') }
+                11 => { b.push_byte('E') }
+                12 => { b.push_byte('E'); b.push_byte('-') }
+                14 => { b.push_byte('-') }
+                15 => { done = true }
+                13 => {}
+                _ => { b.push_byte('0' + h) }
+            }
+        }
+    }
+    decimal(b)
+}
+
+/// Number of a DICT, a PostScript program or a CMap; 0 for anything else.
+priv fn decimal(d: [u8]) -> f64 {
+    let i: u64 = 0
+    let neg = false
+    if i < d.len() && (d[i] == '-' || d[i] == '+') { neg = d[i] == '-'; i += 1 }
+    let v: f64 = 0.0
+    let scale: i32 = 0
+    let dot = false
+    while i < d.len() {
+        let c = d[i]
+        if is_digit(c) { v = v * 10.0 + (c - '0').to_f64(); if dot { scale -= 1 } }
+        else if c == '.' && !dot { dot = true }
+        else { break }
+        i += 1
+    }
+    if i < d.len() && (d[i] == 'e' || d[i] == 'E') {
+        i += 1
+        let down = false
+        if i < d.len() && (d[i] == '-' || d[i] == '+') { down = d[i] == '-'; i += 1 }
+        let e: i32 = 0
+        while i < d.len() && is_digit(d[i]) && e < 1000 { e = e * 10 + (d[i] - '0').to_i32(); i += 1 }
+        scale += if down { -e } else { e }
+    }
+    if scale < -300 || scale > 300 { return 0.0 }
+    while scale > 0 { v = v * 10.0; scale -= 1 }
+    let k: f64 = 1.0
+    while scale < 0 { k = k * 10.0; scale += 1 }
+    v = v / k
+    if neg { -v } else { v }
+}
+
+/// `scale` maps units to ems when no FontMatrix does.
+priv fn parse_cff(d: [u8], start: u64, len: u64, scale: f64) -> Cff {
+    let end = start + len
+    let c = Cff { end }
+    let hdr = rd8(d, start + 2).to_u64()
+    if hdr < 4 { hdr = 4 }
+    let (_, tops_at) = read_index(d, start + hdr, end)
+    let (tops, strings_at) = read_index(d, tops_at, end)
+    let (strings, gsubrs_at) = read_index(d, strings_at, end)
+    let (gsubrs, _) = read_index(d, gsubrs_at, end)
+    let (a, b) = index_get(tops, d, 0)
+    let top = read_dict(d[a..b])
+    if top.chars == 0 { return c }
+    c.strings = strings
+    c.gsubrs = gsubrs
+    c.cid = top.ros
+    let (chars, _) = read_index(d, start + top.chars, end)
+    c.chars = chars
+    c.charset = if top.charset > 2 { start + top.charset } else { top.charset }
+    c.encoding = if top.encoding > 1 { start + top.encoding } else { top.encoding }
+    if top.ros || top.fdarray != 0 {
+        if top.fdselect != 0 { c.fdselect = start + top.fdselect }
+        let (fonts, _) = read_index(d, start + top.fdarray, end)
+        for i in 0..std.num.min(fonts.count, 256) {
+            let (fa, fb) = index_get(fonts, d, i)
+            let f = read_dict(d[fa..fb])
+            c.fds.push(read_private(d, start, end, f, top.matrix, scale))
+        }
+        if !c.fds.is_empty() { return c }
+    }
+    c.fds.push(read_private(d, start, end, top, .None, scale))
+    c
+}
+
+priv fn read_private(d: [u8], start: u64, end: u64, f: Dict, outer: Option<Xform>, scale: f64) -> Fd {
+    let r = Fd { m: Xform { a: scale, b: 0.0, c: 0.0, d: scale, e: 0.0, f: 0.0 } }
+    if f.private != 0 {
+        let at = start + f.private
+        let p = read_dict(cut(d, at, f.private_len))
+        r.default_w = p.default_w
+        r.nominal_w = p.nominal_w
+        if p.subrs != 0 { let (x, _) = read_index(d, at + p.subrs, end); r.subrs = x }
+    }
+    match f.matrix {
+        .Some(m) => {
+            r.m = m
+            if outer is .Some(o) {
+                r.m = xform_then(m, o)
+                // Both already scale to ems: one of them is redundant.
+                let k = std.f64.max(std.f64.abs(m.d), std.f64.abs(o.d))
+                if k < 0.5 && k > 0.0 { let u = 1.0 / k; r.m = xform_then(r.m, Xform { a: u, b: 0.0, c: 0.0, d: u, e: 0.0, f: 0.0 }) }
+            }
+        }
+        .None => if outer is .Some(o) { r.m = o },
+    }
+    r
+}
+
+/// Font dictionary of a glyph.
+priv fn cff_fd(c: Cff, d: [u8], gid: u32) -> u64 {
+    if c.fdselect == 0 || c.fds.len() < 2 { return 0 }
+    let i: u32 = 0
+    match rd8(d, c.fdselect) {
+        0 => { i = rd8(d, c.fdselect + 1 + gid.to_u64()) }
+        3 => {
+            // the last range that starts at or before the glyph
+            let lo: u64 = 0
+            let hi = rd16(d, c.fdselect + 1).to_u64()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if rd16(d, c.fdselect + 3 + mid * 3) <= gid { lo = mid + 1 } else { hi = mid }
+            }
+            if lo > 0 { i = rd8(d, c.fdselect + 3 + (lo - 1) * 3 + 2) }
+        }
+        _ => {}
+    }
+    if i.to_u64() < c.fds.len() { i.to_u64() } else { 0 }
+}
+
+/// SID (or CID) of a glyph.
+priv fn cff_sid(c: Cff, d: [u8], gid: u32) -> u32 {
+    if gid == 0 { return 0 }
+    if c.charset <= 2 {
+        if c.cid || c.charset == 0 { return gid }
+        let t: [u8] = if c.charset == 1 { CFF_EXPERT } else { CFF_EXPERT_SUBSET }
+        return le16(t, gid.to_u64())
+    }
+    let format = rd8(d, c.charset)
+    if format == 0 { return rd16(d, c.charset + 1 + (gid.to_u64() - 1) * 2) }
+    let step: u64 = if format == 1 { 3 } else { 4 }
+    let at = c.charset + 1
+    let g: u32 = 1
+    while at < c.end {
+        let n = (if format == 1 { rd8(d, at + 2) } else { rd16(d, at + 2) }) + 1
+        if gid - g < n { return rd16(d, at) + (gid - g) }
+        g += n
+        at += step
+    }
+    0
+}
+/// Glyph of a SID (or CID), 0 when the charset lacks it.
+priv fn cff_gid_by_sid(d: [u8], c: Cff, sid: u32) -> u32 {
+    let n = cff_glyphs(c)
+    if sid == 0 { return 0 }
+    if c.charset <= 2 {
+        if c.cid || c.charset == 0 { return if sid < n { sid } else { 0 } }
+        for g in 1..n { if cff_sid(c, d, g) == sid { return g } }
+        return 0
+    }
+    let format = rd8(d, c.charset)
+    let at = c.charset + 1
+    if format == 0 {
+        // Mostly in order: try the place it has when nothing is missing before it, then bisect, then look at all.
+        let lo: u32 = 1
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let v = rd16(d, at + (mid.to_u64() - 1) * 2)
+            if v == sid { return mid }
+            if v < sid { lo = mid + 1 } else { hi = mid }
+        }
+        for g in 1..n { if rd16(d, at + (g.to_u64() - 1) * 2) == sid { return g } }
+        return 0
+    }
+    let step: u64 = if format == 1 { 3 } else { 4 }
+    let g: u32 = 1
+    while g < n && at < c.end {
+        let first = rd16(d, at)
+        let k = (if format == 1 { rd8(d, at + 2) } else { rd16(d, at + 2) }) + 1
+        if sid >= first && sid - first < k {
+            let r = g + (sid - first)
+            return if r < n { r } else { 0 }
+        }
+        g += k
+        at += step
+    }
+    0
+}
+
+/// String of a SID.
+priv fn cff_string(d: [u8], c: Cff, sid: u32) -> str {
+    if sid < 391 { return name_str(le16(CFF_STRINGS, sid.to_u64())) }
+    let (a, b) = index_get(c.strings, d, sid - 391)
+    std.text.from_utf8_lossy(d[a..b])
+}
+
+priv fn cff_gid_by_name(d: [u8], c: Cff, name: [u8]) -> Option<u32> {
+    if std.bytes.eq(name, b".notdef") { return .Some(0) }
+    let i = name_index(name)
+    if i != NO_NAME {
+        let s = le16(NAME_SID, i.to_u64())
+        if s != NO_NAME {
+            let g = cff_gid_by_sid(d, c, s)
+            if g != 0 { return .Some(g) }
+        }
+    }
+    for s in 0..c.strings.count {
+        let (a, b) = index_get(c.strings, d, s)
+        if b - a == name.len() && std.bytes.eq(d[a..b], name) {
+            let g = cff_gid_by_sid(d, c, s + 391)
+            if g != 0 { return .Some(g) }
+        }
+    }
+    .None
+}
+
+/// Glyph of a code by the built-in encoding, or 0.
+priv fn cff_gid_by_code(d: [u8], c: Cff, code: u32) -> u32 {
+    if code > 255 { return 0 }
+    if c.encoding == 0 {
+        let i = encoding_index(.Standard, code.to_u8())
+        if i == NO_NAME { return 0 }
+        return cff_gid_by_name(d, c, name_str(i)) ?? 0
+    }
+    if c.encoding == 1 { return cff_gid_by_sid(d, c, le16(CFF_EXPERT_ENCODING, code.to_u64())) }
+    let format = rd8(d, c.encoding)
+    let n = rd8(d, c.encoding + 1)
+    let at = c.encoding + 2
+    let found: u32 = 0
+    if format & 127 == 0 {
+        for i in 0..n { if rd8(d, at + i.to_u64()) == code { found = i + 1 } }
+        at += n.to_u64()
+    } else {
+        let g: u32 = 1
+        for i in 0..n.to_u64() {
+            let first = rd8(d, at + i * 2)
+            let k = rd8(d, at + i * 2 + 1)
+            if code >= first && code - first <= k { found = g + (code - first) }
+            g += k + 1
+        }
+        at += n.to_u64() * 2
+    }
+    if format & 128 != 0 {
+        for i in 0..rd8(d, at).to_u64() {
+            if rd8(d, at + 1 + i * 3) == code {
+                let g = cff_gid_by_sid(d, c, rd16(d, at + 2 + i * 3))
+                if g != 0 { found = g }
+            }
+        }
+    }
+    if found < cff_glyphs(c) { found } else { 0 }
+}

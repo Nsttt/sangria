@@ -1,0 +1,286 @@
+/// TrueType outlines: simple glyphs straight from the bytes to the path, and composites. No instructions are run.
+namespace font
+
+/// Affine map of glyph units to ems.
+@derive(Copy) priv struct Xform { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+/// Work left for one glyph: hostile composites can name each other exponentially many times.
+@derive(Copy) priv struct GlyfBudget { parts: u32 = 512, points: u32 = 400000, endless: bool = false }
+
+const GLYF_DEPTH: u32 = 8
+
+/// Where the data of a glyph starts and ends; an empty range for a glyph without outline.
+priv fn glyf_range(d: [u8], s: Sfnt, gid: u32) -> (u64, u64) {
+    let i = gid.to_u64()
+    if i >= s.loca_n { return (0, 0) }
+    let from: u64 = if s.loca_long { rd32(d, s.loca + i * 4).to_u64() } else { rd16(d, s.loca + i * 2).to_u64() * 2 }
+    let to = s.glyf_len
+    if i + 1 < s.loca_n { to = if s.loca_long { rd32(d, s.loca + i * 4 + 4).to_u64() } else { rd16(d, s.loca + i * 2 + 2).to_u64() * 2 } }
+    if from == to || from >= s.glyf_len { return (0, 0) }
+    // Offsets out of order: the glyph itself says where it ends.
+    if to < from || to > s.glyf_len { to = s.glyf_len }
+    (s.glyf + from, s.glyf + to)
+}
+
+priv fn glyf_outline(d: [u8], s: Sfnt, gid: u32, mut out: geo.Path) {
+    let (at, end) = glyf_range(d, s, gid)
+    if end - at < 10 { return }
+    // The left side bearing places the glyph, whatever the coordinates say (`head` flag bit 1 is not trusted).
+    let shift: f64 = 0.0
+    if s.hmetrics > 0 {
+        let h = s.hmetrics.to_u64()
+        let g = gid.to_u64()
+        let b: u64 = if g < h { g * 4 + 2 } else { h * 4 + (g - h) * 2 }
+        if b + 2 <= s.hmtx_len { shift = (rs16(d, s.hmtx + b) - rs16(d, at + 2)).to_f64() * s.scale }
+    }
+    let left = GlyfBudget {}
+    let had = (out.ops.len(), out.pts.len())
+    glyf_emit(d, s, gid, Xform { a: s.scale, b: 0.0, c: 0.0, d: s.scale, e: shift, f: 0.0 }, 0, mut left, mut out)
+    // A glyph made of itself draws nothing, as in other readers.
+    if left.endless { out.ops.truncate(had.0); out.pts.truncate(had.1) }
+}
+
+priv fn glyf_emit(d: [u8], s: Sfnt, gid: u32, m: Xform, depth: u32, mut left: GlyfBudget, mut out: geo.Path) {
+    if left.parts == 0 || left.endless { return }
+    left.parts -= 1
+    let (at, end) = glyf_range(d, s, gid)
+    if end - at < 10 { return }
+    let contours = rs16(d, at)
+    if contours >= 0 { glyf_simple(d[at..end], contours.to_u64(), m, mut left, mut out); return }
+    if depth >= GLYF_DEPTH { left.endless = true; return }
+    let p = at + 10
+    let before: u32 = 0
+    while p + 4 <= end {
+        let c = glyf_component(d, p)
+        let k = c.m
+        if !c.xy {
+            // Point `dx` of what is already placed meets point `dy` of the new part.
+            let (px, py) = glyf_point(d, s, gid, c.dx.to_u32(), depth, before)
+            let (qx, qy) = glyf_point(d, s, c.gid, c.dy.to_u32(), depth + 1, 65535)
+            k.e = px - (k.a * qx + k.c * qy)
+            k.f = py - (k.b * qx + k.d * qy)
+        }
+        glyf_emit(d, s, c.gid, xform_then(k, m), depth + 1, mut left, mut out)
+        before += 1
+        if !c.more { break }
+        p = c.next
+    }
+}
+
+@inline priv fn xform_then(k: Xform, m: Xform) -> Xform {
+    Xform {
+        a: k.a * m.a + k.b * m.c, b: k.a * m.b + k.b * m.d,
+        c: k.c * m.a + k.d * m.c, d: k.c * m.b + k.d * m.d,
+        e: k.e * m.a + k.f * m.c + m.e, f: k.e * m.b + k.f * m.d + m.f,
+    }
+}
+
+priv struct Component { gid: u32, m: Xform, xy: bool, dx: i32, dy: i32, more: bool, next: u64 }
+
+priv fn f2dot14(d: [u8], at: u64) -> f64 { rs16(d, at).to_f64() / 16384.0 }
+
+priv fn glyf_component(d: [u8], p: u64) -> Component {
+    let flags = rd16(d, p)
+    let at = p + 4
+    let xy = flags & 2 != 0
+    let dx: i32 = 0
+    let dy: i32 = 0
+    if flags & 1 != 0 {
+        if xy { dx = rs16(d, at); dy = rs16(d, at + 2) } else { dx = rd16(d, at).to_i32(); dy = rd16(d, at + 2).to_i32() }
+        at += 4
+    } else {
+        if xy { dx = rd8(d, at).to_i8().to_i32(); dy = rd8(d, at + 1).to_i8().to_i32() } else { dx = rd8(d, at).to_i32(); dy = rd8(d, at + 1).to_i32() }
+        at += 2
+    }
+    let m = Xform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: dx.to_f64(), f: dy.to_f64() }
+    if flags & 8 != 0 {
+        m.a = f2dot14(d, at)
+        m.d = m.a
+        at += 2
+    } else if flags & 0x40 != 0 {
+        m.a = f2dot14(d, at)
+        m.d = f2dot14(d, at + 2)
+        at += 4
+    } else if flags & 0x80 != 0 {
+        m.a = f2dot14(d, at)
+        m.b = f2dot14(d, at + 2)
+        m.c = f2dot14(d, at + 4)
+        m.d = f2dot14(d, at + 6)
+        at += 8
+    }
+    // SCALED_COMPONENT_OFFSET without UNSCALED_COMPONENT_OFFSET
+    if flags & 0x1800 == 0x800 {
+        m.e = m.e * (m.a * m.a + m.b * m.b).sqrt()
+        m.f = m.f * (m.c * m.c + m.d * m.d).sqrt()
+    }
+    Component { gid: rd16(d, p + 2), m, xy, dx, dy, more: flags & 0x20 != 0, next: at }
+}
+
+/// Coordinates of point `want` of a glyph in its own units, looking at `parts` components at most. (0, 0) when it has none.
+priv fn glyf_point(d: [u8], s: Sfnt, gid: u32, want: u32, depth: u32, parts: u32) -> (f64, f64) {
+    let budget: u32 = 256
+    let n = want
+    glyf_point_in(d, s, gid, mut n, depth, parts, mut budget) ?? (0.0, 0.0)
+}
+/// Counts `want` down by the points it goes past.
+priv fn glyf_point_in(d: [u8], s: Sfnt, gid: u32, mut want: u32, depth: u32, parts: u32, mut budget: u32) -> Option<(f64, f64)> {
+    let (at, end) = glyf_range(d, s, gid)
+    if end - at < 10 || depth > GLYF_DEPTH || budget == 0 { return .None }
+    budget -= 1
+    let contours = rs16(d, at)
+    if contours >= 0 {
+        let g = d[at..end]
+        let .Some(w) = simple_walk(g, contours.to_u64()) else { return .None }
+        if want >= w.points { want -= w.points; return .None }
+        let c = w
+        for _ in 0..want + 1 { let _ = c.step(g) }
+        return .Some((c.x.to_f64(), c.y.to_f64()))
+    }
+    let p = at + 10
+    let i: u32 = 0
+    while p + 4 <= end && i < parts {
+        let c = glyf_component(d, p)
+        if glyf_point_in(d, s, c.gid, mut want, depth + 1, 65535, mut budget) is .Some(q) {
+            return .Some((c.m.a * q.0 + c.m.c * q.1 + c.m.e, c.m.b * q.0 + c.m.d * q.1 + c.m.f))
+        }
+        i += 1
+        if !c.more { break }
+        p = c.next
+    }
+    .None
+}
+
+/// Cursors over the three parallel streams of a simple glyph: flags, x and y.
+@derive(Copy) priv struct Walk { points: u32, f: u64, xs: u64, ys: u64, flag: u8 = 0, again: u32 = 0, x: i32 = 0, y: i32 = 0 }
+
+/// Finds the streams: the x coordinates start where the flags end, and the y ones after them.
+@overflow(wrap) priv fn simple_walk(g: [u8], contours: u64) -> Option<Walk> {
+    if contours == 0 { return .None }
+    let ends = 10 + contours * 2
+    if ends + 2 > g.len() { return .None }
+    let points = rd16(g, ends - 2) + 1
+    let start = ends + 2 + rd16(g, ends).to_u64()
+    let at = start
+    let xlen: u64 = 0
+    let left = points
+    let n = g.len()
+    while left > 0 {
+        if at >= n { return .None }
+        let f = g[at]
+        at += 1
+        let k: u32 = 1
+        if f & 8 != 0 {
+            if at >= n { return .None }
+            k += g[at].to_u32()
+            at += 1
+        }
+        if k > left { k = left }
+        left -= k
+        xlen += (if f & 2 != 0 { 1 } else if f & 16 != 0 { 0 } else { 2 }) * k.to_u64()
+    }
+    .Some(Walk { points, f: start, xs: at, ys: at + xlen })
+}
+/// Moves to the next point and answers whether it is on the curve.
+@inline @overflow(wrap) priv fn Walk.step(mut w: Walk, g: [u8]) -> bool {
+    if w.again > 0 { w.again -= 1 } else {
+        w.flag = rd8(g, w.f).to_u8()
+        w.f += 1
+        if w.flag & 8 != 0 { w.again = rd8(g, w.f); w.f += 1 }
+    }
+    let f = w.flag
+    if f & 2 != 0 {
+        let v = rd8(g, w.xs).to_i32()
+        w.x += if f & 16 != 0 { v } else { 0 - v }
+        w.xs += 1
+    } else if f & 16 == 0 {
+        w.x += rs16(g, w.xs)
+        w.xs += 2
+    }
+    if f & 4 != 0 {
+        let v = rd8(g, w.ys).to_i32()
+        w.y += if f & 32 != 0 { v } else { 0 - v }
+        w.ys += 1
+    } else if f & 32 == 0 {
+        w.y += rs16(g, w.ys)
+        w.ys += 2
+    }
+    f & 1 != 0
+}
+
+@inline priv fn quad(mut out: geo.Path, x0: f64, y0: f64, qx: f64, qy: f64, x: f64, y: f64) {
+    let k = 2.0 / 3.0
+    out.cubic_to(x0 + (qx - x0) * k, y0 + (qy - y0) * k, x + (qx - x) * k, y + (qy - y) * k, x, y)
+}
+
+@overflow(wrap) priv fn glyf_simple(g: [u8], contours: u64, m: Xform, mut left: GlyfBudget, mut out: geo.Path) {
+    let .Some(w) = simple_walk(g, contours) else { return }
+    if w.points > left.points { return }
+    left.points -= w.points
+    out.ops.reserve(w.points.to_u64() + contours * 2)
+    out.pts.reserve(w.points.to_u64() * 6)
+    let i: u32 = 0
+    for c in 0..contours {
+        let last = rd16(g, 10 + c * 2)
+        if last < i { continue }
+        if last >= w.points { break }
+        // One point draws nothing.
+        if last == i { let _ = w.step(g); i += 1; continue }
+        let open = false
+        let first_off = false
+        let pending = false
+        let (sx, sy, fx, fy, qx, qy, x, y) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        while i <= last {
+            let on = w.step(g)
+            i += 1
+            let ux = w.x.to_f64()
+            let uy = w.y.to_f64()
+            let px = ux * m.a + uy * m.c + m.e
+            let py = ux * m.b + uy * m.d + m.f
+            if on {
+                if !open {
+                    open = true
+                    sx = px
+                    sy = py
+                    out.move_to(px, py)
+                } else if pending {
+                    quad(mut out, x, y, qx, qy, px, py)
+                    pending = false
+                } else { out.line_to(px, py) }
+                x = px
+                y = py
+                continue
+            }
+            if !open {
+                if !first_off { first_off = true; fx = px; fy = py; continue }
+                // Two control points in a row: the contour starts half way between them.
+                open = true
+                sx = (fx + px) * 0.5
+                sy = (fy + py) * 0.5
+                x = sx
+                y = sy
+                out.move_to(sx, sy)
+            } else if pending {
+                let mx = (qx + px) * 0.5
+                let my = (qy + py) * 0.5
+                quad(mut out, x, y, qx, qy, mx, my)
+                x = mx
+                y = my
+            }
+            qx = px
+            qy = py
+            pending = true
+        }
+        if !open { continue }
+        if first_off {
+            if pending {
+                let mx = (qx + fx) * 0.5
+                let my = (qy + fy) * 0.5
+                quad(mut out, x, y, qx, qy, mx, my)
+                x = mx
+                y = my
+            }
+            quad(mut out, x, y, fx, fy, sx, sy)
+        } else if pending { quad(mut out, x, y, qx, qy, sx, sy) }
+        out.close()
+    }
+}

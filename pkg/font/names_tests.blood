@@ -1,0 +1,70 @@
+namespace font
+
+test "glyph names map to Unicode by the list, by number and without their suffix" {
+    assert name_to_unicode("A") == .Some(0x41)
+    assert name_to_unicode("Euro") == .Some(0x20AC)
+    assert name_to_unicode("fi") == .Some(0xFB01)
+    assert name_to_unicode("f_i") == .Some(0xFB01)
+    assert name_to_unicode("a.sc") == .Some(0x61)
+    assert name_to_unicode("uni20AC") == .Some(0x20AC)
+    assert name_to_unicode("uni20ACx") == .Some(0x20AC)
+    assert name_to_unicode("u1F600") == .Some(0x1F600)
+    assert name_to_unicode("a1") == .Some(0x2701)
+    assert name_to_unicode("zukatakana") == .Some(0x30BA)
+    assert name_to_unicode("nosuchname") is .None
+    assert name_to_unicode("uniXYZW") is .None
+    assert name_to_unicode("") is .None
+    assert name_to_unicode(".notdef") is .None
+}
+
+test "Unicode maps back to the usual name" {
+    assert unicode_to_name(0x20) == "space"
+    assert unicode_to_name(0x41) == "A"
+    assert unicode_to_name(0xE9) == "eacute"
+    assert unicode_to_name(0x20AC) == "Euro"
+    assert unicode_to_name(0x4E00) == "uni4E00"
+    assert unicode_to_name(0x1F600) == "u1F600"
+}
+
+test "encodings name their codes" {
+    assert encoding_name(.Standard, 0x27) == "quoteright"
+    assert encoding_name(.WinAnsi, 0x27) == "quotesingle"
+    assert encoding_name(.WinAnsi, 0x80) == "Euro"
+    assert encoding_name(.WinAnsi, 0x81) == "bullet"
+    assert encoding_name(.WinAnsi, 0xE9) == "eacute"
+    assert encoding_name(.MacRoman, 0x8E) == "eacute"
+    assert encoding_name(.MacRoman, 0xCA) == "space"
+    assert encoding_name(.MacExpert, 0x57) == "fi"
+    assert encoding_name(.Symbol, 0x61) == "alpha"
+    assert encoding_name(.ZapfDingbats, 0x21) == "a1"
+    assert encoding_name(.PdfDoc, 0x18) == "breve"
+    assert encoding_name(.PdfDoc, 0xA0) == "Euro"
+    assert encoding_name(.Standard, 0) == ""
+    assert encoding_name(.Standard, 0x80) == ""
+}
+
+test "every name of every encoding has a Unicode value" {
+    let lost: u64 = 0
+    for e in [Encoding.Standard, Encoding.WinAnsi, Encoding.MacRoman, Encoding.MacExpert, Encoding.Symbol, Encoding.ZapfDingbats, Encoding.PdfDoc] {
+        for c in 0..256u32 {
+            let n = encoding_name(e, c.to_u8())
+            if !n.is_empty() && name_to_unicode(n) is .None { lost += 1 }
+        }
+    }
+    assert lost == 0
+}
+
+test "standard widths answer for aliases and only for the standard fonts" {
+    assert standard_width("Helvetica", "A") == .Some(667.0)
+    assert standard_width("ArialMT", "space") == .Some(278.0)
+    assert standard_width("Arial,Bold", "a") == .Some(556.0)
+    assert standard_width("Helvetica-BoldOblique", "A") == .Some(722.0)
+    assert standard_width("ABCDEF+TimesNewRomanPS-BoldItalicMT", "A") == .Some(667.0)
+    assert standard_width("Times-Italic", "A") == .Some(611.0)
+    assert standard_width("Courier New", "W") == .Some(600.0)
+    assert standard_width("Symbol", "alpha") == .Some(631.0)
+    assert standard_width("ZapfDingbats", "a1") == .Some(974.0)
+    assert standard_width("Helvetica", "nosuchname") is .None
+    assert standard_width("ArialNarrow", "A") is .None
+    assert standard_width("Verdana", "A") is .None
+}

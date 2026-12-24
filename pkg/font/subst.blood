@@ -1,0 +1,125 @@
+/// Fonts that are not embedded: which built-in face stands for a name, and where the system keeps the real one.
+namespace font
+
+@derive(Copy, Eq) pub enum Family { Sans, Serif, Fixed, Symbol, Dingbats }
+/// One of the 14 standard fonts.
+@derive(Copy, Eq) pub struct StandardFont { pub family: Family, pub bold: bool, pub italic: bool }
+
+/// Substitute for a font that is not embedded, chosen by /BaseFont and descriptor flags.
+pub struct Substitute { pub face: Face, pub encoding: Encoding, pub fake_bold: bool, pub fake_italic: bool }
+
+/// Lowercase letters and digits of a font name without its subset tag, up to the first comma or hyphen, and all of it.
+priv struct Folded { all: Vec<u8>, stem: u64 }
+priv fn fold(name: [u8]) -> Folded {
+    let from: u64 = 0
+    if name.len() > 7 && name[6] == '+' {
+        from = 7
+        for i in 0..6u64 { if name[i] < 'A' || name[i] > 'Z' { from = 0; break } }
+    }
+    let out: Vec<u8> = []
+    let stem: u64 = 0
+    for i in from..name.len() {
+        let c = name[i]
+        if c >= 'A' && c <= 'Z' { out.push(c + 32) }
+        else if (c >= 'a' && c <= 'z') || is_digit(c) { out.push(c) }
+        else if (c == ',' || c == '-') && stem == 0 { stem = out.len() }
+    }
+    if stem == 0 { stem = out.len() }
+    Folded { all: out, stem }
+}
+priv fn has(d: [u8], w: [u8]) -> bool { std.bytes.find(d, 0, d.len(), w) < d.len() }
+
+/// The standard font that `base_font` names, by its own name or one of the usual aliases (Arial, TimesNewRomanPS-BoldMT,
+/// "Courier New,Italic"...).
+pub fn standard_font(base_font: str) -> Option<StandardFont> {
+    let f = fold(base_font)
+    let all: [u8] = f.all
+    for (w, family) in [("helvetica", Family.Sans), ("arial", Family.Sans), ("timesnewromanps", Family.Serif), ("timesnewroman", Family.Serif), ("timesroman", Family.Serif),
+            ("times", Family.Serif), ("couriernewps", Family.Fixed), ("couriernew", Family.Fixed), ("courierstd", Family.Fixed), ("courier", Family.Fixed),
+            ("symbol", Family.Symbol), ("zapfdingbats", Family.Dingbats)] {
+        let k: [u8] = w
+        if !std.bytes.starts_with(all, k) { continue }
+        // Only words of style may follow: "ArialNarrow" is another font.
+        let .Some((bold, italic)) = style_only(all[k.len()..all.len()]) else { continue }
+        return .Some(StandardFont { family, bold, italic })
+    }
+    .None
+}
+priv fn style_only(d: [u8]) -> Option<(bool, bool)> {
+    let bold = false
+    let italic = false
+    let at: u64 = 0
+    while at < d.len() {
+        let t = d[at..d.len()]
+        if std.bytes.starts_with(t, b"bold") { bold = true; at += 4 }
+        else if std.bytes.starts_with(t, b"italic") { italic = true; at += 6 }
+        else if std.bytes.starts_with(t, b"oblique") { italic = true; at += 7 }
+        else if std.bytes.starts_with(t, b"roman") { at += 5 }
+        else if std.bytes.starts_with(t, b"regular") { at += 7 }
+        else if std.bytes.starts_with(t, b"normal") { at += 6 }
+        else if std.bytes.starts_with(t, b"psmt") { at += 4 }
+        else if std.bytes.starts_with(t, b"mt") || std.bytes.starts_with(t, b"ps") { at += 2 }
+        else { return .None }
+    }
+    .Some((bold, italic))
+}
+
+/// The closest standard font for any name. `flags` is /Flags of the descriptor, 0 when absent.
+pub fn closest_font(base_font: str, flags: i64) -> StandardFont {
+    if standard_font(base_font) is .Some(s) {
+        // The name decides; the flags only add the weight and the slant that it leaves out.
+        return StandardFont { family: s.family, bold: s.bold || flags & 0x40000 != 0, italic: s.italic || flags & 0x40 != 0 }
+    }
+    let f = fold(base_font)
+    let n: [u8] = f.all
+    let tail = n[f.stem..n.len()]
+    let bold = has(n, b"bold") || std.bytes.eq(tail, b"bd") || std.bytes.eq(tail, b"bdit") || has(n, b"black") || has(n, b"heavy") || has(n, b"demi") || flags & 0x40000 != 0
+    let italic = has(n, b"italic") || has(n, b"oblique") || has(n, b"slanted") || std.bytes.eq(tail, b"it") || std.bytes.eq(tail, b"bdit") || flags & 0x40 != 0
+    let family = Family.Sans
+    if has(n, b"dingbat") || std.bytes.starts_with(n, b"wingdings") || std.bytes.starts_with(n, b"webdings") { family = .Dingbats }
+    else if std.bytes.starts_with(n, b"symbol") { family = .Symbol }
+    else if known_family(n) is .Some(k) { family = k }
+    else if flags & 1 != 0 { family = .Fixed }
+    else if flags & 2 != 0 { family = .Serif }
+    StandardFont { family, bold, italic }
+}
+priv fn known_family(n: [u8]) -> Option<Family> {
+    for w in ["courier", "mono", "consola", "typewriter", "menlo", "monaco", "fixed", "ocr", "cmtt", "lettergothic"] { if has(n, w) { return .Some(.Fixed) } }
+    for w in ["sans", "arial", "helvetica", "verdana", "tahoma", "calibri", "trebuchet", "gothic", "univers", "frutiger", "futura", "myriad", "segoe", "roboto",
+            "corbel", "candara", "lucida", "impact", "comic", "swiss", "avenir", "optima", "gill", "franklin", "eurostile"] { if has(n, w) { return .Some(.Sans) } }
+    for w in ["times", "serif", "roman", "garamond", "georgia", "cambria", "bookman", "palatino", "schoolbook", "minion", "century", "baskerville", "caslon",
+            "bodoni", "constantia", "didot", "goudy", "sabon", "utopia", "charter", "cmr", "cmbx", "cmti", "song", "ming", "mincho", "batang"] { if has(n, w) { return .Some(.Serif) } }
+    .None
+}
+
+priv fn standard_program(s: StandardFont) -> Vec<u8> {
+    match (s.family, s.bold, s.italic) {
+        (.Sans, false, false) => std.slice.to_vec(FOXIT_SANS),
+        (.Sans, true, false) => std.slice.to_vec(FOXIT_SANS_BOLD),
+        (.Sans, false, true) => std.slice.to_vec(FOXIT_SANS_ITALIC),
+        (.Sans, true, true) => std.slice.to_vec(FOXIT_SANS_BOLD_ITALIC),
+        (.Serif, false, false) => std.slice.to_vec(FOXIT_SERIF),
+        (.Serif, true, false) => std.slice.to_vec(FOXIT_SERIF_BOLD),
+        (.Serif, false, true) => std.slice.to_vec(FOXIT_SERIF_ITALIC),
+        (.Serif, true, true) => std.slice.to_vec(FOXIT_SERIF_BOLD_ITALIC),
+        (.Fixed, false, false) => std.slice.to_vec(FOXIT_FIXED),
+        (.Fixed, true, false) => std.slice.to_vec(FOXIT_FIXED_BOLD),
+        (.Fixed, false, true) => std.slice.to_vec(FOXIT_FIXED_ITALIC),
+        (.Fixed, true, true) => std.slice.to_vec(FOXIT_FIXED_BOLD_ITALIC),
+        (.Symbol, _, _) => std.slice.to_vec(FOXIT_SYMBOL),
+        (.Dingbats, _, _) => std.slice.to_vec(FOXIT_DINGBATS),
+    }
+}
+
+/// `flags` is /Flags (0 when absent). Always answers something drawable.
+pub fn substitute(base_font: str, flags: i64) -> Substitute fails { Error } {
+    let s = closest_font(base_font, flags)
+    let face = Face.parse(standard_program(s))?
+    let pi = s.family is .Symbol || s.family is .Dingbats
+    Substitute {
+        face
+        encoding: match s.family { .Symbol => .Symbol, .Dingbats => .ZapfDingbats, _ => .Standard }
+        fake_bold: pi && s.bold
+        fake_italic: pi && s.italic
+    }
+}

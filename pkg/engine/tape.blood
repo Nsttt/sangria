@@ -18,8 +18,10 @@ pub const T_STROKE: u8 = 7
 pub const T_FILL: u8 = 8
 /// Anything else: its bytes are in `slow` and go through the ordinary interpreter.
 pub const T_SLOW: u8 = 9
-/// A run of `x y m x y l S`: `runs` has how many, four numbers each.
+/// A run of `x y m x y l S`, four numbers each. `runs` has how many and how many numbers they take.
 pub const T_SEGMENTS: u8 = 10
+/// A run of small straight polygons, each filled on its own with `f`: `sizes` has the points of each.
+pub const T_POLYGONS: u8 = 11
 
 pub struct Tape {
     pub start: u64,
@@ -27,9 +29,10 @@ pub struct Tape {
     pub ops: Vec<u8>,
     pub nums: Vec<f64>,
     pub slow: Vec<(u64, u64)>,
-    pub runs: Vec<u64>,
+    pub runs: Vec<(u64, u64)>,
+    pub sizes: Vec<u8>,
 }
-fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [] } }
+fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [], sizes: [] } }
 
 /// Skips a string, hex string or dictionary that opens at `i`; answers the position after it.
 @overflow(wrap)
@@ -47,6 +50,44 @@ fn skip_group(s: [u8], i: u64) -> u64 {
         return std.num.min(k, n)
     }
     k + 1
+}
+
+/// Folds the path just before an `f` into a run of polygons, when it is one closed straight contour of 3 to 8 points and
+/// nothing else is pending.
+@overflow(wrap)
+fn Tape.polygon(mut t: Tape) -> bool {
+    let m = t.ops.len()
+    if m == 0 { return false }
+    let k = m
+    let points: u64 = 0
+    if t.ops[m - 1] == T_RECT {
+        k = m - 1
+        points = 4
+    } else {
+        if t.ops[k - 1] == T_CLOSE { k -= 1 }
+        while k > 0 && t.ops[k - 1] == T_LINE && points < 8 { k -= 1; points += 1 }
+        if k == 0 || t.ops[k - 1] != T_MOVE || points < 2 || points > 7 { return false }
+        k -= 1
+        points += 1
+    }
+    // What comes before has to be a finished object, not more of this path.
+    if k > 0 { let b = t.ops[k - 1]; if b < T_STROKE || b == T_SLOW { return false } }
+    if k == 0 { return false }
+    if t.ops[m - 1] == T_RECT {
+        let n = t.nums.len()
+        let x = t.nums[n - 4]
+        let y = t.nums[n - 3]
+        let w = t.nums[n - 2]
+        let h = t.nums[n - 1]
+        t.nums[n - 2] = x + w
+        t.nums[n - 1] = y
+        t.nums.push(x + w); t.nums.push(y + h); t.nums.push(x); t.nums.push(y + h)
+    }
+    t.ops.truncate(k)
+    if t.ops[k - 1] == T_POLYGONS { let r = t.runs.len() - 1; t.runs[r].0 += 1; t.runs[r].1 += points * 2 }
+    else { t.ops.push(T_POLYGONS); t.runs.push((1, points * 2)) }
+    t.sizes.push(points.to_u8())
+    true
 }
 
 /// Tokenizes operators from `t.end` until one of them ends at or after `stop`.
@@ -95,8 +136,9 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
             let m = t.ops.len()
             if code == T_STROKE && m >= 2 && t.ops[m - 1] == T_LINE && t.ops[m - 2] == T_MOVE {
                 t.ops.truncate(m - 2)
-                if m >= 3 && t.ops[m - 3] == T_SEGMENTS { let r = t.runs.len() - 1; t.runs[r] += 1 }
-                else { t.ops.push(T_SEGMENTS); t.runs.push(1) }
+                if m >= 3 && t.ops[m - 3] == T_SEGMENTS { let r = t.runs.len() - 1; t.runs[r].0 += 1; t.runs[r].1 += 4 }
+                else { t.ops.push(T_SEGMENTS); t.runs.push((1, 4)) }
+            } else if code == T_FILL && t.polygon() {
             } else {
                 for q in 0..have { t.nums.push(num[q]) }
                 t.ops.push(code)

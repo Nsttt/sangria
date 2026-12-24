@@ -1,49 +1,209 @@
 /// Font programs (TrueType, CFF, Type 1, OpenType), encodings, CMaps and built-in substitutes.
 /// Outlines come back in glyph space scaled to 1 unit per em, y up.
 namespace font
+
 @derive(Copy, Eq) pub enum Error { Malformed, Unsupported }
 @derive(Copy, Eq) pub enum Kind { TrueType, Cff, Type1 }
 
-/// A parsed font program. Owns its bytes.
-pub struct Face { pub kind: Kind, pub data: Vec<u8>, pub glyphs: u32, pub cid_keyed: bool, pub symbolic_cmap: bool }
+/// A parsed font program. Owns its bytes. `glyphs` counts them, and glyph 0 is `.notdef`.
+///
+/// Parsing only finds the tables: outlines, names and codes are read from the bytes when asked for, so a face is cheap to
+/// open and every query takes a shared borrow and can run on many threads.
+pub struct Face {
+    pub kind: Kind
+    pub data: Vec<u8>
+    pub glyphs: u32
+    /// CFF with a ROS operator: CIDs go through the charset ([[Face.gid_by_cid]]).
+    pub cid_keyed: bool
+    /// Has a (3,0) `cmap`, the one of symbolic TrueType fonts.
+    pub symbolic_cmap: bool
+    priv sfnt: Sfnt
+    priv cff: Cff
+    priv t1: Type1
+}
 
 /// Sniffs the format itself; the PDF key it came from (FontFile/2/3) is not trusted.
-pub fn Face.parse(move data: Vec<u8>) -> Face fails { Error } { fail .Unsupported }
+pub fn Face.parse(move data: Vec<u8>) -> Face fails { Error } { parse_member(move data, 0)? }
+
+/// Like [[Face.parse]] for one font of a TrueType collection. `name` is its PostScript name or its full name; the first
+/// font answers when none has it.
+pub fn Face.parse_named(move data: Vec<u8>, name: str) -> Face fails { Error } {
+    let i = collection_member(data, name)
+    parse_member(move data, i)?
+}
+
+priv fn parse_member(move data: Vec<u8>, member: u32) -> Face fails { Error } {
+    let tag = rd32(data, 0)
+    if tag == TAG_TTCF || is_sfnt(tag) { return parse_sfnt(move data, member)? }
+    if data.len() > 2 && (data[0] == 0x80 || (data[0] == '%' && data[1] == '!')) { return parse_type1(move data)? }
+    // A bare CFF starts with its version, 1.x, and a small header; some producers leave junk before it.
+    if tag >> 24 == 1 && (tag >> 8) & 255 >= 4 {
+        let c = parse_cff(data, 0, data.len(), 0.001)
+        if cff_glyphs(c) > 0 { return cff_face(move data, move c, Sfnt {}) }
+    }
+    // Leading junk: look for any of the signatures close to the start.
+    let end = std.num.min(data.len(), 1024)
+    for i in 1..end {
+        let t = rd32(data, i)
+        if t == 0x00010000 || t == TAG_OTTO || t == TAG_TRUE {
+            if rd16(data, i + 4) > 0 && rd16(data, i + 4) < 64 { return parse_sfnt(std.slice.to_vec(data[i..data.len()]), member)? }
+        }
+        if t == 0x25215053 || t == 0x25214650 { return parse_type1(std.slice.to_vec(data[i..data.len()]))? }
+        if t >> 16 == 0x0100 && (t >> 8) & 255 == 4 {
+            let c = parse_cff(data, i, data.len() - i, 0.001)
+            if cff_glyphs(c) > 0 { return cff_face(move data, move c, Sfnt {}) }
+        }
+    }
+    if std.bytes.find(data, 0, data.len(), b"/CharStrings") < data.len() || std.bytes.find(data, 0, data.len(), b"eexec") < data.len() {
+        return parse_type1(move data)?
+    }
+    if data.len() < 12 { fail .Malformed }
+    fail .Unsupported
+}
+
+priv fn cff_face(move data: Vec<u8>, move c: Cff, move s: Sfnt) -> Face {
+    let n = cff_glyphs(c)
+    let cid = c.cid
+    let symbolic = s.cmap30 != 0
+    Face { kind: .Cff, data, glyphs: n, cid_keyed: cid, symbolic_cmap: symbolic, sfnt: s, cff: c, t1: Type1 {} }
+}
+
 /// Appends glyph `gid` (composites resolved, bounded). Unknown or damaged glyphs append nothing.
-pub fn Face.outline(f: Face, gid: u32, mut out: geo.Path) {}
+pub fn Face.outline(f: Face, gid: u32, mut out: geo.Path) {
+    if gid >= f.glyphs { return }
+    match f.kind {
+        .TrueType => { glyf_outline(f.data, f.sfnt, gid, mut out) }
+        .Cff => { let _ = cff_outline(f.data, f.cff, gid, mut out) }
+        .Type1 => { let _ = t1_outline(f.data, f.t1, gid, mut out) }
+    }
+}
+
 /// Advance in ems from the program itself, if it has one.
-pub fn Face.advance(f: Face, gid: u32) -> Option<f64> { .None }
+pub fn Face.advance(f: Face, gid: u32) -> Option<f64> {
+    if gid >= f.glyphs { return .None }
+    if f.sfnt.hmetrics > 0 { return .Some(rd16(f.data, f.sfnt.hmtx + std.num.min(gid, f.sfnt.hmetrics - 1).to_u64() * 4).to_f64() * f.sfnt.scale) }
+    match f.kind {
+        .TrueType => .None,
+        .Cff => cff_advance(f.data, f.cff, gid),
+        .Type1 => t1_advance(f.data, f.t1, gid),
+    }
+}
+
 /// Glyph by PostScript name (post table, CFF charset, Type 1 CharStrings).
-pub fn Face.gid_by_name(f: Face, name: str) -> Option<u32> { .None }
+pub fn Face.gid_by_name(f: Face, name: str) -> Option<u32> { gid_by_bytes(f, name) }
+
+priv fn gid_by_bytes(f: Face, name: [u8]) -> Option<u32> {
+    if name.is_empty() { return .None }
+    match f.kind {
+        .TrueType => post_gid(f.data, f.sfnt, f.glyphs, name),
+        .Cff => if f.cff.cid { .None } else { cff_gid_by_name(f.data, f.cff, name) },
+        .Type1 => t1_gid_by_name(f.data, f.t1, name),
+    }
+}
+
+/// PostScript name of a glyph, or "" when the program does not name it.
+pub fn Face.glyph_name(f: Face, gid: u32) -> str {
+    if gid >= f.glyphs { return "" }
+    match f.kind {
+        .TrueType => post_name(f.data, f.sfnt, gid),
+        .Cff => if f.cff.cid { "" } else { cff_string(f.data, f.cff, cff_sid(f.cff, f.data, gid)) },
+        .Type1 => t1_name(f.data, f.t1, gid),
+    }
+}
+
 /// Glyph by Unicode through the best Unicode cmap (or glyph names for CFF and Type 1).
-pub fn Face.gid_by_unicode(f: Face, u: u32) -> Option<u32> { .None }
+pub fn Face.gid_by_unicode(f: Face, u: u32) -> Option<u32> {
+    let g = gid_by_exact(f, u)
+    if g is .Some(_) { return g }
+    // Characters that look the same and that fonts have only once.
+    let twin: u32 = match u {
+        0xA0 => 0x20, 0xAD => 0x2D, 0x2010 => 0x2D, 0x2011 => 0x2D, 0x2C9 => 0xAF, 0xAF => 0x2C9,
+        0x3BC => 0xB5, 0xB5 => 0x3BC, 0x394 => 0x2206, 0x2206 => 0x394, 0x3A9 => 0x2126, 0x2126 => 0x3A9,
+        0x2215 => 0x2044, 0x2044 => 0x2215, 0x2219 => 0xB7, 0xB7 => 0x2219,
+        _ => 0,
+    }
+    if twin == 0 { .None } else { gid_by_exact(f, twin) }
+}
+priv fn gid_by_exact(f: Face, u: u32) -> Option<u32> {
+    if f.sfnt.cmap_uni != 0 {
+        let g = cmap_lookup(f.data, f.sfnt.cmap_uni, u)
+        if g != 0 { return .Some(g) }
+    }
+    if f.kind is .TrueType && f.sfnt.cmap30 != 0 {
+        let g = symbol_lookup(f.data, f.sfnt.cmap30, u)
+        if g != 0 { return .Some(g) }
+    }
+    // By name: every name the glyph list has for this value, and then uniXXXX.
+    let k: u64 = 0
+    loop {
+        let i = unicode_name_at(u, k)
+        if i == NO_NAME || k == 8 { break }
+        let g = gid_by_bytes(f, name_str(i))
+        if g is .Some(_) { return g }
+        k += 1
+    }
+    if u >= 32 && u <= 0x10FFFF {
+        let b = std.bytes.Bytes.new()
+        b.push_str(if u < 65536 { "uni" } else { "u" })
+        push_hex(mut b, u, if u < 65536 { 4 } else { 5 })
+        let g = gid_by_bytes(f, b)
+        if g is .Some(_) { return g }
+    }
+    // Last, because subsets give their (1,0) codes away to any glyph.
+    if f.kind is .TrueType && f.sfnt.cmap10 != 0 && f.sfnt.cmap_uni == 0 { mac_lookup(f, u) } else { .None }
+}
+/// Glyph of a Unicode value through the MacRoman code that it has.
+priv fn mac_lookup(f: Face, u: u32) -> Option<u32> {
+    for k in 0..8u64 {
+        let i = unicode_name_at(u, k)
+        if i == NO_NAME { break }
+        let c = encoding_code(.MacRoman, i)
+        if c < 256 {
+            let g = cmap_lookup(f.data, f.sfnt.cmap10, c)
+            if g != 0 { return .Some(g) }
+        }
+    }
+    .None
+}
+
+/// Glyph for a Unicode value followed by a variation selector (`cmap` format 14); the plain glyph when it has none.
+pub fn Face.gid_by_variation(f: Face, u: u32, selector: u32) -> Option<u32> {
+    if f.sfnt.cmap14 != 0 {
+        let g = variation_lookup(f.data, f.sfnt.cmap14, u, selector)
+        if g != 0 { return .Some(g) }
+    }
+    f.gid_by_unicode(u)
+}
+
 /// Glyph for a one-byte code by the font's own rules: (3,0) with 0xF000 offsets, (1,0), or the built-in encoding.
-pub fn Face.gid_by_code(f: Face, code: u32) -> Option<u32> { .None }
-/// CID-keyed CFF: CID to glyph through the charset. Other faces answer `cid`.
-pub fn Face.gid_by_cid(f: Face, cid: u32) -> u32 { cid }
+pub fn Face.gid_by_code(f: Face, code: u32) -> Option<u32> {
+    match f.kind {
+        .TrueType => {
+            if f.sfnt.cmap30 != 0 {
+                let g = symbol_lookup(f.data, f.sfnt.cmap30, code)
+                if g != 0 { return .Some(g) }
+            }
+            if f.sfnt.cmap10 != 0 {
+                let g = cmap_lookup(f.data, f.sfnt.cmap10, code)
+                if g != 0 { return .Some(g) }
+            }
+            if f.sfnt.cmap_uni != 0 {
+                let g = symbol_lookup(f.data, f.sfnt.cmap_uni, code)
+                if g != 0 { return .Some(g) }
+            }
+            if f.sfnt.cmap30 == 0 && f.sfnt.cmap10 == 0 && f.sfnt.cmap_uni == 0 && code < f.glyphs { return .Some(code) }
+            .None
+        }
+        .Cff => {
+            if f.cff.cid { return if code < f.glyphs { .Some(code) } else { .None } }
+            let g = cff_gid_by_code(f.data, f.cff, code)
+            if g != 0 { .Some(g) } else { .None }
+        }
+        .Type1 => t1_gid_by_code(f.data, f.t1, code),
+    }
+}
 
-@derive(Copy, Eq) pub enum Encoding { Standard, WinAnsi, MacRoman, MacExpert, Symbol, ZapfDingbats, PdfDoc }
-/// Glyph name for `code`, or "" when the encoding leaves it empty.
-pub fn encoding_name(e: Encoding, code: u8) -> str { "" }
-/// Unicode for a glyph name (AGL, uniXXXX, uXXXXX, suffixes after '.').
-pub fn name_to_unicode(name: str) -> Option<u32> { .None }
-
-/// Substitute for a font that is not embedded, chosen by /BaseFont and descriptor flags.
-pub struct Substitute { pub face: Face, pub encoding: Encoding, pub fake_bold: bool, pub fake_italic: bool }
-/// `flags` is /Flags (0 when absent). Always answers something drawable.
-pub fn substitute(base_font: str, flags: i64) -> Substitute fails { Error } { fail .Unsupported }
-/// Width (1/1000 em) of a standard-14 glyph by name, or `.None` when `base_font` is not one of them.
-pub fn standard_width(base_font: str, glyph: str) -> Option<f64> { .None }
-
-/// Code to CID map of a Type0 font.
-pub struct CMap { pub vertical: bool, pub ranges: Vec<CMapRange>, pub spaces: Vec<CodeSpace> }
-@derive(Copy) pub struct CMapRange { pub bytes: u8, pub lo: u32, pub hi: u32, pub cid: u32 }
-@derive(Copy) pub struct CodeSpace { pub bytes: u8, pub lo: u32, pub hi: u32 }
-/// Predefined CMap by name (Identity-H/V and the ones in ISO 32000 table 118 that we carry).
-pub fn CMap.named(name: str) -> Option<CMap> { .None }
-/// Embedded CMap stream; `usecmap` resolves through [[CMap.named]] or `base`.
-pub fn CMap.parse(data: [u8], base: Option<CMap>) -> CMap { CMap { vertical: false, ranges: [], spaces: [] } }
-/// Next code at `at`: (code, bytes used >= 1, CID).
-pub fn CMap.next(m: CMap, s: [u8], at: u64) -> (u32, u64, u32) { (0, 1, 0) }
-/// Unicode for a CID of an Adobe collection ("Japan1", "GB1", "CNS1", "Korea1").
-pub fn cid_to_unicode(ordering: str, cid: u32) -> Option<u32> { .None }
+/// CID-keyed CFF: CID to glyph through the charset, 0 when it has none. Other faces answer `cid`.
+pub fn Face.gid_by_cid(f: Face, cid: u32) -> u32 {
+    if f.cff.cid { cff_gid_by_sid(f.data, f.cff, cid) } else { cid }
+}
