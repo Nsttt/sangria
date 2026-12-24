@@ -66,3 +66,72 @@ fn Ctx.later(mut c: Ctx, move q: Pending) -> u32 {
     c.pending.push(move q)
     at
 }
+
+/// A form tile to be drawn when all its shapes are there. Those of a level only need the ones below.
+@derive(Copy) struct Oven { source: u32, scene: u32, side: u32, level: u32 }
+
+/// [[Ctx.seal]] for a scene that nobody draws until later: its shapes can wait for the rest. `side`: of its tile, if any.
+fn Ctx.seal_soon(mut c: Ctx, move saved: Vec<Item>, side: u32) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
+    if c.items.len() >= CHAIN_MIN {
+        let size = c.size
+        if side > 0 { c.size = [side, side] }
+        let k = c.seal(move saved)
+        c.size = size
+        return k
+    }
+    c.book.scenes.push(Scene { items: std.mem.replace(mut c.items, move saved) })
+    let k = c.book.scenes.len() - 1
+    c.book.plan_clips(k)
+    c.raw.push(k.to_u32())
+    k.to_u32()
+}
+/// Opacities that flattening found out.
+fn Ctx.fade(c: Ctx, mut items: Vec<Item>) {
+    if c.faint.is_empty() { return }
+    for i in 0..items.len() { if items[i].op is .Fill { if c.faint.get_cloned(items[i].shape) is .Some(a) { items[i].alpha *= a } } }
+}
+/// Rows of a tile drawn in one go.
+const OVEN_ROWS: u32 = 16
+/// Draws the tiles put off, all those of a level at once. Every shape has to be flat already.
+fn Ctx.bake(mut c: Ctx) needs { std.tasks.Tasks } {
+    for k in std.mem.take(mut c.raw) {
+        let v = std.mem.take(mut c.book.scenes[k.to_u64()].items)
+        c.fade(mut v)
+        c.book.scenes[k.to_u64()].items = move v
+    }
+    let todo = std.mem.take(mut c.ovens)
+    let level: u32 = 1
+    let left = todo.len()
+    while left > 0 {
+        let now = todo.filter { o => o.level == level }
+        let book: view Book = c.book
+        let strips: Vec<(Oven, u32)> = []
+        for o in now { let y: u32 = 0; while y < o.side { strips.push((o, y)); y += OVEN_ROWS } }
+        let done = std.tasks.par_map_dynamic(strips, 1) { s => rasterize_part(book, s.0.scene, geo.IRect { x0: 0, y0: s.1.to_i32(), x1: s.0.side.to_i32(), y1: std.num.min(s.0.side, s.1 + OVEN_ROWS).to_i32() }) }
+        let i: u64 = 0
+        let px: Vec<f32> = []
+        for part in move done {
+            let o = strips[i].0
+            i += 1
+            if strips[i - 1].1 == 0 { px = move part; px.reserve(o.side.to_u64() * o.side.to_u64() * 4 - px.len()) } else { px.append_copy(part) }
+            if i == strips.len() || strips[i].1 == 0 {
+                c.book.sources[o.source.to_u64()] = .Texture(Texture { w: o.side, h: o.side, px: std.mem.take(mut px), inv: geo.Mat.identity() })
+            }
+        }
+        left -= now.len()
+        level += 1
+    }
+}
+
+/// A shading ready to paint under `fwd`. Those that are not meshes serve any matrix, so they are kept.
+fn Ctx.shading(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, inv: geo.Mat, fwd: geo.Mat) -> Option<color.Shading> needs { std.tasks.Tasks } {
+    let id = ref_key(o)
+    // The names of color spaces are those of `res`.
+    let key = if id == 0 { 0u64 } else { id ^ (ref_key(res) << 20) ^ (ref_key(res) >> 44) }
+    if key != 0 { if c.shadings.get_cloned(key) is .Some(s) { return .Some(move s) } }
+    let .Some(g) = load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, fwd.mean_scale())) else { return .None }
+    let s = g.clone()
+    ready_shade(mut s, inv, fwd)
+    if key != 0 && !(s.geometry is .Mesh(_)) && c.shadings.len() < 4096 { c.shadings.insert(key, s.clone()) }
+    .Some(move s)
+}

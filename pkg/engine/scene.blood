@@ -61,7 +61,8 @@ pub struct ShadeUse { pub shading: color.Shading, pub inv: geo.Mat, pub fwd: geo
 
 /// Another source's texels through a different matrix.
 @derive(Copy)
-pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false }
+/// `clear`: the texels at the edges are empty.
+pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false, pub clear: bool = false }
 
 pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse) }
 
@@ -73,6 +74,8 @@ pub struct SoftMask {
     pub transfer: Vec<u8>,
     pub box: geo.IRect,
     pub parent: u32 = NONE,
+    /// Where something is painted through it: nothing else of it has to be worked out.
+    pub need: geo.IRect = geo.IRect {},
 }
 
 pub struct Scene { pub items: Vec<Item> }
@@ -93,6 +96,10 @@ pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: []
 pub fn Book.plan_clips(mut b: Book, scene: u64) {
     let i: i64 = 0
     for it in b.scenes[scene].items {
+        if it.smask != NONE && !it.box.is_empty() {
+            let r = b.smasks[it.smask.to_u64()].need
+            b.smasks[it.smask.to_u64()].need = if r.is_empty() { it.box } else { join_box(r, it.box) }
+        }
         if it.clip != NONE {
             let k = it.clip.to_u64()
             b.clips[k].last = i

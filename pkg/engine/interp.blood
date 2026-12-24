@@ -58,6 +58,14 @@ pub struct Ctx {
     /// Images with an exact picture, and the page pixels in all of those.
     exact: Set<u64>,
     exact_cells: u64 = 0,
+    /// Form tiles still to be drawn, how many of them are inside one another, and the most so far in what is being read.
+    ovens: Vec<Oven>,
+    levels: Map<u32, u32>,
+    deep: u32 = 0,
+    /// Scenes put aside before their shapes were flattened.
+    raw: Vec<u32>,
+    /// Shadings already loaded, by identity.
+    shadings: Map<u64, color.Shading>,
     /// What is known of each form XObject, by identity.
     forms: Map<u64, FormUse>,
     /// Finished form tiles: (form, inherited state, size) to a texture source.
@@ -77,7 +85,7 @@ pub struct Ctx {
 }
 fn Ctx.new() -> Ctx {
     Ctx {
-        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), exact: Set.new(), forms: Map.new(), tiles: Map.new(),
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), exact: Set.new(), ovens: [], levels: Map.new(), raw: [], shadings: Map.new(), forms: Map.new(), tiles: Map.new(),
         faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
@@ -294,8 +302,9 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
 /// Stores the items built so far as a scene and puts `saved` back.
 fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
     c.settle()
+    c.bake()
     let mine = std.mem.replace(mut c.items, move saved)
-    if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
+    c.fade(mut mine)
     if mine.len() >= CHAIN_MIN { c.bake_chains(mut mine, c.size[0], c.size[1]) }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1
@@ -404,7 +413,7 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     c.hidden = hidden
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
-    let sc = c.seal(move saved)
+    let sc = c.seal_soon(move saved, 0)
     c.blended = blended
     c.book.smasks.push(SoftMask { scene: sc, luminosity: lumi, backdrop: back, transfer: move table, box: box })
     (c.book.smasks.len() - 1).to_u32()
@@ -419,7 +428,7 @@ fn join_box(a: geo.IRect, b: geo.IRect) -> geo.IRect {
 struct FormUse { uses: u32 = 0, items: u64 = 0, pure: bool = false }
 
 /// A form drawn this many times at most this many pixels wide is worth keeping as a texture.
-const TILE_USES: u32 = 6
+const TILE_USES: u32 = 2
 const TILE_PX: f64 = 72.0
 
 /// Everything a form's content inherits and could show.
@@ -470,16 +479,19 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         q.line_alpha = 1.0
         q.blend = .Normal
         q.smask = NONE
+        let deep = c.deep
+        c.deep = 0
         c.form_body(mut d, res, f, q, depth)
-        let size = c.size
-        c.size = [side, side]
-        let sc = c.seal(move saved)
-        c.size = size
+        let sc = c.seal_soon(move saved, side)
         c.blended = blended
-        c.book.sources.push(.Texture(Texture { w: side, h: side, px: rasterize_rgba(c.book, sc, side, side), inv: geo.Mat.identity() }))
+        c.book.sources.push(.Texture(Texture { w: side, h: side, px: [], inv: geo.Mat.identity() }))
         at = (c.book.sources.len() - 1).to_u32()
+        c.ovens.push(Oven { source: at, scene: sc, side: side, level: c.deep + 1 })
+        c.levels.insert(at, c.deep + 1)
+        c.deep = deep
         c.tiles.insert(key, at)
     }
+    c.deep = std.num.max(c.deep, c.levels.get_cloned(at) ?? 0)
     let .Some(inv) = m.invert() else { return true }
     let e = 1.0 / k
     let p = geo.Path.new()
@@ -487,7 +499,7 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let g = rast.flatten(p, m, TOL)
     let box = g.box.meet(outer.clip_box)
     if box.is_empty() { return true }
-    c.book.sources.push(.Tile(TileUse { texture: at, inv: inv.then(to), taps: if side.to_f64() > long * 3.0 { 4 } else { 3 } }))
+    c.book.sources.push(.Tile(TileUse { texture: at, inv: inv.then(to), taps: if side.to_f64() > long * 3.0 { 4 } else { 3 }, clear: true }))
     c.push(Item { op: .Image, blend: outer.blend, clip: outer.clip, smask: outer.smask, alpha: outer.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: box })
     true
 }
@@ -596,6 +608,7 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     if s.fill.pattern is .Null || !stencil { c.push(it); return }
     // A stencil painted with a pattern: the pattern under a soft mask made of the stencil.
     c.book.scenes.push(Scene { items: [Item { op: .Image, shape: shape, source: source, box: box }] })
+    if s.smask != NONE { let k = s.smask.to_u64(); c.book.smasks[k].need = c.book.smasks[k].box }
     c.book.smasks.push(SoftMask { scene: (c.book.scenes.len() - 1).to_u32(), luminosity: false, backdrop: [0.0, 0.0, 0.0], transfer: [], box: box, parent: s.smask })
     let q = s
     q.smask = (c.book.smasks.len() - 1).to_u32()
@@ -1002,10 +1015,9 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
             let sh = d.get(res, "Shading")
             let o = d.get(sh, cos.name_text(src[f.name.0..f.name.1]))
             if f.s.ctm.invert() is .Some(inv) {
-                if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
+                if c.shading(mut d, res, o, inv, f.s.ctm) is .Some(g) {
                     let q = g.clone()
                     q.background = .None
-                    ready_shade(mut q, inv, f.s.ctm)
                     c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: f.s.ctm }))
                     c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: f.s.clip_box })
                 }
