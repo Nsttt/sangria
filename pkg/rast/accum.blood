@@ -11,10 +11,6 @@ struct Sheet {
     x0: i32, y0: i32, w: u64, h: u64, stride: u64
     /// Words of touched-block bits per row; 0 when rows are too short to be worth it.
     words: u64
-    /// Only edges that enter from the left count there: the winding of the left border is known (dense.blood).
-    seam: bool = false
-    /// Depth inside every row where that winding number was taken.
-    line: f32 = 0.0
 }
 
 /// Tag of a pixel touched by edges of different keys.
@@ -69,11 +65,6 @@ fn add_edge(
         let b = if x0 < x1 { x1 } else { x0 }
         if b < left || a - left >= sh.w.to_i32().to_f32() { return false }
         let k = (r - top).to_i32().to_u64()
-        if sh.seam && (x0 < left) != (x1 < left) {
-            let c = y0 - r
-            let step: f32 = if v.lane(0) < left { -1.0 } else { 1.0 }
-            acc[k * sh.stride] += step * (if c <= sh.line { -c } else { 1.0 - c })
-        }
         let j = (b - left).to_i32().to_u64()
         mark(mut bits, sh, k, if a > left { (a - left).to_i32().to_u64() } else { 0 }, if j < sh.w { j } else { sh.w })
         return tag_span(mut tags, mut rows, k, a - left, b - left, sh.w, key)
@@ -91,15 +82,6 @@ fn add_edge(
         let yb = if last { y1 } else { next }
         let xb = if last { x1 } else { x0 + (next - y0) * slope }
         let d = (yb - ya) * sign
-        if sh.seam && (xa < left) != (xb < left) {
-            // Crossing the border changes its winding number, which is known on the first line of the row
-            // (dense.blood): from there down, or from there up when the line comes later.
-            let c = ya - row + (left - xa) / (xb - xa) * (yb - ya)
-            let line = row + sh.line
-            let before = line >= yb || (line >= ya && (x0 + (line - y0) * slope < left) == (xb < left))
-            acc[r * sh.stride] += (if xa < left { -sign } else { sign }) * (if before { -c } else { 1.0 - c })
-            mark(mut bits, sh, r, 0, 0)
-        }
         if tagged {
             if add_row(mut acc, mut bits, r, xa - left, xb - left, d, sh) {
                 let a = if xa < xb { xa } else { xb }
@@ -186,11 +168,9 @@ priv fn add_row(mut acc: [f32], mut bits: [u64], r: u64, p: f32, q: f32, d: f32,
         }
         return true
     }
-    if b < 0.0 || (b == 0.0 && !sh.seam) {
-        if !sh.seam {
-            acc[o] += d
-            mark(mut bits, sh, r, 0, 0)
-        }
+    if b <= 0.0 {
+        acc[o] += d
+        mark(mut bits, sh, r, 0, 0)
         return b == 0.0
     }
     if a >= wf { return false }
@@ -199,8 +179,7 @@ priv fn add_row(mut acc: [f32], mut bits: [u64], r: u64, p: f32, q: f32, d: f32,
     let left = d
     if a < 0.0 {
         let part = -a * s
-        // Behind a seam, the part outside is already in the border's winding number.
-        if !sh.seam { acc[o] += part }
+        acc[o] += part
         left -= part
         a = 0.0
     }
@@ -227,7 +206,7 @@ priv fn add_row(mut acc: [f32], mut bits: [u64], r: u64, p: f32, q: f32, d: f32,
 /// `a` and `b` lie in different columns: the area right of the edge, column by column, as differences.
 @inline
 @overflow(wrap)
-priv fn add_wide(mut acc: [f32], o: u64, a: f32, b: f32, d: f32) {
+fn add_wide(mut acc: [f32], o: u64, a: f32, b: f32, d: f32) {
     let s = d / (b - a)
     let i = a.to_i32()
     let j = b.to_i32()

@@ -28,6 +28,9 @@ pub struct Worker {
     ticks: u64 = 0,
     fs: Vec<f32> = [],
     op: Vec<f32> = [],
+    /// Cells of patterns whose seams are being drawn, one inside another.
+    shares: Vec<Share> = [],
+    needle: Needle = Needle {},
 }
 /// The last pixels of a shading that is painted again.
 struct Kept { source: u32 = NONE, box: geo.IRect = geo.IRect {}, px: Vec<f32> = [] }
@@ -36,7 +39,7 @@ pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast
 @inline fn row_at(b: geo.IRect, x: i32, y: i32) -> u64 { (y - b.y0).to_u64() * b.w().to_u64() + (x - b.x0).to_u64() }
 
 /// Brings the mask of clip `c` to the top of `stack`; false when nothing of it falls in `box`.
-fn clip_mask(book: Book, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEntry>, mut s: rast.Scratch) -> bool {
+fn clip_mask(book: Book, scene: u32, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEntry>, shares: [Share], mut s: rast.Scratch) -> bool {
     let todo: Vec<u32> = []
     let k = c
     while k != NONE {
@@ -55,6 +58,7 @@ fn clip_mask(book: Book, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEn
         let m = rast.Mask.new()
         if n.chain != NONE { let b = box.meet(n.box); if !b.is_empty() { chain_mask(book.chains[n.chain.to_u64()], n.parts, b, mut m) } }
         else { rast.fill(book.edges[n.shape.to_u64()], if n.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box.meet(n.box), true, mut s, mut m) }
+        if n.whole || shares.len > 0 { own_clip(n.whole, id, scene, shares, mut m) }
         let top = stack.len()
         if top > 0 {
             let p = book.clips[stack[top - 1].id.to_u64()]
@@ -331,11 +335,13 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
         let box = it.box.meet(layers[top].box)
         match it.op {
             .Skip => {},
-            .Fill | .Shade | .Image | .Dabs | .Chain | .Strips => if !box.is_empty() && !lay_direct(book, it, box, mut layers[top]) && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+            .Seam => if !box.is_empty() { sew_rows(book, scene, it, box, mut layers[top], mut w) },
+            .Fill | .Shade | .Image | .Dabs | .Chain | .Strips => if !box.is_empty() && !lay_direct(book, it, box, mut layers[top]) && (it.clip == NONE || clip_mask(book, scene, it.clip, i.to_i64(), band, mut stack, w.shares, mut w.scratch)) {
                 let m = std.mem.replace(mut w.mask, rast.Mask.new())
                 if it.op is .Dabs { dabs_mask(book, book.dabs[it.shape.to_u64()], box, mut w.bits, mut m) }
                 else if it.shape != NONE && !(it.op is .Chain | .Strips) {
                     rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
+                    if w.shares.len() > 0 { own_shape(scene, w.shares, mut m) }
                 } else { solid_mask(box, mut m) }
                 let form = if careful(layers[top]) { shape_of(it, stack, m) } else { rast.Mask.new() }
                 limit(book, it, stack, band, mut m, mut w)
@@ -385,7 +391,7 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
                         k += 4
                     }
                 }
-                if push.clip == NONE || clip_mask(book, push.clip, i.to_i64(), band, mut stack, mut w.scratch) {
+                if push.clip == NONE || clip_mask(book, scene, push.clip, i.to_i64(), band, mut stack, w.shares, mut w.scratch) {
                     let m = std.mem.replace(mut w.mask, rast.Mask.new())
                     solid_mask(l.box, mut m)
                     let slow = careful(layers[top - 1])

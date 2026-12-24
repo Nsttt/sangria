@@ -165,7 +165,7 @@ fn crowd(n: u64, size: f64, w: i32, h: i32, seed: u64, rule: Rule) -> (f64, f64)
     let a = banded(e, rule, w, h, h)
     let b = banded(e, rule, w, h, 7)
     assert a.view_of().eq(b)
-    let (top, mean) = worst(a, truth(e.lines, rule, w.to_u64(), h.to_u64(), 32))
+    let (top, mean) = worst(a, truth(e.lines, rule, w.to_u64(), h.to_u64(), 256))
     (mean, top)
 }
 

@@ -81,10 +81,9 @@ priv fn paint(e: Edges, box: geo.IRect, st: Style, mut s: Scratch, mut rows: Vec
 }
 
 /// Leaves the average winding numbers of the sheet's pixels in `s.cells` (as differences along the row, or
-/// as final coverage in the rows flagged in `s.rows`). `base` is the winding number at the start of the left
-/// border of each row, for a sheet with a seam.
+/// as final coverage in the rows flagged in `s.rows`).
 @overflow(wrap)
-fn solve_sheet(lines: [f32], keys: [u32], bins: [Bin], sh: Sheet, rule: Rule, tagged: bool, base: [f32], mut s: Scratch) {
+fn solve_sheet(lines: [f32], keys: [u32], bins: [Bin], sh: Sheet, rule: Rule, tagged: bool, mut s: Scratch) {
     let n = lines.len / 4
     let y1 = sh.y0 + sh.h.to_i32()
     grow(mut s.cells, sh.stride * sh.h, 0.0f32)
@@ -111,11 +110,28 @@ fn solve_sheet(lines: [f32], keys: [u32], bins: [Bin], sh: Sheet, rule: Rule, ta
             add_edges_plain(lines, b.from.to_u64(), b.to.to_u64(), sh, mut acc, mut bits)
         }
     }
-    for r in 0..base.len {
-        s.cells[r * sh.stride] += base[r]
-        if sh.words != 0 { s.bits[r * sh.words] |= 1 }
-    }
     if any { solve_shared(lines, bins, sh, rule, mut s) }
+}
+
+/// `solve_sheet` when the mean winding numbers are known: `area` holds them from `at`, in rows `pitch` apart.
+@overflow(wrap)
+fn solve_known(lines: [f32], keys: [u32], sh: Sheet, rule: Rule, area: [f32], at: u64, pitch: u64, mut s: Scratch) {
+    grow(mut s.cells, sh.stride * sh.h, 0.0f32)
+    grow(mut s.tags, sh.w * sh.h, 0u32)
+    grow(mut s.rows, sh.h, 0u8)
+    let acc = s.cells.slice_mut(0, sh.stride * sh.h)
+    let none: [u64; 1] = [0]
+    let any = add_edges(lines, keys, 0, lines.len / 4, sh, mut acc, mut s.tags.slice_mut(0, sh.w * sh.h), mut none, mut s.rows.slice_mut(0, sh.h))
+    for r in 0..sh.h {
+        let o = r * sh.stride
+        let last: f32 = 0.0
+        for i in 0..sh.w {
+            let v = area[at + r * pitch + i]
+            acc[o + i] = v - last
+            last = v
+        }
+    }
+    if any { solve_shared(lines, [], sh, rule, mut s) }
 }
 
 /// Writes a solved sheet into `out`, whose rows are `pitch` apart, from `at`, and clears it.
@@ -138,10 +154,10 @@ priv fn paint_sheet(
     let at = (sh.y0 - top).to_u64() * sh.w
     if !e.bins.is_empty() && paint_dense(e, sh, st, mut s, mut runs, mut rows, mut data, at) { return }
     if e.keys.len() * 4 == e.lines.len() {
-        solve_sheet(e.lines, e.keys, e.bins, sh, st.rule, tagged, [], mut s)
+        solve_sheet(e.lines, e.keys, e.bins, sh, st.rule, tagged, mut s)
     } else {
         let ids = std.mem.take(mut s.ids)
-        solve_sheet(e.lines, ids, e.bins, sh, st.rule, tagged, [], mut s)
+        solve_sheet(e.lines, ids, e.bins, sh, st.rule, tagged, mut s)
         s.ids = ids
     }
     if st.spans {

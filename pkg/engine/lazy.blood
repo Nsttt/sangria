@@ -10,6 +10,8 @@ struct Pending {
     m: geo.Mat,
     view: geo.IRect,
     pen: Option<rast.Stroke> = .None,
+    /// A fill by the nonzero rule.
+    wind: bool = false,
 }
 
 /// Pixel box that surely holds the shape: control points, plus the reach of the pen.
@@ -48,7 +50,7 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     if work >= HEAP_MIN && todo.len() < 256 {
         for i in 0..todo.len() {
             if todo[i].font != NONE || !(todo[i].pen is .None) || todo[i].path.ops.len() < HEAP_MIN { continue }
-            c.place(todo[i].at, Flat { edges: flat_heap(todo[i].path, todo[i].m, todo[i].view), alpha: 1.0 })
+            c.place(todo[i].at, Flat { edges: flat_heap(todo[i].path, todo[i].m, todo[i].view, todo[i].wind), alpha: 1.0 })
             // Nothing left to do for it below.
             todo[i].path = geo.Path.new()
             todo[i].at = NONE

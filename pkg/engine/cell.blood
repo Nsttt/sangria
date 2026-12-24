@@ -166,7 +166,7 @@ fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, ink: Ink, to: geo.Mat, tw
     let ny = std.f64.clamp(std.f64.ceil((g.cell.y1 - g.cell.y0) / g.ys - 1.0e-9), 1.0, 4.0).to_i32()
     for j in 0..ny { for i in 0..nx {
         let t = geo.Mat.translate(-(i.to_f64()) * g.xs, -(j.to_f64()) * g.ys).then(to)
-        c.run_cell(mut d, g.res, g.data, t, g.cell, q, ink, g.colored, g.depth)
+        let _ = c.run_cell(mut d, g.res, g.data, t, g.cell, q, ink, g.colored, g.depth)
     } }
     let size = c.size
     c.size = [tw, th]
