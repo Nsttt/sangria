@@ -38,7 +38,7 @@ fn Ctx.font_table(mut c: Ctx, k: u64, mut lines: Vec<f32>, mut shapes: Vec<u32>)
         if c.fonts[k].paths[g].is_empty() { continue }
         let squeeze = if i < c.fonts[k].squeeze.len() { c.fonts[k].squeeze[i] } else { 1.0 }
         // Area and centroid of the outline, 64 pixels to the em.
-        let e = rast.flatten(c.fonts[k].paths[g], geo.Mat { a: 64.0 * squeeze, d: 64.0 }, 0.05)
+        let e = rast.flatten(c.fonts[k].paths[g], geo.Mat { a: 64.0 * squeeze, d: 64.0 }, 0.5)
         let a = 0.0
         let x = 0.0
         let y = 0.0
@@ -97,11 +97,18 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     guess.feed(some)
     if guess.bad == 0 { plan.start = guess.s; plan.saved = guess.saved.clone() }
     let all = Scan.new(plan)
-    for r in list {
-        let (one, _, _) = codec.inflate_rows(d.data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE }, Scan.new(plan))
+    let rest = Scan.new(plan)
+    rest.plan.lead = false
+    let data = d.data
+    let idx: Vec<u64> = [i for i in 0..list.len()]
+    let read = std.tasks.par_map_dynamic(idx, 1) { i =>
+        let r = list[i]
+        let (one, _, _) = codec.inflate_rows(data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE }, if i == 0 { all } else { rest })
+        one
+    }
+    for one in move read {
         all.join(move one)
         if !all.seen { return false }
-        plan.lead = false
         // Tokens never span streams.
         all.feed([10])
         if all.bad != 0 { break }
