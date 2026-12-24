@@ -198,6 +198,8 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
             plain = false
             if c == '(' { i = skip_group(s, i); continue }
             if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
+            // The letters of a hex string are not operators.
+            if c == '<' && i + 1 < n && s[i + 1] != '<' { while i < n && s[i] != '>' { i += 1 } }
             i += 1
             continue
         }
@@ -269,10 +271,13 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
     t.end = n
 }
 
-/// Position just after the first operator that starts at or after `from`.
+/// Far more than the operands of any operator: content with nothing in it for longer is not walked once per chunk.
+const LOOK: u64 = 524_288
+
+/// Position just after the first operator that starts at or after `from`, or `LOOK` bytes on if there is none before.
 @overflow(wrap)
 fn after_operator(s: [u8], from: u64) -> u64 {
-    let n = s.len()
+    let n = std.num.min(s.len(), from + LOOK)
     let i = from
     // The boundary may cut a token in two.
     while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
@@ -283,7 +288,8 @@ fn after_operator(s: [u8], from: u64) -> u64 {
         if k == 4 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
         if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
         if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
-        if c == '(' { i = skip_group(s, i); continue }
+        if c == '(' { i = skip_group(s[0..n], i); continue }
+        if c == '<' && i + 1 < n && s[i + 1] != '<' { while i < n && s[i] != '>' { i += 1 } }
         i += 1
     }
     n

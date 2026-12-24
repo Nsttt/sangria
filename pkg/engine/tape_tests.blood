@@ -71,12 +71,28 @@ test "chunked tapes equal the serial one wherever the boundaries fall, strings a
                     4 => { s.push_u64(roll(mut x, 1000)); s.push_str(" .5 +3 -4.0 re f\n") },
                     5 => s.push_str("[1 (S m) 2] TJ "),
                     6 => s.push_str("1 2 3 4 5 6 c h 1 1 m 2 1 l 2 2 l h f 5 5 m 6 5 l 6 6 l f "),
-                    _ => s.push_str("<41 42> Tj q 1 0 0 1 5 5 cm Q "),
+                    _ => s.push_str("<41 f 4S> Tj q 1 0 0 1 5 5 cm Q "),
                 }
             }
             let one = total(tapes(s, 1_000_000))
             assert one.0 > 0
             for c in [50u64, 97, 333, 1000] { let many = total(tapes(s, c)); assert many == one }
+        }
+    }
+}
+
+test "content with nothing in it for megabytes does not cost a walk per chunk or per row" {
+    provide { std.tasks.PoolTasks } {
+        for filler in [" ", "1 ", "(", "%", "x"] {
+            let s = std.bytes.Bytes.new()
+            s.push_str("1 2 m 3 4 l S ")
+            while s.len() < 6_000_000 { s.push_str(filler) }
+            while s.len() % 16384 != 0 { s.push_str(" ") }
+            let t0 = std.perf.now_ns()
+            let _ = tapes(s, 100_000)
+            let r = Reel {}
+            for y in 0..s.len() / 16384 { codec.RowFold.row(mut r, y, s.view_of()[y * 16384..(y + 1) * 16384]) }
+            assert std.perf.now_ns() - t0 < 5_000_000_000
         }
     }
 }

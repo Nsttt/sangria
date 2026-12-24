@@ -14,7 +14,7 @@ const REEL_ROW: i64 = 16384
 const REEL_STEP: u64 = 131_072
 const REEL_MARGIN: u64 = 4096
 /// An operator longer than this is for the ordinary way.
-const REEL_MOST: u64 = 33_554_432
+const REEL_MOST: u64 = 8_388_608
 
 struct Reel {
     tapes: Vec<Tape> = [],
@@ -23,6 +23,8 @@ struct Reel {
     /// `rest` begins just after an operator, or at the beginning of the content.
     on: bool = false,
     bad: bool = false,
+    /// Size of `rest` at which to look again, after nothing was found in less.
+    wait: u64 = 0,
 }
 
 impl codec.RowFold for Reel {
@@ -31,11 +33,11 @@ impl codec.RowFold for Reel {
         if s.bad { return }
         if y == 0 { s.on = true }
         s.rest.push_bytes(data)
-        if s.rest.len() >= REEL_STEP { s.wind() }
+        if s.rest.len() >= std.num.max(REEL_STEP, s.wait) { s.wind() }
     }
     fn join(mut s: Self, move next: Self) {
         if s.bad || next.bad { s.bad = true; return }
-        if !next.on { s.rest.push_bytes(next.rest); if s.rest.len() >= REEL_STEP * 2 { s.wind() }; return }
+        if !next.on { s.rest.push_bytes(next.rest); if s.rest.len() >= std.num.max(REEL_STEP * 2, s.wait) { s.wind() }; return }
         if !s.on {
             s.rest.push_bytes(next.head)
             s.head = std.mem.take(mut s.rest)
@@ -52,6 +54,7 @@ impl codec.RowFold for Reel {
         s.on = true
         s.tapes.append_move(std.mem.take(mut next.tapes))
         s.rest = std.mem.take(mut next.rest)
+        s.wait = next.wait
     }
 }
 
@@ -71,6 +74,7 @@ fn Reel.keep(mut s: Reel, move t: Tape, text: [u8]) {
 /// Tokenizes what there is but for the end.
 fn Reel.wind(mut s: Reel) {
     let n = s.rest.len()
+    s.wait = n * 2
     if n < REEL_MARGIN * 4 { return }
     if !s.on {
         let i = chunk_start(s.rest, 0)
@@ -88,6 +92,7 @@ fn Reel.wind(mut s: Reel) {
     let all = std.mem.take(mut s.rest)
     s.keep(move t, all)
     all.drop_front(end)
+    s.wait = 0
     s.rest = move all
 }
 
