@@ -1,0 +1,112 @@
+namespace engine
+
+fn near(a: f32, b: f32, tol: f32) -> bool { std.f32.abs(a - b) <= tol }
+
+/// Next of a cheap sequence of numbers in 0..1.
+fn dice(mut s: u64) -> f32 { s = (s * 1103515245 + 12345) % 2147483648; (s >> 8).to_f32() / 8388608.0f32 }
+
+fn noise(w: u64, h: u64) -> Vec<f32> {
+    let s: u64 = 7
+    let out: Vec<f32> = []
+    for _ in 0..w * h { let a = dice(mut s); for _ in 0..3u64 { out.push(dice(mut s) * a) }; out.push(a) }
+    out
+}
+fn sum4(v: [f32], k: u64) -> f64 { let t = 0.0; let i = k; while i < v.len() { t += v[i].to_f64(); i += 4 }; t }
+
+test "softening keeps the mean whatever the footprint" {
+    provide { std.tasks.PoolTasks } {
+        let t = noise(24, 16)
+        let prints: Vec<geo.Mat> = [geo.Mat { a: 3.0, b: 1.0, c: -1.0, d: 3.0 }, geo.Mat { a: 40.0, b: 7.0, c: -7.0, d: 40.0 }, geo.Mat { a: 0.3, d: 0.3 }, geo.Mat { a: 0.0, b: 5.0, c: -5.0, d: 0.0 }]
+        for e in prints {
+            let f = soften(t, 24, 16, (e.a, e.b), (e.c, e.d), (0.5, 0.5), false)
+            // Without the column and row added at the end.
+            let sum = 0.0
+            for y in 0..16u64 { for x in 0..24u64 { sum += f[(y * 25 + x) * 4 + 3].to_f64() } }
+            assert std.f64.abs(sum - sum4(t, 3)) < 0.01
+        }
+    }
+}
+
+test "pixels of whole texels get the exact mean of those texels, at any phase and turned" {
+    provide { std.tasks.PoolTasks } {
+        let (w, h) = (16u64, 16u64)
+        let t = noise(w, h)
+        for m in [geo.Mat { a: 4.0, d: 4.0, e: 1.0, f: 2.0 }, geo.Mat { a: 4.0, d: -4.0, e: 3.0, f: 0.0 }, geo.Mat { a: 0.0, b: 4.0, c: -4.0, d: 0.0, e: 1.0, f: 5.0 }] {
+            assert aligned((m.a, m.b), (m.c, m.d))
+            let (u, v) = m.apply(0.5, 0.5)
+            let p = (u - std.f64.floor(u), v - std.f64.floor(v))
+            let f = soften(t, w, h, (m.a, m.b), (m.c, m.d), p, true)
+            let tex = Texture { w: 16, h: 16, px: move f, inv: geo.Mat.identity(), wrap: true }
+            let mask = rast.Mask.new()
+            solid_mask(geo.IRect { x0: 0, y0: 0, x1: 6, y1: 5 }, mut mask)
+            let out: Vec<f32> = []
+            sample_cell(tex, m.then(geo.Mat.translate(-p.0, -p.1)), [1.0, 1.0, 1.0], mask, mut out)
+            for y in 0..5i64 { for x in 0..6i64 {
+                let want = 0.0f32
+                for j in 0..4i64 { for i in 0..4i64 {
+                    let (a, b) = m.apply(x.to_f64() + (i.to_f64() + 0.5) / 4.0, y.to_f64() + (j.to_f64() + 0.5) / 4.0)
+                    want += t[(around(std.f64.floor(b), h) * w + around(std.f64.floor(a), w)) * 4 + 1] / 16.0f32
+                } }
+                assert near(out[(y * 6 + x).to_u64() * 4 + 1], want, 2.0e-4)
+            } }
+        }
+    }
+}
+
+test "quick blend modes agree with the general formula" {
+    let s: u64 = 99
+    for m in [Blend.Multiply, Blend.Screen, Blend.Darken, Blend.Lighten, Blend.Difference, Blend.Exclusion, Blend.Luminosity, Blend.Color] {
+        assert quick(m)
+        for _ in 0..200u64 {
+            let (da, sa, k) = (dice(mut s), dice(mut s), dice(mut s))
+            let d = [dice(mut s) * da, dice(mut s) * da, dice(mut s) * da, da]
+            let c = [dice(mut s), dice(mut s), dice(mut s)]
+            let a = d
+            put(mut a, 0, m, c, sa * k)
+            let b = d
+            row_source(mut b, [c[0] * sa, c[1] * sa, c[2] * sa, sa], [255u8], k, m)
+            for i in 0..4u64 { assert near(a[i], b[i], 2.0e-3) }
+        }
+    }
+}
+
+test "a nested group knocks out by its shape, not by its opacity or its box" {
+    let d = [0.0f32, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5]
+    row_knock(mut d, [0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0], [], [255u8, 255u8], 1.0, .Normal)
+    assert near(d[0], 0.2, 1.0e-6) && near(d[1], 0.0, 1.0e-6) && near(d[3], 0.2, 1.0e-6)
+    assert near(d[5], 0.5, 1.0e-6) && near(d[7], 0.5, 1.0e-6)
+}
+
+test "enlarging a mask keeps flat areas and slopes" {
+    let low = geo.IRect { x0: 0, y0: 0, x1: 6, y1: 6 }
+    let v: Vec<u8> = []
+    for _ in 0..6u64 { for x in 0..6u64 { v.push((x * 40).to_u8()) } }
+    let box = geo.IRect { x0: 4, y0: 4, x1: 16, y1: 9 }
+    assert holds(low, coarse_box(geo.IRect { x0: 4, y0: 4, x1: 16, y1: 16 }, 4))
+    let out = enlarge(v, low, box, 4)
+    // Big pixel x has its center at 4 x + 2.
+    for x in 0..12u64 { assert std.f64.abs(out[x].to_f64() - ((x.to_f64() + 4.5) / 4.0 - 0.5) * 40.0) <= 0.51 }
+}
+
+test "look-ups with matrices beyond reason read nothing outside" {
+    let t = Texture { w: 34, h: 34, px: noise(34, 34), inv: geo.Mat.identity() }
+    let c = Texture { w: 33, h: 33, px: noise(34, 34), inv: geo.Mat.identity(), wrap: true }
+    let mask = rast.Mask.new()
+    solid_mask(geo.IRect { x0: 5, y0: 3, x1: 40, y1: 30 }, mut mask)
+    let out: Vec<f32> = []
+    let nan = 0.0 / 0.0
+    let scales: Vec<f64> = [0.0, 1.0, -1.0, 0.013, 33.7, 1.0e5, -1.0e300, 1.0e-300, nan]
+    let moves: Vec<f64> = [0.0, 33.0, -5.5, 1.0e9, -1.0e200, nan]
+    let skews: Vec<f64> = [0.0, 0.7, -900.0]
+    for a in scales {
+        for e in moves {
+            for b in skews {
+                let m = geo.Mat { a: a, b: b, c: -b, d: a, e: e, f: -e }
+                sample_still(t, m, mask, mut out)
+                sample_quad(t, m, mask, mut out)
+                if std.f64.is_finite(a + b + e) { sample_cell(c, m, [1.0, 1.0, 1.0], mask, mut out) }
+                assert out.len() >= 35 * 27 * 4
+            }
+        }
+    }
+}
