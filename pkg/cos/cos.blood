@@ -8,13 +8,13 @@ pub enum Obj { Null, Bool(bool), Int(i64), Real(f64), Name(u32), Str(u32), Arr(u
 
 pub struct Doc { pub data: [u8], pub trailer: Obj }
 /// `data` starts at byte 0 of the file. Falls back to a full scan when the xref is damaged.
-pub fn Doc.open(data: [u8]) -> Doc fails { Error } { fail .Malformed }
+pub fn Doc.open(data: [u8]) -> Doc needs { std.tasks.Tasks } fails { Error } { fail .Malformed }
 pub fn Doc.page_count(mut d: Doc) -> u32 { 0 }
 
 /// Page `n` (from 1) with inherited attributes resolved. Boxes are normalized.
 @derive(Copy)
 pub struct Page { pub obj: Obj, pub resources: Obj, pub media: [f64; 4], pub crop: [f64; 4], pub rotate: i32, pub user_unit: f64 }
-pub fn Doc.page(mut d: Doc, n: u32) -> Page fails { Error } { fail .NoPage }
+pub fn Doc.page(mut d: Doc, n: u32) -> Page needs { std.tasks.Tasks } fails { Error } { fail .NoPage }
 
 /// Follows references (bounded); a missing object is Null.
 pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj { o }
@@ -48,6 +48,6 @@ pub fn Doc.stream_raw(mut d: Doc, s: Obj) -> (u64, u64, bool) { (0, 0, false) }
 /// Parses the inline dictionary of BI ... ID or any direct object of a content stream at `at`; returns the new position.
 pub fn Doc.parse_inline(mut d: Doc, src: [u8], at: u64) -> (Obj, u64) { (.Null, at + 1) }
 /// Runs the filters of an inline image dictionary (abbreviated names allowed) over `data`.
-pub fn Doc.inline_stream(mut d: Doc, dict: Obj, data: [u8], max_out: u64) -> Decoded needs { std.tasks.Tasks } { Decoded { data: data.to_vec(), codec: .None, complete: true } }
+pub fn Doc.decode_with(mut d: Doc, dict: Obj, data: [u8], max_out: u64) -> Decoded { Decoded { data: data.to_vec(), codec: .None, complete: true } }
 /// Is this optional content group or membership visible in the default configuration?
 pub fn Doc.oc_visible(mut d: Doc, oc: Obj) -> bool { true }

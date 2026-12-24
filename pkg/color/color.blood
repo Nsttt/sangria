@@ -30,12 +30,17 @@ pub enum Space {
     Tint { n: u32, alt: Box<Space>, func: Box<Func>, none: bool },
     Pattern { base: Option<Box<Space>> },
 }
-pub fn Space.comps(s: Space) -> u32 { 1 }
+pub fn Space.comps(s: Space) -> u32 { match s { .Rgb => 3, .Cmyk => 4, .Icc { n, .. } => n, .Tint { n, .. } => n, _ => 1 } }
 /// Initial color of the space.
-pub fn Space.initial(s: Space) -> Vec<f64> { [0.0] }
+pub fn Space.initial(s: Space) -> Vec<f64> { if s is .Cmyk { [0.0, 0.0, 0.0, 1.0] } else { Vec.filled(s.comps().to_u64(), 0.0) } }
 /// Default /Decode array for images.
 pub fn Space.decode(s: Space, bpc: u32) -> Vec<f64> { [0.0, 1.0] }
 /// sRGB in 0..1.
-pub fn Space.rgb(s: Space, c: [f64]) -> [f32; 3] { [0.0, 0.0, 0.0] }
+pub fn Space.rgb(s: Space, c: [f64]) -> [f32; 3] {
+    if c.len() >= 4 { let k = 1.0 - c[3]; return [((1.0 - c[0]) * k).to_f32(), ((1.0 - c[1]) * k).to_f32(), ((1.0 - c[2]) * k).to_f32()] }
+    if c.len() >= 3 { return [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()] }
+    let g = if c.len() > 0 { c[0].to_f32() } else { 0.0f32 }
+    [g, g, g]
+}
 /// Converts `n` pixels of 8-bit interleaved samples (after /Decode, scaled to 0..255) to RGB bytes.
 pub fn Space.rgb8(s: Space, src: [u8], n: u64, mut out: Vec<u8>) {}

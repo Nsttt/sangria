@@ -840,7 +840,7 @@ fn Ctx.inline_image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], at: u64
         }
         i += 1
     }
-    let q = d.inline_stream(o, src[begin..end], MAX_STREAM)
+    let q = d.decode_with(o, src[begin..end], MAX_STREAM)
     c.image(mut d, res, o, move q, s, depth)
     after
 }
