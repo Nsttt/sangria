@@ -2,8 +2,7 @@
 namespace color
 
 /// Rows of lanes a loop works on: for each variable, its current value and (state only) its saved one and the one before the
-/// last round (interpreter only); then the period found and the rounds done. There are two such sets; the second one keeps
-/// the lanes whose cycle has been found.
+/// last round (interpreter only); then the period found and the rounds done.
 priv fn loop_rows(l: Loop) -> u64 { 3 * l.roles.len() + 2 }
 @inline priv fn row(l: Loop, base: u64, j: u64, which: u64) -> u64 { base + (3 * j + which) * STRIDE }
 @inline priv fn row_period(l: Loop, base: u64) -> u64 { base + 3 * l.roles.len() * STRIDE }

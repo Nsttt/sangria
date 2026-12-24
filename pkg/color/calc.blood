@@ -311,7 +311,7 @@ pub fn Program.finish(mut p: Program, mut n: Machine, l: Layout) {
     p.regs = l.count
     p.scratch = HEAD + l.count.to_u64() * STRIDE
     let most: u64 = 0
-    for x in p.loops { most = std.num.max(most, 2 * loop_rows(x)) }
+    for x in p.loops { most = std.num.max(most, loop_rows(x)) }
     p.temp = p.scratch + most * STRIDE
     let room: u64 = 0
     for k in p.kernels { room = std.num.max(room, k.room()) }
