@@ -3,6 +3,8 @@ namespace engine
 
 /// Packed bytes of content from which this is worth trying.
 const FLOOD_MIN: u64 = 3_000_000
+/// Bytes of the beginning that say how the rest probably is.
+const GLIMPSE: u64 = 262_144
 /// Bytes that one worker reads at a time.
 const SLICE: i64 = 16384
 
@@ -115,12 +117,15 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     }
     // The beginning says how things probably are all along.
     let some: Vec<u8> = []
-    let _ = codec.inflate(d.data[list[0].0..list[0].0 + list[0].1], 65_536, mut some)
+    let _ = codec.inflate(d.data[list[0].0..list[0].0 + list[0].1], GLIMPSE, mut some)
     let guess = Scan.new(plan)
     guess.lead()
     guess.guessing = true
     guess.feed(some)
     if guess.bad != 0 { note("flood: not even the beginning, reason ${guess.bad}"); return false }
+    guess.close_film()
+    guess.harden()
+    if (guess.left + guess.out.len()) * 2 > guess.read { note("flood: too much is left"); return false }
     if guess.calm.try_pop() is .Some(k) { plan.start = k; plan.saved = guess.calm.clone() } else { plan.start = guess.s; plan.saved = guess.saved.clone() }
     let all = Scan.new(plan)
     let rest = Scan.new(plan)
