@@ -143,6 +143,17 @@ pub fn row_source(mut dst: [f32], src: [f32], cov: [u8], alpha: f32, m: Blend) {
     }
 }
 
+/// Puts white paper under premultiplied RGBA.
+@overflow(wrap)
+fn on_white(mut px: [f32]) {
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let k = 1.0f32 - px[i + 3]
+        if k > 0.0 { px[i] += k; px[i + 1] += k; px[i + 2] += k; px[i + 3] = 1.0 }
+        i += 4
+    }
+}
+
 /// Float RGBA (over white) to RGB bytes, rounding to nearest.
 @overflow(wrap)
 pub fn row_rgb8(src: [f32], mut dst: [u8]) {

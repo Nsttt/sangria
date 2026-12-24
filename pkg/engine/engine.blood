@@ -62,6 +62,7 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64) -> 
     c.hidden = 0
     annotations(mut c, mut d, p.obj, s)
     let sc = c.seal([])
+    c.book.clear = c.blended
     let faint = c.faint.len() > 1
     // The first pass only has to find out; the second one draws.
     let quick = !c.stopped && std.perf.now_ns() - t0 < MAX_NS / 4
@@ -91,7 +92,7 @@ fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks, s
     let o = d.get(page, "Contents")
     if o is .Stream(_) { let s = read(mut d, o, MAX_STREAM * 4); return std.mem.take(mut s.data) }
     let all: Vec<u8> = []
-    for i in 0..std.num.min(d.arr_len(o), 100_000) {
+    for i in 0..std.num.min(d.arr_len(o), 4_000_000) {
         let e = d.at(o, i)
         if !(e is .Stream(_)) { continue }
         let s = read(mut d, e, MAX_STREAM)

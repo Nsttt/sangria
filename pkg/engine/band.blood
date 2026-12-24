@@ -347,11 +347,12 @@ pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w.to_u64() * 3 * BAND) { k, mut rows =>
         let y0 = (k * BAND).to_i32()
         let box = geo.IRect { x0: 0, y0: y0, x1: w.to_i32(), y1: y0 + (rows.len() / (w.to_u64() * 3)).to_i32() }
-        let layer = Layer { box: box, px: Vec.filled(area4(box), 1.0f32), base: [], alone: [], knockout: false }
+        let layer = Layer { box: box, px: Vec.filled(area4(box), if book.clear { 0.0f32 } else { 1.0f32 }), base: [], alone: [], knockout: false }
         let wk = Worker.new()
         if std.perf.now_ns() > book.deadline { std.slice.fill(mut rows, 255u8); return }
         // An empty list would mean every item.
         if bins.is_empty() { replay(book, scene, [], mut layer, mut wk) } else if !bins[k].is_empty() { replay(book, scene, bins[k], mut layer, mut wk) }
+        if book.clear { on_white(mut layer.px) }
         row_rgb8(layer.px, mut rows)
     }
     out

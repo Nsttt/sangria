@@ -86,6 +86,9 @@ pub struct Book {
     pub tapes: Vec<Tape>,
     pub dots: Vec<Dots>,
     pub polygons: Vec<Polygons>,
+    /// The page is a group of its own (ISO 32000-1, 11.4.7): objects blend with one another but not with the paper, which only
+    /// shows at the end. Pages that never blend are painted straight on white, which gives the same.
+    pub clear: bool = false,
     /// Drawing ends here, finished or not (monotonic nanoseconds).
     pub deadline: u64 = 18446744073709551615,
 }
