@@ -1,0 +1,143 @@
+/// Pages with a huge content: read by every worker at once (see scan.blood), then put together in order.
+namespace engine
+
+/// Packed bytes of content from which this is worth trying.
+const FLOOD_MIN: u64 = 1_500_000
+/// Bytes that one worker reads at a time.
+const SLICE: i64 = 16384
+
+/// Where the content streams are in the file, if they are all plain Flate and big enough together.
+fn flood_ranges(mut d: cos.Doc, page: cos.Obj) -> Vec<(u64, u64)> {
+    let o = d.get(page, "Contents")
+    let list: Vec<cos.Obj> = []
+    if o is .Stream(_) { list.push(o) } else { for i in 0..std.num.min(d.arr_len(o), 4096) { let e = d.at(o, i); if e is .Stream(_) { list.push(e) } } }
+    let out: Vec<(u64, u64)> = []
+    let all: u64 = 0
+    for e in list {
+        let (from, len, plain) = d.stream_raw(e)
+        let p = d.get(e, "DecodeParms")
+        if !plain || !(p is .Null) || from > d.data.len() || len > d.data.len() - from { return [] }
+        out.push((from, len))
+        all += len
+    }
+    if all < FLOOD_MIN { [] } else { out }
+}
+
+/// A simple font as a table, or nothing when it needs more than outlines and widths.
+fn Ctx.font_table(mut c: Ctx, k: u64) -> Vec<f32> {
+    let t: Vec<f32> = Vec.filled(1024, 0.0f32)
+    if c.fonts[k].composite || c.fonts[k].type3 || c.fonts[k].bold || c.fonts[k].slant || c.fonts[k].widths.len() < 256 { return [] }
+    let s = rast.Scratch.new()
+    let mask = rast.Mask.new()
+    for i in 0..256u64 {
+        t[i * 4] = c.fonts[k].widths[i].to_f32()
+        let gid = if i < c.fonts[k].gids.len() { c.fonts[k].gids[i] } else { MISSING }
+        if gid == MISSING { continue }
+        let g = c.fonts[k].glyph(gid).to_u64()
+        if c.fonts[k].paths[g].is_empty() { continue }
+        let squeeze = if i < c.fonts[k].squeeze.len() { c.fonts[k].squeeze[i] } else { 1.0 }
+        // Area and centroid of the outline, 64 pixels to the em.
+        let e = rast.flatten(c.fonts[k].paths[g], geo.Mat { a: 64.0 * squeeze, d: 64.0 }, 0.05)
+        let a = 0.0
+        let x = 0.0
+        let y = 0.0
+        let j: u64 = 0
+        while j + 3 < e.lines.len() {
+            let x0 = e.lines[j].to_f64()
+            let y0 = e.lines[j + 1].to_f64()
+            let x1 = e.lines[j + 2].to_f64()
+            let y1 = e.lines[j + 3].to_f64()
+            let z = x0 * y1 - x1 * y0
+            a += z
+            x += (x0 + x1) * z
+            y += (y0 + y1) * z
+            j += 4
+        }
+        if a == 0.0 { continue }
+        // Contours that overlap count once when painted, but twice in that sum.
+        rast.fill(e, .NonZero, e.box, true, mut s, mut mask)
+        let sum: u64 = 0
+        for v in mask.data { sum += v.to_u64() }
+        let real = sum.to_f64() / 255.0
+        let area = std.f64.abs(a) * 0.5
+        t[i * 4 + 1] = if std.f64.abs(real - area) > area * 0.03 + 1.0 { -1.0 } else { (area / 4096.0).to_f32() }
+        t[i * 4 + 2] = (x / (3.0 * a) / 64.0).to_f32()
+        t[i * 4 + 3] = (y / (3.0 * a) / 64.0).to_f32()
+    }
+    t
+}
+
+/// Draws the page's content in parallel. False if some of it did not let itself: then `c` has to be thrown away and the page
+/// drawn the ordinary way.
+fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    if std.tasks.Tasks.width() < 2 { return false }
+    let list = flood_ranges(mut d, p.obj)
+    if list.is_empty() { return false }
+    let top = Known { ctm: s.ctm, fill_ok: true, line_ok: true, fill_space: 0, line_space: 0, set: S_ALL }
+    let plan = Plan { w: c.size[0].to_f64(), h: c.size[1].to_f64(), top: top, lead: true, start: top, saved: [], names: [], fonts: [] }
+    let fl = d.get(p.resources, "Font")
+    for i in 0..std.num.min(d.dict_len(fl), 32) {
+        let (key, raw) = d.dict_at(fl, i)
+        plan.names.push(std.bytes.of_str(key))
+        let k = c.font_of(mut d, raw)
+        plan.fonts.push(if k == NONE { [] } else { c.font_table(k.to_u64()) })
+    }
+    // The beginning says how things probably are all along.
+    let some: Vec<u8> = []
+    let _ = codec.inflate(d.data[list[0].0..list[0].0 + list[0].1], 65_536, mut some)
+    let guess = Scan.new(plan)
+    guess.lead()
+    guess.feed(some)
+    if guess.bad == 0 { plan.start = guess.s; plan.saved = guess.saved.clone() }
+    let all = Scan.new(plan)
+    for r in list {
+        let (one, _, _) = codec.inflate_rows(d.data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE }, Scan.new(plan))
+        all.join(move one)
+        if !all.seen { return false }
+        plan.lead = false
+        // Tokens never span streams.
+        all.feed([10])
+        if all.bad != 0 { break }
+    }
+    all.finish()
+    if all.bad != 0 { note("flood: gave up, reason ${all.bad}"); return false }
+    c.follow(mut d, p.resources, std.mem.take(mut all.parts), s)
+}
+fn note(s: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write("tmp/why.txt", std.bytes.of_str(s)) }
+
+/// Runs the pieces in order: films become items, text goes through the interpreter.
+fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s: State) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let f = Frame.new(s)
+    let hidden = c.hidden
+    let webs: Vec<Grid> = []
+    let ok = true
+    for q in move parts {
+        if !ok || c.stopped { continue }
+        match move q {
+            .Text(t) => c.read_on(mut d, res, t, mut f, 0),
+            .Film(g, tint) => {
+                let ink = if tint == 2 { f.s.line } else { f.s.fill }
+                if see_through(f.s) || (tint != 0 && !(ink.pattern is .Null)) { ok = false; continue }
+                if c.hidden > 0 || (tint != 0 && ink.none) { continue }
+                let box = g.box().meet(f.s.clip_box)
+                c.book.sources.push(.Film(move g, tint != 0))
+                c.push(Item { op: .Image, clip: f.s.clip, rgb: ink.rgb, source: (c.book.sources.len() - 1).to_u32(), box: box })
+            },
+            .Web(g, last) => {
+                webs.push(move g)
+                if !last { continue }
+                let v = std.mem.take(mut webs)
+                let k = Known { ctm: f.s.ctm, width: f.s.width }
+                let w = k.pen()
+                if f.s.dash != NONE || !(w > 0.0 && w <= THIN) || !(f.s.line.pattern is .Null) || thickest(v) * w.to_f32() > DENSE { ok = false; continue }
+                if c.hidden > 0 || f.s.line.none { continue }
+                let box = geo.IRect {}
+                for g in v { if !g.is_empty() { box = if box.is_empty() { g.box() } else { join_box(box, g.box()) } } }
+                c.book.sources.push(.Web(Web { parts: move v, width: w.to_f32() }))
+                c.push(Item { op: .Image, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.line_alpha, rgb: f.s.line.rgb, source: (c.book.sources.len() - 1).to_u32(), box: box.meet(f.s.clip_box) })
+            },
+        }
+    }
+    c.hidden = hidden
+    ok
+}

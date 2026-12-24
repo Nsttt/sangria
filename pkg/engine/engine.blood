@@ -5,7 +5,9 @@ namespace engine
 pub struct Bitmap { pub w: u32, pub h: u32, pub rgb: Vec<u8>, pub wpt: f64, pub hpt: f64 }
 
 /// Draws page `page` (from 1) with its longest side `side` pixels long, on white.
-pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs } fails { Error } { render_as(mut d, page, side, false)? }
+/// The same; `plain` draws even a huge content by the general path, to compare with it.
+pub fn render_as(mut d: cos.Doc, page: u32, side: u32, plain: bool) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let r = try d.page(page)
     let .Ok(p) = move r else { fail .NoPage }
     if side == 0 || side > 32768 { fail .TooBig }
@@ -18,12 +20,12 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
     let ph = if turned { w } else { h }
     let wpx = if pw >= ph { side } else { std.num.max(1, std.f64.floor(side.to_f64() * pw / ph + 0.5).to_u32()) }
     let hpx = if pw >= ph { std.num.max(1, std.f64.floor(side.to_f64() * ph / pw + 0.5).to_u32()) } else { side }
-    let out = draw(mut d, p, wpx, hpx, 1)
+    let out = draw(mut d, p, wpx, hpx, 1, plain)
     // Strokes of partial coverage lie edge to edge, and mixing two neighbours in one pixel one after the other lets the paper
     // through twice. With several samples per pixel each sample belongs to one of them.
     if out.faint && side <= 2048 {
         let s = if out.items < 4096 { FINE } else { FINE / 2 }
-        let big = draw(mut d, p, wpx * s, hpx * s, s)
+        let big = draw(mut d, p, wpx * s, hpx * s, s, plain)
         out.rgb = shrink(big.rgb, wpx, hpx, s)
     }
     Bitmap { w: wpx, h: hpx, rgb: std.mem.take(mut out.rgb), wpt: pw * p.user_unit, hpt: ph * p.user_unit }
@@ -34,7 +36,7 @@ const FINE: u32 = 8
 
 struct Drawn { rgb: Vec<u8>, faint: bool, items: u64 }
 
-fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn needs { std.tasks.Tasks, std.sys.Fs } {
+fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, plain: bool) -> Drawn needs { std.tasks.Tasks, std.sys.Fs } {
     let b = p.crop
     let w = b[2] - b[0]
     let h = b[3] - b[1]
@@ -53,8 +55,13 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn nee
     let s = State { ctm: m, clip_box: geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() } }
     c.base = m
     c.size = [wpx, hpx]
-    let src = contents(mut d, p.obj)
-    c.run(mut d, p.resources, src, s, 0)
+    if plain || !c.flood(mut d, p, s) {
+        c = Ctx.new()
+        c.base = m
+        c.size = [wpx, hpx]
+        let src = contents(mut d, p.obj)
+        c.run(mut d, p.resources, src, s, 0)
+    }
     c.hidden = 0
     annotations(mut c, mut d, p.obj, s)
     let sc = c.seal([])

@@ -123,6 +123,8 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
             .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows) } else { rows.clear() },
             .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
+            .Film(g, tint) => film_rows(g, if tint { .Some(it.rgb) } else { .None }, b, mut rows),
+            .Web(v) => web_rows(v, it.rgb, b, mut rows),
         }
         if rows.len() < area4(b) { return }
     } else if layer.knockout {
