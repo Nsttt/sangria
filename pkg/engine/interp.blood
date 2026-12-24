@@ -93,6 +93,8 @@ pub struct Ctx {
     /// Matrix patterns are relative to: the one of the page, form or cell being run.
     base: geo.Mat,
     blended: bool = false,
+    /// Patterns whose cells are being drawn in place, one inside another, with their seams apart.
+    sewing: u32 = 0,
     hidden: u32 = 0,
     /// Glyph procedures that only give a shape (d1) keep the caller's color.
     locked: bool = false,
@@ -261,26 +263,39 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         c.add_clip(mut q, move e, it.even_odd)
         let group = alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || c.knock
         let g = if group { c.open_group(s, true, false, alpha, q.clip_box) } else { MISSING }
+        // Cells side by side, without gaps or anything in them that looks at what is behind.
+        let blended = c.blended
+        c.blended = false
+        let apart = xs >= (cell.x1 - cell.x0) * 0.999999 && ys >= (cell.y1 - cell.y0) * 0.999999 && !c.knock && c.sewing < SEAMS_DEEP && many_seen(cell, xs, ys, [i0, i1, j0, j1], m, q.clip_box)
+        if apart { c.sewing += 1 }
+        let cells: Vec<Patch> = []
         for j in 0..(j1 - j0 + 1.0).to_u64() {
             for i in 0..(i1 - i0 + 1.0).to_u64() {
                 let t = geo.Mat.translate((i0 + i.to_f64()) * xs, (j0 + j.to_f64()) * ys).then(m)
                 if cell.transform(t).cover().meet(q.clip_box).is_empty() { continue }
-                c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
+                let from = c.items.len().to_u32()
+                let own = c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
+                if own != NONE && apart { cells.push(Patch { from: from, to: c.items.len().to_u32(), shape: c.book.clips[own.to_u64()].shape, clip: own }) }
             }
         }
+        if apart { c.sewing -= 1 }
+        if !c.blended { c.sew(move cells, q.clip_box) }
+        c.blended = c.blended || blended
         if group { c.close_group(g) }
         return
     }
     c.repeat(mut d, it, Motif { data: st.data, res: r, cell: cell, xs: xs, ys: ys, ink: ink, colored: colored, depth: depth }, inv, dw, dh)
 }
 
-fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat, cell: geo.Rect, q: State, ink: Ink, colored: bool, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
+/// Answers the clip of the cell's box, unless it does not cut anything.
+fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat, cell: geo.Rect, q: State, ink: Ink, colored: bool, depth: u32) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
     let s = q.clone()
     s.ctm = m
     let p = geo.Path.new()
     p.rect(cell.x0, cell.y0, cell.x1 - cell.x0, cell.y1 - cell.y0)
     c.add_clip(mut s, rast.flatten_in(p, m, TOL, roomy(s.clip_box)), false)
-    if s.clip_box.is_empty() { return }
+    if s.clip_box.is_empty() { return NONE }
+    let own = if s.clip != q.clip { s.clip } else { NONE }
     let locked = c.locked
     if !colored { s.fill = Ink { rgb: ink.rgb }; s.line = Ink { rgb: ink.rgb }; c.locked = true } else { c.locked = false }
     let base = c.base
@@ -290,12 +305,14 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
     c.nest -= 1
     c.base = base
     c.locked = locked
+    own
 }
 
 /// Stores the items built so far as a scene and puts `saved` back.
 fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
     let mine = std.mem.replace(mut c.items, move saved)
     if mine.len() >= CHAIN_MIN || c.book.chains.len() > 0 { c.find_chains(mut mine) }
+    c.unsew(mut mine)
     c.settle()
     c.measure_dabs()
     c.bake()

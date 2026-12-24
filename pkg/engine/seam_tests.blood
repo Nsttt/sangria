@@ -1,0 +1,33 @@
+namespace engine
+
+/// A page painted red and then, inside `clip`, with a pattern of 40 by 30 cells turned some 22 degrees.
+fn tiled(content: str, gs: str, step: str) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
+    let cell = "10 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 40 30]$step/Matrix[.927 .375 -.375 .927 3.3 1.7]/Resources<<>>/Length ${content.len()}>>stream\n$content\nendstream endobj\n"
+    shot("", "/Pattern<</P 10 0 R>>/ExtGState<</H<</ca .5>>>>", "1 0 0 rg 0 0 100 100 re f $gs /Pattern cs /P scn 0 0 100 100 re f", cell)
+}
+
+test "nothing shows between cells drawn side by side" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        let v = tiled("0 0 1 rg 0 0 40 30 re f", "", "/XStep 40/YStep 30")
+        assert v.len() == 30000
+        for y in 0..100 { for x in 0..100 { let p = at(v, x, y); assert p[0] <= 2 && p[1] == 0 && p[2] >= 253 } }
+        // Half opaque, every pixel is half and half: none is painted twice either.
+        let w = tiled("0 0 1 rg 0 0 40 30 re f", "/H gs", "/XStep 40/YStep 30")
+        for y in 0..100 { for x in 0..100 { let p = at(w, x, y); assert p[0] >= 126 && p[0] <= 129 && p[1] == 0 && p[2] >= 126 && p[2] <= 129 } }
+    }
+}
+
+test "seams keep what lies on them and the gaps between cells" {
+    provide { std.tasks.PoolTasks, std.sys.Host, color.Jit.Off } {
+        // Two halves with a black frame half as wide as a pixel on their outer edge: gray, never red.
+        let v = tiled("0 1 0 rg 0 0 40 30 re f 0 g 0 0 40 .5 re f 0 29.5 40 .5 re f", "", "/XStep 40/YStep 30")
+        let dark: u32 = 0
+        for y in 0..100 { for x in 0..100 { let p = at(v, x, y); assert p[0] <= 3; if p[1] < 128 { dark += 1 } } }
+        assert dark > 100
+        // With room between cells the page is seen there.
+        let w = tiled("0 0 1 rg 0 0 40 30 re f", "", "/XStep 44/YStep 34")
+        let red: u32 = 0
+        for y in 0..100 { for x in 0..100 { if at(w, x, y) == [255u8, 0, 0] { red += 1 } } }
+        assert red > 800 && red < 2500
+    }
+}
