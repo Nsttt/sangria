@@ -1,0 +1,203 @@
+/// Symbol dictionaries (6.5).
+namespace jbig2
+
+/// More symbols than any dictionary may hold.
+priv const MAX_SYMBOLS: u64 = 0x100_0000
+
+priv struct Symbols {
+    huff: bool
+    aggregate: bool
+    new_count: u64
+    /// Places in the table list: height and width differences, bitmap sizes, instance counts.
+    dh: u64
+    dw: u64
+    bmsize: u64
+    agginst: u64
+    template: u32
+    at: [i32; 24]
+    rtemplate: u32
+    rat: [i32; 4]
+}
+
+/// Appends an empty bitmap to the pool.
+priv fn new_glyph(mut k: Work, mut pool: Vec<u64>, me: u64, w: i64, h: i64) -> Option<Glyph> {
+    if w < 0 || h < 0 || w > 0x7fff_ffff || h > 0x7fff_ffff { return .None }
+    let .Some(n) = afford(mut k, w.to_u64(), h.to_u64()) else { return .None }
+    let off = pool.len()
+    grow_zero(mut pool, n)
+    .Some(Glyph { src: me.to_u32(), w: w.to_u32(), h: h.to_u32(), off })
+}
+
+/// One symbol coded by refinement: of another symbol, or of several drawn together (6.5.8.2).
+@overflow(wrap)
+priv fn aggregate_glyph(
+    mut k: Work, mut c: Coded, mut cx: Contexts, s: Symbols, code_len: u64, glyphs: [Glyph], dicts: [Dict], mut pool: Vec<u64>, me: u64,
+    tables: [Huff], w: i64, h: i64,
+) -> Option<Glyph> {
+    let n = if s.huff { huff_value(mut c.bits, tables[s.agginst]) } else { mq_int(c.data, mut c.mq, mut cx.ints, IAAI) }
+    if n < 0 || w < 0 || h < 0 || w > 0x7fff_ffff || h > 0x7fff_ffff { return .None }
+    let gw = w.to_u64()
+    let gh = h.to_u64()
+    if n == 1 {
+        let id = if s.huff { take_bits(mut c.bits, code_len) } else { mq_id(c.data, mut c.mq, mut cx.ids, code_len) }
+        let dx = if s.huff { huff_value(mut c.bits, tables[14]) } else { mq_int(c.data, mut c.mq, mut cx.ints, IARDX) }
+        let dy = if s.huff { huff_value(mut c.bits, tables[14]) } else { mq_int(c.data, mut c.mq, mut cx.ints, IARDY) }
+        let size = if s.huff { huff_value(mut c.bits, tables[0]) } else { 0 }
+        if dx <= OOB || dy <= OOB || size <= OOB || id >= glyphs.len() { return .None }
+        let g = glyphs[id]
+        let from = Reference { bits: glyph_words(dicts, pool, me, g), base: g.off, stride: words_for(g.w.to_u64()), h: g.h.to_u64() }
+        let r = Refine { w: gw, h: gh, template: s.rtemplate, dx, dy, at: s.rat }
+        if !refine_glyph(mut k, mut c, mut cx.refine, s.huff, size, r, from) { return .None }
+    } else {
+        let .Some(words) = afford(mut k, gw, gh) else { return .None }
+        let out: Vec<u64> = Vec.filled(words, 0)
+        let t = Text {
+            w: gw, h: gh, count: n.to_u64(), huff: s.huff, refine: true, code_len, fixed_ids: true,
+            template: s.rtemplate, at: s.rat, tables: TextTables {},
+        }
+        if !decode_text(mut k, mut c, mut cx, t, glyphs, dicts, pool, me, tables, tables[0], mut out) { return .None }
+        std.mem.swap(mut out, mut k.tmp)
+    }
+    let off = pool.len()
+    pool.append_copy(k.tmp)
+    .Some(Glyph { src: me.to_u32(), w: w.to_u32(), h: h.to_u32(), off })
+}
+
+/// A height class whose symbols share one bitmap, MMR coded or stored (6.5.9).
+@overflow(wrap)
+priv fn collective(mut k: Work, mut b: Bits, s: Symbols, tables: [Huff], widths: [i64], total: i64, h: i64, mut glyphs: Vec<Glyph>, mut pool: Vec<u64>, me: u64) -> bool {
+    let size = huff_value(mut b, tables[s.bmsize])
+    if size < 0 || total < 0 || h < 0 || h > 0x7fff_ffff { return false }
+    align_bits(mut b)
+    let w = total.to_u64()
+    let .Some(n) = afford(mut k, w, h.to_u64()) else { return false }
+    reset_zero(mut k.tmp, n)
+    let stride = words_for(w)
+    let rest = rest_bytes(b)
+    let whole = true
+    if size == 0 {
+        let row = (w + 7) >> 3
+        let rows = h.to_u64()
+        for y in 0..rows {
+            for i in 0..row {
+                let at = y * row + i
+                if at >= rest.len() {
+                    whole = false
+                    break
+                }
+                k.tmp[y * stride + (i >> 3)] |= rest[at].to_u64() << (56 - (i & 7) * 8)
+            }
+            if (w & 63) != 0 { k.tmp[y * stride + stride - 1] &= span_mask(0, w & 63) }
+        }
+        b.pos += row * rows * 8
+    } else {
+        let bytes = size.to_u64()
+        let own = if bytes < rest.len() { rest[..bytes] } else { rest }
+        decode_mmr(own, w, h.to_u64(), mut k.tmp)
+        b.pos += bytes * 8
+    }
+    let x: u64 = 0
+    for width in widths {
+        let .Some(g) = new_glyph(mut k, mut pool, me, width, h) else { return false }
+        let gw = width.to_u64()
+        let words = words_for(gw) * h.to_u64()
+        let place = Target { w: gw, h: h.to_u64(), stride: words_for(gw) }
+        blit(mut pool.slice_mut(g.off, g.off + words), place, 0, 0, k.tmp, Source { base: 0, stride, sx: x, w: gw, h: h.to_u64() }, OP_OR)
+        glyphs.push(g)
+        x += gw
+    }
+    whole
+}
+
+/// Decodes the new symbols of a dictionary after the imported ones in `glyphs`. False when it had to stop early.
+@overflow(wrap)
+priv fn decode_new_symbols(
+    mut k: Work, mut c: Coded, mut cx: Contexts, mut gcx: Vec<u8>, s: Symbols, code_len: u64, mut glyphs: Vec<Glyph>, dicts: [Dict],
+    mut pool: Vec<u64>, me: u64, tables: [Huff],
+) -> bool {
+    let total = glyphs.len() + s.new_count
+    let height: i64 = 0
+    let widths: Vec<i64> = []
+    let empty: [u64; 1] = [0]
+    while glyphs.len() < total {
+        let dh = if s.huff { huff_value(mut c.bits, tables[s.dh]) } else { mq_int(c.data, mut c.mq, mut cx.ints, IADH) }
+        if dh <= OOB { return false }
+        height += dh
+        if height < 0 || height > 0x7fff_ffff { return false }
+        let width: i64 = 0
+        let sum: i64 = 0
+        widths.clear()
+        loop {
+            if c.mq.over > MQ_SLACK || (s.huff && bits_over(c.bits)) || !spend(mut k, 64) { return false }
+            let dw = if s.huff { huff_value(mut c.bits, tables[s.dw]) } else { mq_int(c.data, mut c.mq, mut cx.ints, IADW) }
+            if dw == OOB { break }
+            if dw == BAD || glyphs.len() + widths.len() >= total { return false }
+            width += dw
+            if width < 0 || width > 0x7fff_ffff { return false }
+            sum += width
+            if s.aggregate {
+                let .Some(g) = aggregate_glyph(mut k, mut c, mut cx, s, code_len, glyphs, dicts, mut pool, me, tables, width, height) else { return false }
+                glyphs.push(g)
+            } else if s.huff {
+                widths.push(width)
+            } else {
+                let .Some(g) = new_glyph(mut k, mut pool, me, width, height) else { return false }
+                let end = pool.len()
+                let shape = Generic { w: width.to_u64(), h: height.to_u64(), template: s.template, at: s.at }
+                decode_generic(c.data, mut c.mq, mut gcx, shape, mut pool.slice_mut(g.off, end), empty[..0])
+                glyphs.push(g)
+            }
+        }
+        if s.huff && !s.aggregate {
+            if !collective(mut k, mut c.bits, s, tables, widths, sum, height, mut glyphs, mut pool, me) { return false }
+        }
+    }
+    true
+}
+
+/// Decodes a dictionary whose imported symbols are `glyphs`. What was read before any damage is exported.
+@overflow(wrap)
+priv fn decode_symbols(
+    mut k: Work, data: [u8], s: Symbols, move glyphs: Vec<Glyph>, dicts: [Dict], me: u64, tables: [Huff],
+    move generic: Vec<u8>, move refine: Vec<u8>, retain: bool,
+) -> Dict {
+    let imported = glyphs.len()
+    let code_len = code_bits(imported + s.new_count)
+    if s.huff && code_len == 0 { code_len = 1 }
+    let cx = Contexts {
+        ints: std.Vec.zeroed_u8(if s.huff { 0 } else { INT_CONTEXTS }),
+        ids: std.Vec.zeroed_u8(if s.huff || !s.aggregate { 0 } else { 1u64 << code_len }),
+        refine,
+    }
+    let gcx = generic
+    let c = Coded { data, mq: mq_new(data), bits: Bits { data, pos: 0 } }
+    if s.huff { c.mq.over = 0 }
+    let pool: Vec<u64> = []
+    let whole = decode_new_symbols(mut k, mut c, mut cx, mut gcx, s, code_len, mut glyphs, dicts, mut pool, me, tables)
+    let out: Vec<Glyph> = []
+    if whole {
+        let at: u64 = 0
+        let on = false
+        let idle: u64 = 0
+        while at < glyphs.len() {
+            let run = if s.huff { huff_value(mut c.bits, tables[0]) } else { mq_int(c.data, mut c.mq, mut cx.ints, IAEX) }
+            if run < 0 || run.to_u64() > glyphs.len() - at || idle > 4 {
+                whole = false
+                break
+            }
+            idle = if run == 0 { idle + 1 } else { 0 }
+            for i in at..at + run.to_u64() {
+                if on { out.push(glyphs[i]) }
+            }
+            at += run.to_u64()
+            on = !on
+        }
+    }
+    if !whole {
+        out.clear()
+        for i in imported..glyphs.len() { out.push(glyphs[i]) }
+    }
+    if !retain { return Dict { glyphs: out, pool, generic: [], refine: [] } }
+    let Contexts { refine: kept, .. } = cx
+    Dict { glyphs: out, pool, generic: gcx, refine: kept }
+}

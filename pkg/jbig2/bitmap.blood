@@ -1,0 +1,147 @@
+/// One-bit bitmaps: rows of 64-bit words, leftmost pixel in the top bit, bits past the width always zero.
+namespace jbig2
+
+/// Largest bitmap this decoder allocates, in words (128 MB).
+priv const MAX_WORDS: u64 = 0x100_0000
+
+priv const OP_OR: u32 = 0
+priv const OP_AND: u32 = 1
+priv const OP_XOR: u32 = 2
+priv const OP_XNOR: u32 = 3
+priv const OP_REPLACE: u32 = 4
+
+priv struct Bitmap { w: u64, h: u64, stride: u64, bits: Vec<u64> }
+
+@inline priv fn words_for(w: u64) -> u64 { (w >> 6) + (if (w & 63) != 0 { 1 } else { 0 }) }
+
+/// Words of a `w` x `h` bitmap, or nothing when it is over the limit.
+priv fn area_words(w: u64, h: u64) -> Option<u64> {
+    let stride = words_for(w)
+    if h != 0 && stride > MAX_WORDS / h { return .None }
+    .Some(stride * h)
+}
+
+priv fn new_bitmap(w: u64, h: u64) -> Option<Bitmap> {
+    let .Some(n) = area_words(w, h) else { return .None }
+    .Some(Bitmap { w, h, stride: words_for(w), bits: Vec.filled(n, 0) })
+}
+
+/// Appends `n` zero words.
+priv fn grow_zero(mut v: Vec<u64>, n: u64) {
+    if n <= 64 {
+        for _ in 0..n { v.push(0) }
+    } else {
+        v.append_copy(Vec.filled(n, 0u64))
+    }
+}
+
+/// Makes `v` exactly `n` zero words.
+priv fn reset_zero(mut v: Vec<u64>, n: u64) {
+    v.clear()
+    grow_zero(mut v, n)
+}
+
+/// A mask of the bits `from..to` of a word (0 is the top bit), `from < to <= 64`.
+@inline(always) @overflow(wrap)
+priv fn span_mask(from: u64, to: u64) -> u64 { (0xffff_ffff_ffff_ffffu64 >> from) & (0xffff_ffff_ffff_ffffu64 << (64 - to)) }
+
+/// The 64 pixels starting at `pos` of the row at `base`; pixels outside `0..stride * 64` read as 0.
+@inline(always) @overflow(wrap)
+priv fn fetch(src: [u64], base: u64, stride: u64, pos: i64) -> u64 {
+    let k = (pos >> 6).to_u64()
+    let s = (pos & 63).to_u64()
+    let a: u64 = if k < stride { src[base + k] } else { 0 }
+    let b: u64 = if k + 1 < stride { src[base + k + 1] } else { 0 }
+    (a << s) | ((b >> 1) >> (63 - s))
+}
+
+@inline(always)
+priv fn mix(d: u64, s: u64, m: u64, op: u32) -> u64 {
+    if op == OP_OR { d | (s & m) }
+    else if op == OP_AND { d & (s | ~m) }
+    else if op == OP_XOR { d ^ (s & m) }
+    else if op == OP_XNOR { d ^ (~s & m) }
+    else { (d & ~m) | (s & m) }
+}
+
+/// Where a combination lands: the target's size and the top-left corner, which may be off it.
+@derive(Copy)
+priv struct Target { w: u64, h: u64, stride: u64 }
+
+/// A rectangle of a packed bitmap that starts at word `base`.
+@derive(Copy)
+priv struct Source { base: u64, stride: u64, sx: u64, w: u64, h: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn blit_rows(mut dst: [u64], dbase: u64, ds: u64, src: [u64], sbase: u64, ss: u64, shift: i64, k0: u64, k1: u64, m0: u64, m1: u64, rows: u64, op: u32) {
+    let d = dbase
+    let s = sbase
+    if k0 == k1 {
+        let m = m0 & m1
+        for _ in 0..rows {
+            dst[d + k0] = mix(dst[d + k0], fetch(src, s, ss, shift), m, op)
+            d += ds
+            s += ss
+        }
+        return
+    }
+    for _ in 0..rows {
+        dst[d + k0] = mix(dst[d + k0], fetch(src, s, ss, shift), m0, op)
+        let pos = shift + 64
+        let k = k0 + 1
+        while k < k1 {
+            dst[d + k] = mix(dst[d + k], fetch(src, s, ss, pos), 0xffff_ffff_ffff_ffff, op)
+            pos += 64
+            k += 1
+        }
+        dst[d + k1] = mix(dst[d + k1], fetch(src, s, ss, pos), m1, op)
+        d += ds
+        s += ss
+    }
+}
+
+/// Combines a source rectangle into the target at (`x`, `y`), clipped to it. Returns the words touched.
+@overflow(wrap)
+priv fn blit(mut dst: [u64], t: Target, x: i64, y: i64, src: [u64], s: Source, op: u32) -> u64 {
+    if s.w == 0 || s.h == 0 || t.w == 0 || t.h == 0 { return 0 }
+    let tw = t.w.to_i64()
+    let th = t.h.to_i64()
+    let sw = s.w.to_i64()
+    let sh = s.h.to_i64()
+    if x >= tw || y >= th || x <= -sw || y <= -sh { return 0 }
+    let x0: i64 = if x < 0 { 0 } else { x }
+    let y0: i64 = if y < 0 { 0 } else { y }
+    let x1 = if x + sw > tw { tw } else { x + sw }
+    let y1 = if y + sh > th { th } else { y + sh }
+    let k0 = (x0 >> 6).to_u64()
+    let k1 = ((x1 - 1) >> 6).to_u64()
+    let m0 = span_mask((x0 & 63).to_u64(), 64)
+    let m1 = span_mask(0, ((x1 - 1) & 63).to_u64() + 1)
+    let shift = s.sx.to_i64() + (k0 << 6).to_i64() - x
+    let sbase = s.base + (y0 - y).to_u64() * s.stride
+    let dbase = y0.to_u64() * t.stride
+    let rows = (y1 - y0).to_u64()
+    if op == OP_OR { blit_rows(mut dst, dbase, t.stride, src, sbase, s.stride, shift, k0, k1, m0, m1, rows, OP_OR) }
+    else if op == OP_AND { blit_rows(mut dst, dbase, t.stride, src, sbase, s.stride, shift, k0, k1, m0, m1, rows, OP_AND) }
+    else if op == OP_XOR { blit_rows(mut dst, dbase, t.stride, src, sbase, s.stride, shift, k0, k1, m0, m1, rows, OP_XOR) }
+    else if op == OP_XNOR { blit_rows(mut dst, dbase, t.stride, src, sbase, s.stride, shift, k0, k1, m0, m1, rows, OP_XNOR) }
+    else { blit_rows(mut dst, dbase, t.stride, src, sbase, s.stride, shift, k0, k1, m0, m1, rows, OP_REPLACE) }
+    rows * (k1 - k0 + 1)
+}
+
+/// Sets the pixels `from..to` of the row at `base`.
+@inline @overflow(wrap)
+priv fn set_span(mut dst: [u64], base: u64, from: u64, to: u64) {
+    if from >= to { return }
+    let k0 = from >> 6
+    let k1 = (to - 1) >> 6
+    let m0 = span_mask(from & 63, 64)
+    let m1 = span_mask(0, ((to - 1) & 63) + 1)
+    if k0 == k1 {
+        dst[base + k0] |= m0 & m1
+        return
+    }
+    dst[base + k0] |= m0
+    for k in k0 + 1..k1 { dst[base + k] = 0xffff_ffff_ffff_ffff }
+    dst[base + k1] |= m1
+}

@@ -1,0 +1,226 @@
+/// Finding the objects of a file whose cross-reference table is missing or wrong, by reading all of it.
+namespace cos
+
+priv struct Scan {
+    done: bool
+    /// Packed [[Loc]]s by number.
+    locs: Sparse
+    /// Object streams in file order: number and position.
+    packs: Vec<(u32, u64)>
+    /// Dictionaries that could be the trailer, in file order.
+    trailers: Vec<Obj>
+    catalog: u32
+    count: u64
+}
+priv fn new_scan() -> Scan { Scan { done: false, locs: Sparse { top: [], cells: [] }, packs: [], trailers: [], catalog: 0, count: 0 } }
+
+priv fn pack_file(off: u64) -> u64 { (off << 1) | 1 }
+priv fn pack_stm(stm: u32, idx: u64) -> u64 { (stm.to_u64() << 33) | ((idx & 0x7fff_ffff) << 2) | 2 }
+priv fn unpack_loc(v: u64) -> Loc {
+    if v == 0 { return .None }
+    if (v & 1) != 0 { return .File(v >> 1) }
+    .InStm { stm: (v >> 33).to_u32(), idx: ((v >> 2) & 0x7fff_ffff).to_u32() }
+}
+
+/// How full an arena is, to go back to.
+@derive(Copy) priv struct Mark { items: u64, arrs: u64, entries: u64, dicts: u64, index: u64, strs: u64, bytes: u64, streams: u64 }
+priv fn mark(ar: Arena) -> Mark {
+    Mark { items: ar.items.len(), arrs: ar.arrs.len(), entries: ar.entries.len(), dicts: ar.dicts.len(), index: ar.index.len(), strs: ar.strs.len(), bytes: ar.bytes.len(), streams: ar.streams.len() }
+}
+/// Forgets what was parsed since `m`. Names stay.
+priv fn release(mut ar: Arena, m: Mark) {
+    ar.items.truncate(m.items)
+    ar.arrs.truncate(m.arrs)
+    ar.entries.truncate(m.entries)
+    ar.dicts.truncate(m.dicts)
+    ar.index.truncate(m.index)
+    ar.strs.truncate(m.strs)
+    ar.bytes.truncate(m.bytes)
+    ar.streams.truncate(m.streams)
+}
+
+/// Notes where every object of the file is, once. The last one with a number wins, as in a file updated by appending.
+@overflow(wrap)
+priv fn scan_file(mut d: Doc) {
+    if d.scan.done { return }
+    d.scan.done = true
+    let n = d.data.len()
+    let at: u64 = 0
+    loop {
+        let p = std.bytes.find(d.data, at, n, b"obj")
+        if p >= n { break }
+        at = p + 3
+        let (off, num) = head_before(d.data, p)
+        if num == 0 { continue }
+        sparse_put(mut d.scan.locs, num, pack_file(off))
+        d.scan.count += 1
+        let m = mark(d.ar)
+        let (v, end) = parse_value(d.data, at, mut d.ar)
+        if end > at { at = end }
+        if v is .Dict(k) {
+            let t = lookup_key(d.ar, k, b"Type")
+            let keep = false
+            let q = skip_ws(d.data, end)
+            if has_word(d.data, q, b"stream") {
+                at = skip_stream(d.data, q + 6, lookup_key(d.ar, k, b"Length"))
+                if same_name(d.ar, t, b"ObjStm") { d.scan.packs.push((num, off)) }
+                if same_name(d.ar, t, b"XRef") && !(lookup_key(d.ar, k, b"Root") is .Null) {
+                    d.scan.trailers.push(v)
+                    keep = true
+                }
+            } else if same_name(d.ar, t, b"Catalog") && !(lookup_key(d.ar, k, b"Pages") is .Null) {
+                d.scan.catalog = num
+            }
+            if !keep { release(mut d.ar, m) }
+        } else {
+            release(mut d.ar, m)
+        }
+    }
+    at = 0
+    loop {
+        let p = std.bytes.find(d.data, at, n, b"trailer")
+        if p >= n { break }
+        let (v, end) = parse_value(d.data, p + 7, mut d.ar)
+        at = if end > p + 7 { end } else { p + 7 }
+        if v is .Dict(_) { d.scan.trailers.push(v) }
+    }
+    scan_packs(mut d)
+}
+
+/// The start and number of the `N G` just before the `obj` at `p`; number 0 when it is something else.
+@overflow(wrap)
+priv fn head_before(s: [u8], p: u64) -> (u64, u32) {
+    let i = p
+    while i > 0 && is_ws(s[i - 1]) { i -= 1 }
+    let g = i
+    while i > 0 && is_digit(s[i - 1]) { i -= 1 }
+    if i == g || g - i > 24 { return (0, 0) }
+    let w = i
+    while i > 0 && is_ws(s[i - 1]) { i -= 1 }
+    if i == w { return (0, 0) }
+    let e = i
+    while i > 0 && e - i < 12 && is_digit(s[i - 1]) { i -= 1 }
+    if i == e { return (0, 0) }
+    let (num, _) = read_uint(s, i)
+    if num == 0 || num > MAX_OBJ { return (0, 0) }
+    (i, num.to_u32())
+}
+priv fn same_name(ar: Arena, o: Obj, b: [u8]) -> bool { if o is .Name(i) { std.bytes.eq(ar.names[i.to_u64()], b) } else { false } }
+
+/// Past the data of a stream, so nothing inside it passes for an object.
+priv fn skip_stream(s: [u8], from: u64, len: Obj) -> u64 {
+    if len is .Int(n) && n > 0 && n.to_u64() < s.len() - from {
+        // The end of line after the keyword is one byte or two.
+        let e = from + n.to_u64()
+        if ends_here(s, e) || ends_here(s, if e + 2 < s.len() { e + 2 } else { s.len() }) { return e }
+    }
+    let p = std.bytes.find(s, from, s.len(), b"endstream")
+    // Without an end, the rest of the file may still have objects.
+    if p >= s.len() { from } else { p }
+}
+
+/// Adds the objects inside object streams, once their contents can be deciphered.
+priv fn scan_packs(mut d: Doc) {
+    if !d.crypt.ready { return }
+    let packs = std.mem.take(mut d.scan.packs)
+    let budget: u64 = 0x4000_0000
+    for p in packs {
+        // An older stream with the number of a newer object is out of date.
+        if sparse_get(d.scan.locs, p.0) != pack_file(p.1) { continue }
+        let h = object_head(d.data, p.1)
+        if h.0 == 0 { continue }
+        let s = parse_object(mut d, h.0, p.0, h.2.to_u32())
+        let n = int_or(mut d, s, "N", 0)
+        let first = int_or(mut d, s, "First", 0)
+        if n <= 0 || first < 0 { continue }
+        let bytes = decode_seq(mut d, s, if budget < MAX_STM { budget } else { MAX_STM }).data
+        budget -= bytes.len()
+        let nums: Vec<u32> = []
+        let offs: Vec<u64> = []
+        read_pairs(bytes, n.to_u64(), first.to_u64(), mut nums, mut offs)
+        for i in 0..nums.len() {
+            if nums[i] == 0 { continue }
+            let old = unpack_loc(sparse_get(d.scan.locs, nums[i]))
+            if old is .File(off) && off > p.1 { continue }
+            sparse_put(mut d.scan.locs, nums[i], pack_stm(p.0, i))
+            d.scan.count += 1
+        }
+        if budget == 0 { break }
+    }
+}
+
+/// Starts again from what a scan of the file finds.
+priv fn repair(mut d: Doc) fails { Error } {
+    // A wrong table may have hidden that the file is encrypted.
+    let had = d.crypt.on
+    if !had { d.crypt.ready = false }
+    scan_file(mut d)
+    d.repaired = true
+    if d.scan.count == 0 { fail if std.bytes.find(d.data, 0, d.data.len(), b"%PDF-") < d.data.len() { Error.Malformed } else { Error.NotPdf } }
+    d.slots = Slots { top: [], cells: [] }
+    d.stms.clear()
+    d.stm_index = Sparse { top: [], cells: [] }
+    d.stm_bytes = 0
+    d.tree = new_tree()
+    d.oc = OcConfig { ready: false, any: false, hidden: Map.new() }
+    let old = d.trailer
+    d.trailers = d.scan.trailers.clone()
+    d.trailers.reverse()
+    if !(old is .Null) { d.trailers.push(old) }
+    // The last trailer whose /Root is there; objects inside encrypted object streams do not show up yet.
+    d.trailer = .Null
+    for pass in 0..2 {
+        for i in 0..d.trailers.len() {
+            let t = d.trailers[i]
+            if d.trailer is .Null && !(d.get_raw(t, "Root") is .Null) && (pass == 1 || has_pages_in(mut d, t)) { d.trailer = t }
+        }
+    }
+    if d.trailer is .Null && d.trailers.len() > 0 { d.trailer = d.trailers[0] }
+    if !had { setup_crypt(mut d)? }
+    scan_packs(mut d)
+    // Found among the packed objects, the right one may be another.
+    if !has_pages(mut d) {
+        for i in 0..d.trailers.len() {
+            let t = d.trailers[i]
+            if has_pages_in(mut d, t) { d.trailer = t }
+        }
+    }
+    if !has_pages(mut d) {
+        // Without a trailer that helps, any catalog will do; without one, the pages themselves (see `pages.blood`).
+        let c = d.scan.catalog
+        if c == 0 { c = find_catalog(mut d) }
+        if c != 0 {
+            let key = intern(mut d.ar, "Root")
+            let start = d.ar.stack.len()
+            d.ar.stack.push(.Name(key))
+            d.ar.stack.push(.Ref { num: c, gen: 0 })
+            d.trailer = close_dict(mut d.ar, start)
+        }
+    }
+}
+priv fn has_pages_in(mut d: Doc, t: Obj) -> bool {
+    let root = d.get(t, "Root")
+    root is .Dict(_) && d.get(root, "Pages") is .Dict(_)
+}
+/// Numbers of every object found, in order; for the last resorts.
+priv fn found_numbers(d: Doc) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0..d.scan.locs.top.len() {
+        let t = d.scan.locs.top[k].to_u64()
+        if t == 0 { continue }
+        for i in 0..256 { if d.scan.locs.cells[(t - 1) * 256 + i] != 0 { out.push((k * 256 + i).to_u32()) } }
+    }
+    out
+}
+priv fn find_catalog(mut d: Doc) -> u32 {
+    let best: u32 = 0
+    let nums = found_numbers(d)
+    for num in nums {
+        let o = load(mut d, num)
+        if o is .Dict(_) {
+            let t = d.get_raw(o, "Type")
+            if d.is_name(t, "Catalog") && d.get(o, "Pages") is .Dict(_) { best = num }
+        }
+    }
+    best
+}

@@ -1,0 +1,207 @@
+/// Text regions (6.4): symbols placed along strips.
+namespace jbig2
+
+/// A symbol's bitmap: `words_for(w) * h` words from `off` on in the pool of dictionary `src`.
+@derive(Copy)
+priv struct Glyph { src: u32, w: u32, h: u32, off: u64 }
+
+priv struct Dict {
+    /// The exported symbols, some of them from other dictionaries.
+    glyphs: Vec<Glyph>
+    pool: Vec<u64>
+    /// Coding contexts kept for a later dictionary; empty when not retained.
+    generic: Vec<u8>
+    refine: Vec<u8>
+}
+
+/// What one decode may still spend, in roughly nanoseconds, and a scratch bitmap.
+priv struct Work { fuel: u64, tmp: Vec<u64> }
+
+/// Pays for `n` units of work; false once the budget is gone.
+priv fn spend(mut k: Work, n: u64) -> bool {
+    if n > k.fuel {
+        k.fuel = 0
+        return false
+    }
+    k.fuel -= n
+    true
+}
+
+/// Pays for a bitmap that is about to be decoded and tells its size in words.
+priv fn afford(mut k: Work, w: u64, h: u64) -> Option<u64> {
+    let .Some(n) = area_words(w, h) else { return .None }
+    if !spend(mut k, n * 64 + 16) { return .None }
+    .Some(n)
+}
+
+/// The least `n` with `1 << n >= count`.
+priv fn code_bits(count: u64) -> u64 {
+    let n: u64 = 0
+    while n < 40 && (1u64 << n) < count { n += 1 }
+    n
+}
+
+/// Every adaptive state an arithmetically coded segment uses besides the generic one.
+priv struct Contexts { ints: Vec<u8>, ids: Vec<u8>, refine: Vec<u8> }
+
+/// The Huffman tables of a text region, as places in the table list.
+@derive(Copy)
+priv struct TextTables { fs: u64 = 5, ds: u64 = 7, dt: u64 = 10, rdw: u64 = 14, rdh: u64 = 14, rdx: u64 = 14, rdy: u64 = 14, rsize: u64 = 0 }
+
+priv struct Text {
+    w: u64
+    h: u64
+    count: u64
+    huff: bool
+    refine: bool
+    /// Strips are `1 << log_strips` pixels high.
+    log_strips: u64 = 0
+    code_len: u64
+    /// Huffman symbol IDs are plain `code_len`-bit numbers.
+    fixed_ids: bool = false
+    transposed: bool = false
+    /// 0 bottom left, 1 top left, 2 bottom right, 3 top right.
+    corner: u32 = 1
+    ds_offset: i64 = 0
+    op: u32 = 0
+    template: u32
+    at: [i32; 4]
+    tables: TextTables
+}
+
+/// Where the coded data comes from: one of the two is live.
+priv struct Coded { data: [u8], mq: Mq, bits: Bits }
+
+@inline(always)
+priv fn glyph_words(dicts: [Dict], own: [u64], me: u64, g: Glyph) -> [u64] {
+    if g.src.to_u64() == me { own } else { dicts[g.src.to_u64()].pool.view_of() }
+}
+
+priv const FAR: i64 = 0x1_0000_0000_0000
+
+/// Refines a symbol into the scratch bitmap. In Huffman regions the data is `size` bytes at the cursor.
+@overflow(wrap)
+priv fn refine_glyph(mut k: Work, mut c: Coded, mut cx: [u8], huff: bool, size: i64, r: Refine, from: Reference) -> bool {
+    let .Some(n) = afford(mut k, r.w, r.h) else { return false }
+    reset_zero(mut k.tmp, n)
+    if !huff {
+        decode_refine(c.data, mut c.mq, mut cx, r, from, mut k.tmp)
+        return c.mq.over <= MQ_SLACK
+    }
+    align_bits(mut c.bits)
+    let rest = rest_bytes(c.bits)
+    let own = if size > 0 && size.to_u64() < rest.len() { rest[..size.to_u64()] } else { rest }
+    let mq = mq_new(own)
+    decode_refine(own, mut mq, mut cx, r, from, mut k.tmp)
+    if size > 0 { c.bits.pos += size.to_u64() * 8 }
+    true
+}
+
+/// Decodes a text region over what `out` already holds. Returns false when it stopped before its last symbol.
+@overflow(wrap)
+priv fn decode_text(
+    mut k: Work, mut c: Coded, mut cx: Contexts, t: Text, glyphs: [Glyph], dicts: [Dict], own: [u64], me: u64,
+    tables: [Huff], ids: Huff, mut out: [u64],
+) -> bool {
+    let target = Target { w: t.w, h: t.h, stride: words_for(t.w) }
+    let strips = 1i64 << t.log_strips.to_i64()
+    let huff = t.huff
+    let ints = cx.ints.view_of_mut()
+    let first = if huff { huff_value(mut c.bits, tables[t.tables.dt]) } else { mq_int(c.data, mut c.mq, mut ints, IADT) }
+    if first <= OOB { return false }
+    let strip_t = -(first * strips)
+    let first_s: i64 = 0
+    let done: u64 = 0
+    while done < t.count {
+        let dt = if huff { huff_value(mut c.bits, tables[t.tables.dt]) } else { mq_int(c.data, mut c.mq, mut ints, IADT) }
+        if dt <= OOB { return false }
+        strip_t += dt * strips
+        let dfs = if huff { huff_value(mut c.bits, tables[t.tables.fs]) } else { mq_int(c.data, mut c.mq, mut ints, IAFS) }
+        if dfs <= OOB { return false }
+        first_s += dfs
+        let cur = first_s
+        loop {
+            if done >= t.count { break }
+            if strip_t > FAR || strip_t < -FAR || cur > FAR || cur < -FAR { return false }
+            if c.mq.over > MQ_SLACK || (huff && bits_over(c.bits)) || !spend(mut k, 64) { return false }
+            let ti = strip_t
+            if t.log_strips != 0 {
+                let v = if huff { take_bits(mut c.bits, t.log_strips).to_i64() } else { mq_int(c.data, mut c.mq, mut ints, IAIT) }
+                if v <= OOB { return false }
+                ti += v
+            }
+            let id: u64 = if !huff { mq_id(c.data, mut c.mq, mut cx.ids, t.code_len) }
+                else if t.fixed_ids { take_bits(mut c.bits, t.code_len) }
+                else { huff_line(mut c.bits, ids) ?? 0xffff_ffff }
+            if id >= glyphs.len() { return false }
+            let g = glyphs[id]
+            let gw = g.w.to_i64()
+            let gh = g.h.to_i64()
+            let refined = t.refine && (if huff { take_bits(mut c.bits, 1).to_i64() } else { mq_int(c.data, mut c.mq, mut ints, IARI) }) == 1
+            if refined {
+                let rdw = if huff { huff_value(mut c.bits, tables[t.tables.rdw]) } else { mq_int(c.data, mut c.mq, mut ints, IARDW) }
+                let rdh = if huff { huff_value(mut c.bits, tables[t.tables.rdh]) } else { mq_int(c.data, mut c.mq, mut ints, IARDH) }
+                let rdx = if huff { huff_value(mut c.bits, tables[t.tables.rdx]) } else { mq_int(c.data, mut c.mq, mut ints, IARDX) }
+                let rdy = if huff { huff_value(mut c.bits, tables[t.tables.rdy]) } else { mq_int(c.data, mut c.mq, mut ints, IARDY) }
+                let size = if huff { huff_value(mut c.bits, tables[t.tables.rsize]) } else { 0 }
+                if rdw <= OOB || rdh <= OOB || rdx <= OOB || rdy <= OOB || size <= OOB { return false }
+                gw += rdw
+                gh += rdh
+                if gw < 0 || gh < 0 || gw > 0x7fff_ffff || gh > 0x7fff_ffff { return false }
+                let r = Refine {
+                    w: gw.to_u64(), h: gh.to_u64(), template: t.template,
+                    dx: (rdw >> 1) + rdx, dy: (rdh >> 1) + rdy, at: t.at,
+                }
+                let from = Reference { bits: glyph_words(dicts, own, me, g), base: g.off, stride: words_for(g.w.to_u64()), h: g.h.to_u64() }
+                if !refine_glyph(mut k, mut c, mut cx.refine, huff, size, r, from) { return false }
+            }
+            // The corner's side of the symbol is where the cursor is; the far side is reached before or after drawing.
+            let along = if t.transposed { gh - 1 } else { gw - 1 }
+            let before = if t.transposed { t.corner == 0 || t.corner == 2 } else { t.corner >= 2 }
+            if before { cur += along }
+            let right = t.corner >= 2
+            let bottom = t.corner == 0 || t.corner == 2
+            let px = if t.transposed { ti } else { cur }
+            let py = if t.transposed { cur } else { ti }
+            if right { px -= gw - 1 }
+            if bottom { py -= gh - 1 }
+            let src = Source { base: if refined { 0 } else { g.off }, stride: words_for(gw.to_u64()), sx: 0, w: gw.to_u64(), h: gh.to_u64() }
+            let cost = if refined { blit(mut out, target, px, py, k.tmp, src, t.op) }
+                else { blit(mut out, target, px, py, glyph_words(dicts, own, me, g), src, t.op) }
+            if !spend(mut k, cost) { return false }
+            if !before { cur += along }
+            done += 1
+            let ids_step = if huff { huff_value(mut c.bits, tables[t.tables.ds]) } else { mq_int(c.data, mut c.mq, mut ints, IADS) }
+            if ids_step == OOB { break }
+            if ids_step == BAD { return done >= t.count }
+            cur += ids_step + t.ds_offset
+        }
+    }
+    true
+}
+
+/// The symbol ID codes at the start of a Huffman text region (7.4.3.1.7).
+@overflow(wrap)
+priv fn read_symbol_codes(mut b: Bits, count: u64) -> Option<Huff> {
+    let runs: Vec<HuffLine> = []
+    for i in 0..35 { runs.push(HuffLine { low: i.to_i64(), len: take_bits(mut b, 4).to_u32(), extra: 0, kind: PLAIN }) }
+    let codes = new_huff(move runs)
+    let lines: Vec<HuffLine> = []
+    let last: u32 = 0
+    while lines.len() < count {
+        let .Some(c) = huff_line(mut b, codes) else { return .None }
+        if c < 32 {
+            last = c.to_u32()
+            lines.push(HuffLine { low: 0, len: last, extra: 0, kind: PLAIN })
+            continue
+        }
+        let n = if c == 32 { take_bits(mut b, 2) + 3 } else if c == 33 { take_bits(mut b, 3) + 3 } else { take_bits(mut b, 7) + 11 }
+        if c == 32 && lines.len() == 0 { return .None }
+        if c != 32 { last = 0 }
+        for _ in 0..n {
+            if lines.len() < count { lines.push(HuffLine { low: 0, len: last, extra: 0, kind: PLAIN }) }
+        }
+    }
+    align_bits(mut b)
+    .Some(new_huff(move lines))
+}

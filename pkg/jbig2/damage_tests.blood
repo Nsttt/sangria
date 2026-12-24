@@ -1,0 +1,134 @@
+/// Damaged streams: anything may come out, but it comes out, at the size asked for and without a trap.
+namespace jbig2
+
+priv fn survives(data: [u8], globals: [u8]) -> bool {
+    let got = decode(data, globals, 399, 400) catch { Error.Malformed => return true, Error.TooBig => return false }
+    got.len() == 20000
+}
+
+test "damaged fixtures neither trap nor fail to give a page" (seed: u64) {
+    provide { std.sys.Host } {
+        let r = std.rand.seeded(seed * 7919 + 3)
+        let dir = "pkg/jbig2/fixtures"
+        for e in std.sys.Fs.list(dir)? {
+            if !e.name.ends_with(".jb2") || e.name.ends_with(".globales.jb2") { continue }
+            let data = std.sys.Fs.read("$dir/${e.name}")?
+            if data.len() > 100_000 { continue }
+            let shared = "$dir/${e.name.replace(".jb2", "")}.globales.jb2"
+            let globals = if std.sys.Fs.exists(shared)? { std.sys.Fs.read(shared)? } else { [] }
+            for round in 0..6 {
+                let d = data.clone()
+                if round == 0 { d.truncate(r.below(d.len())) }
+                else if round < 4 {
+                    // The headers matter most: hit the first bytes harder.
+                    for _ in 0..r.below(4) + 1 { d[r.below(if round == 1 { 120 } else { d.len() }) % d.len()] = r.below(256).to_u8() }
+                } else if round == 4 {
+                    let at = r.below(d.len())
+                    for i in at..d.len() { d[i] = r.next().to_u8() }
+                } else {
+                    let at = r.below(if d.len() > 200 { 200 } else { d.len() })
+                    d[at] = if r.below(2) == 0 { 0xff } else { 0 }
+                    if at + 1 < d.len() { d[at + 1] = d[at] }
+                }
+                assert survives(d, globals)
+            }
+        }
+    }
+}
+
+test "noise is refused or survived" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let d: Vec<u8> = []
+        for _ in 0..r.below(300) { d.push(r.next().to_u8()) }
+        assert survives(d, [])
+    }
+    assert survives([], [])
+}
+
+priv fn add_segment(mut out: Vec<u8>, number: u64, kind: u8, refs: Vec<u8>, body: Vec<u8>) {
+    out.push_u32_be(number.to_u32())
+    out.push(kind)
+    if refs.len() <= 4 { out.push((refs.len() << 5).to_u8()) } else {
+        out.push_u32_be(0xe000_0000 | refs.len().to_u32())
+        for _ in 0..(refs.len() + 8) / 8 { out.push(0) }
+    }
+    out.push_bytes(refs)
+    out.push(1)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+test "well-formed headers over random parameters and data" (seed: u64) {
+    // Everything a header can say, sensible or not, with later segments leaning on earlier ones.
+    let r = std.rand.seeded(seed * 131 + 11)
+    let kinds: [u8; 12] = [0, 0, 0, 4, 6, 6, 16, 22, 38, 40, 42, 53]
+    for _ in 0..400 {
+        let d: Vec<u8> = []
+        let page: Vec<u8> = std.Vec.zeroed_u8(19)
+        page[16] = r.next().to_u8() & 0x7f
+        add_segment(mut d, 0, 48, [], page)
+        let made: Vec<u8> = []
+        for n in 1..r.below(9) + 2 {
+            let kind = kinds[r.below(12)]
+            let refs: Vec<u8> = []
+            for m in made { if r.below(3) != 0 { refs.push(m) } }
+            let b: Vec<u8> = []
+            if kind == 0 {
+                b.push_u16_be(r.next().to_u16())
+                for _ in 0..r.below(4) * 4 { b.push((r.below(5) + 253).to_u8()) }
+                if r.below(2) == 0 {
+                    b.push_u32_be(r.below(6).to_u32())
+                    b.push_u32_be(r.below(6).to_u32())
+                }
+            } else if kind == 16 {
+                b = [r.below(8).to_u8(), (r.below(9)).to_u8(), r.below(9).to_u8(), 0, 0, 0, r.below(20).to_u8()]
+            } else if kind == 53 {
+                b.push(r.below(128).to_u8())
+                b.push_u32_be(0u32.wrapping_sub(r.below(20).to_u32()))
+                b.push_u32_be(r.below(200).to_u32())
+            } else {
+                b.push_u32_be(r.below(90).to_u32())
+                b.push_u32_be(r.below(90).to_u32())
+                b.push_u32_be(0u32.wrapping_add(r.below(100).to_u32()).wrapping_sub(20))
+                b.push_u32_be(0u32.wrapping_add(r.below(100).to_u32()).wrapping_sub(20))
+                b.push(r.below(8).to_u8())
+                if kind == 22 {
+                    b.push(r.next().to_u8())
+                    b.push_u32_be(r.below(30).to_u32())
+                    b.push_u32_be(r.below(30).to_u32())
+                    b.push_u32_be(r.below(4000).to_u32())
+                    b.push_u32_be(r.below(4000).to_u32())
+                    b.push_u16_be(r.below(3000).to_u16())
+                    b.push_u16_be(r.below(3000).to_u16())
+                } else if kind == 4 || kind == 6 {
+                    b.push_u16_be(r.next().to_u16())
+                    if r.below(2) == 0 { b.push_u16_be(r.next().to_u16()) }
+                    if r.below(2) == 0 { b.push_u32_be(0xffff_ffff) }
+                    b.push_u32_be(r.below(30).to_u32())
+                }
+            }
+            let few = r.below(3)
+            for _ in 0..r.below(120) { b.push(if few == 0 { r.next().to_u8() } else if few == 1 { (r.next() & r.next() & r.next()).to_u8() } else { 0xff }) }
+            add_segment(mut d, n, kind, refs, b)
+            made.push(n.to_u8())
+        }
+        assert survives(d, [])
+    }
+}
+
+test "MMR noise" (seed: u64) {
+    let r = std.rand.seeded(seed + 5)
+    for _ in 0..500 {
+        let d: Vec<u8> = []
+        let thin = r.below(2) == 0
+        for _ in 0..r.below(80) { d.push(if thin { (r.next() & r.next()).to_u8() } else { r.next().to_u8() }) }
+        let w = r.below(300)
+        let h = r.below(40)
+        let out = blank(w, h)
+        assert decode_mmr(d, w, h, mut out.bits) <= d.len()
+        for y in 0..h {
+            if w % 64 != 0 { assert (out.bits[y * out.stride + out.stride - 1] & ~span_mask(0, w % 64)) == 0 }
+        }
+    }
+}

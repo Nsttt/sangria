@@ -1,0 +1,180 @@
+/// Where objects are. Tables stay in the file and streams stay as rows of bytes: an entry is read when somebody asks
+/// for that object, so opening costs the same for ten objects as for ten million.
+namespace cos
+
+@derive(Copy, Eq) priv enum Loc { None, Free, File(u64), InStm { stm: u32, idx: u32 } }
+
+/// A run of entries. `kind` 0: 20-byte rows of the file at `at`. 1: rows of `w0 + w1 + w2` bytes of `bufs[buf]` at
+/// `at`. 2: `rows[at..]`, for tables whose rows are not where the format puts them.
+@derive(Copy) priv struct Sec { kind: u8, first: u64, count: u64, at: u64, w0: u64 = 0, w1: u64 = 0, w2: u64 = 0, buf: u64 = 0 }
+
+/// Newest section first: the first one that knows a number wins.
+priv struct Xref {
+    secs: Vec<Sec>
+    rows: Vec<Loc>
+    bufs: Vec<Vec<u8>>
+    /// Every section merged, once there are many of them.
+    dense: Vec<Loc>
+}
+priv const MANY_SECS: u64 = 6
+/// Sections past this are not followed: only a file made to waste time has them.
+priv const MAX_SECS: u64 = 1_000_000
+
+/// Is there a well-formed table row at `at`: ten digits, five digits and `n` or `f`?
+@inline @overflow(wrap)
+priv fn row_ok(s: [u8], at: u64) -> bool {
+    if at > s.len() || s.len() - at < 18 { return false }
+    let r = s[at..at + 18]
+    if r[10] != ' ' || r[16] != ' ' || (r[17] != 'n' && r[17] != 'f') { return false }
+    let bad = false
+    for i in 0..16 { if i != 10 && !is_digit(r[i]) { bad = true } }
+    !bad
+}
+@inline @overflow(wrap)
+priv fn row_loc(s: [u8], at: u64) -> Loc {
+    if !row_ok(s, at) { return .None }
+    if s[at + 17] == 'f' { return .Free }
+    let (off, _) = read_uint(s[at..at + 10], 0)
+    // An entry in use at byte 0 is how some writers say free.
+    if off == 0 { .Free } else { .File(off) }
+}
+@inline @overflow(wrap)
+priv fn read_be(b: [u8], at: u64, w: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..w { v = (v << 8) | b[at + i].to_u64() }
+    v
+}
+@inline @overflow(wrap)
+priv fn stream_loc(b: [u8], at: u64, s: Sec) -> Loc {
+    let kind = if s.w0 == 0 { 1u64 } else { read_be(b, at, s.w0) }
+    let x = read_be(b, at + s.w0, s.w1)
+    if kind == 1 { return if x == 0 { .Free } else { .File(x) } }
+    if kind == 2 {
+        if x == 0 || x > MAX_OBJ { return .None }
+        return .InStm { stm: x.to_u32(), idx: read_be(b, at + s.w0 + s.w1, s.w2).to_u32() }
+    }
+    if kind == 0 { .Free } else { .None }
+}
+
+@inline
+priv fn sec_loc(x: Xref, data: [u8], s: Sec, i: u64) -> Loc {
+    match s.kind {
+        0 => row_loc(data, s.at + i * 20)
+        1 => stream_loc(x.bufs[s.buf], s.at + i * (s.w0 + s.w1 + s.w2), s)
+        _ => x.rows[s.at + i]
+    }
+}
+priv fn find_loc(x: Xref, data: [u8], num: u64) -> Loc {
+    if num < x.dense.len() { return x.dense[num] }
+    for s in x.secs {
+        if num >= s.first && num - s.first < s.count {
+            let l = sec_loc(x, data, s, num - s.first)
+            if !(l is .None) { return l }
+        }
+    }
+    .None
+}
+
+/// Merges the sections into one table when looking through them would be slow.
+priv fn merge_secs(mut x: Xref, data: [u8]) {
+    if x.secs.len() <= MANY_SECS { return }
+    let end: u64 = 0
+    let total: u64 = 0
+    for s in x.secs {
+        total += s.count
+        let e = s.first + s.count
+        if e > end { end = e }
+    }
+    // A few huge numbers in a small file stay with the slow way.
+    let cap = total * 8 + 65536
+    if end > cap { end = cap }
+    if end > MAX_OBJ { end = MAX_OBJ }
+    let dense: Vec<Loc> = Vec.filled(end, Loc.None)
+    // Rewriting the same numbers over and over is also a way to waste time.
+    let work = data.len() + 1_000_000
+    for s in x.secs {
+        let n = if s.first >= end { 0u64 } else if end - s.first < s.count { end - s.first } else { s.count }
+        if n > work { break }
+        work -= n
+        for i in 0..n {
+            let k = s.first + i
+            if dense[k] is .None { dense[k] = sec_loc(x, data, s, i) }
+        }
+    }
+    x.dense = move dense
+}
+
+/// The subsections of a table whose `xref` keyword ends at `from`, added to `secs`; the position after `trailer`, or
+/// 0 when the table does not end in one.
+@overflow(wrap)
+priv fn read_table(s: [u8], from: u64, mut secs: Vec<Sec>, mut rows: Vec<Loc>) -> u64 {
+    let at = from
+    while secs.len() < MAX_SECS {
+        at = skip_ws(s, at)
+        if has_word(s, at, b"trailer") { return at + 7 }
+        let neg = at < s.len() && s[at] == '-'
+        if neg { at += 1 }
+        let (first, e) = read_uint(s, at)
+        if e == at { return 0 }
+        let p = skip_ws(s, e)
+        let (count, e2) = read_uint(s, p)
+        if e2 == p { return 0 }
+        at = skip_ws(s, e2)
+        if count == 0 { continue }
+        if !neg && first < MAX_OBJ && count <= s.len() / 20 + 1 && row_ok(s, at) && row_ok(s, at + 20 * (count - 1)) {
+            // Tables numbered from 1 whose first entry is the head of the free list really start at 0.
+            let shift = if first == 1 && s[at + 17] == 'f' && read_be(s, at + 11, 5) == 0x36_3535_3335 { 1u64 } else { 0 }
+            secs.push(Sec { kind: 0, first: first - shift, count, at })
+            at += 20 * count - 2
+            continue
+        }
+        let start = rows.len()
+        let k: u64 = 0
+        while k < count {
+            let (off, a) = read_uint(s, at)
+            if a == at { break }
+            let b = skip_ws(s, a)
+            let (_, c) = read_uint(s, b)
+            if c == b { break }
+            let l = skip_ws(s, c)
+            if l >= s.len() || (s[l] != 'n' && s[l] != 'f') { break }
+            // A negative first number: the rows before object 0 are nobody's.
+            if !neg || k >= first {
+                rows.push(if s[l] == 'f' || off == 0 { Loc.Free } else { Loc.File(off) })
+            }
+            at = skip_ws(s, l + 1)
+            k += 1
+        }
+        if rows.len() > start && first < MAX_OBJ {
+            secs.push(Sec { kind: 2, first: if neg { 0u64 } else { first }, count: rows.len() - start, at: start })
+        }
+        if k == 0 { return 0 }
+    }
+    0
+}
+
+/// A table from numbers to `u64`, 0 where nothing was put; memory only for the neighbourhoods in use.
+priv struct Sparse { top: Vec<u32>, cells: Vec<u64> }
+priv fn sparse_get(t: Sparse, num: u32) -> u64 {
+    let k = (num >> 8).to_u64()
+    if k >= t.top.len() { return 0 }
+    let p = t.top[k].to_u64()
+    if p == 0 { 0 } else { t.cells[(p - 1) * 256 + (num & 255).to_u64()] }
+}
+/// Makes room for entry `k`.
+priv fn grow_top(mut top: Vec<u32>, k: u64) {
+    let n = top.len()
+    if k < n { return }
+    top.reserve(k + 1 - n)
+    for _ in n..k + 1 { top.push(0) }
+}
+priv fn sparse_put(mut t: Sparse, num: u32, v: u64) {
+    let k = (num >> 8).to_u64()
+    grow_top(mut t.top, k)
+    if t.top[k] == 0 {
+        let at = t.cells.len()
+        t.top[k] = (at / 256).to_u32() + 1
+        for _ in 0..256 { t.cells.push(0) }
+    }
+    t.cells[(t.top[k].to_u64() - 1) * 256 + (num & 255).to_u64()] = v
+}

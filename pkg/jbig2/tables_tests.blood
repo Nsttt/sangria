@@ -1,0 +1,135 @@
+/// Huffman tables and MMR codes.
+namespace jbig2
+
+priv struct BitSink { out: Vec<u8>, n: u64 }
+
+priv fn add_bits(mut s: BitSink, v: u64, n: u64) {
+    for i in 0..n {
+        if s.n % 8 == 0 { s.out.push(0) }
+        if ((v >> (n - 1 - i)) & 1) == 1 { s.out[s.n / 8] |= 0x80u8 >> (s.n % 8).to_u8() }
+        s.n += 1
+    }
+}
+
+priv fn add_code(mut s: BitSink, text: str) {
+    for i in 0..text.len() { add_bits(mut s, (text.byte(i) - '0').to_u64(), 1) }
+}
+
+test "the standard tables are complete codes, and each value reads back" {
+    let tables = standard_tables()
+    assert tables.len() == 15
+    for t in tables {
+        let filled: u64 = 0
+        for l in t.lines { filled += 1u64 << (32 - l.len).to_u64() }
+        assert filled == 0x1_0000_0000
+        // The ranges join up: every value from the lowest to the highest has exactly one line.
+        for l in t.lines {
+            if l.kind != PLAIN || l.extra >= 32 { continue }
+            let next = l.low + (1i64 << l.extra.to_i64())
+            let hits: u64 = 0
+            for m in t.lines { if m.kind == PLAIN && m.low == next { hits += 1 } }
+            let last = true
+            for m in t.lines { if m.kind == PLAIN && m.low > l.low { last = false } }
+            assert hits == 1 || last
+        }
+        for i in 0..t.lines.len() {
+            let l = t.lines[i]
+            let s = BitSink { out: [], n: 0 }
+            let place: u64 = 0
+            for j in 0..i { if t.lines[j].len == l.len { place += 1 } }
+            add_bits(mut s, t.first[l.len.to_u64()] + place, l.len.to_u64())
+            add_bits(mut s, if l.extra > 0 { 1 } else { 0 }, l.extra.to_u64())
+            let b = Bits { data: s.out, pos: 0 }
+            let step: i64 = if l.extra > 0 { 1 } else { 0 }
+            let want = if l.kind == OUT { OOB } else if l.kind == LOWER { l.low - step } else { l.low + step }
+            assert huff_value(mut b, t) == want
+            assert b.pos == s.n
+        }
+    }
+}
+
+test "no run code starts another" {
+    for codes in ["$WHITE_CODES$LONG_CODES", "$BLACK_CODES$LONG_CODES"] {
+        let words = codes.trim().split(" ")
+        assert words.len() == 104
+        for i in 0..words.len() {
+            for j in 0..words.len() { assert i == j || !words[j].starts_with(words[i]) }
+        }
+    }
+}
+
+priv fn add_run(mut s: BitSink, n0: u64, black: bool) {
+    let n = n0
+    let words = (if black { "$BLACK_CODES$LONG_CODES" } else { "$WHITE_CODES$LONG_CODES" }).trim().split(" ")
+    while n >= 2560 {
+        add_code(mut s, words[103])
+        n -= 2560
+    }
+    if n >= 64 {
+        add_code(mut s, words[63 + n / 64])
+        n = n % 64
+    }
+    add_code(mut s, words[n])
+}
+
+priv fn change_after(b: Bitmap, y: i64, from: i64, colour: u64) -> i64 {
+    // The first pixel right of `from` that differs from its left neighbour and is not `colour`.
+    let x = from + 1
+    while x < b.w.to_i64() {
+        if dot(b, x, y) != dot(b, x - 1, y) && dot(b, x, y) != colour { return x }
+        x += 1
+    }
+    b.w.to_i64()
+}
+
+priv fn encode_mmr(b: Bitmap) -> BitSink {
+    let s = BitSink { out: [], n: 0 }
+    let wide = b.w.to_i64()
+    for y in 0..b.h.to_i64() {
+        let a0: i64 = -1
+        let colour: u64 = 0
+        while a0 < wide {
+            let left: i64 = if a0 < 0 { 0 } else { a0 }
+            let a1 = left
+            while a1 < wide && dot(b, a1, y) == colour { a1 += 1 }
+            let b1 = change_after(b, y - 1, a0, colour)
+            let b2 = b1
+            while b2 < wide && dot(b, b2, y - 1) != colour { b2 += 1 }
+            if b2 < a1 {
+                add_code(mut s, "0001")
+                a0 = b2
+            } else if a1 - b1 <= 3 && b1 - a1 <= 3 {
+                let codes: [str; 7] = ["0000010", "000010", "010", "1", "011", "000011", "0000011"]
+                add_code(mut s, codes[(a1 - b1 + 3).to_u64()])
+                a0 = a1
+                colour = 1 - colour
+            } else {
+                let a2 = a1
+                while a2 < wide && dot(b, a2, y) != colour { a2 += 1 }
+                add_code(mut s, "001")
+                add_run(mut s, (a1 - left).to_u64(), colour == 1)
+                add_run(mut s, (a2 - a1).to_u64(), colour == 0)
+                a0 = a2
+            }
+        }
+    }
+    s
+}
+
+test "MMR survives a round trip" (seed: u64) {
+    let r = std.rand.seeded(seed + 77)
+    for i in 0..40 {
+        let w = r.below(if i % 5 == 0 { 7000 } else { 200 }) + 1
+        let h = r.below(9) + 1
+        let b = scribble(mut r, w, h)
+        let s = encode_mmr(b)
+        let marked = r.below(2) == 0
+        if marked { add_bits(mut s, 0x001001, 24) }
+        let used = s.out.len()
+        s.out.push(0x5a)
+        s.out.push(0xa5)
+        let got = blank(w, h)
+        assert decode_mmr(s.out, w, h, mut got.bits) == used
+        assert got.bits == b.bits
+    }
+}

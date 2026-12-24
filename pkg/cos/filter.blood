@@ -1,0 +1,264 @@
+/// Streams: finding their bytes, deciphering them and undoing their filters.
+namespace cos
+
+/// What is left of a filter chain at the first image codec.
+pub enum Codec { None, Dct { transform: i64 }, Jpx, Jbig2 { globals: Vec<u8> }, Fax(codec.Fax) }
+pub struct Decoded { pub data: Vec<u8>, pub codec: Codec, pub complete: bool }
+
+@derive(Copy, Eq) priv enum Kind { Flate, Lzw, A85, Hex, Rle, Crypt, Dct, Jpx, Jbig2, Fax, Unknown }
+@derive(Copy) priv struct Filter { kind: Kind, parms: Obj }
+/// Filters past this in one stream are not run.
+priv const MAX_FILTERS: u64 = 64
+
+/// Decrypts and runs the filters, stopping at the first image codec. CCITT is left for the caller, which knows /Height.
+pub fn Doc.stream(mut d: Doc, s: Obj, max_out: u64) -> Decoded needs { std.tasks.Tasks } {
+    let o = d.resolve(s)
+    let .Stream(id) = o else { return nothing() }
+    let (from, len) = stream_range(mut d, id)
+    let r = d.ar.streams[id.to_u64()]
+    let fs = filters_of(mut d, r.dict, false)
+    let m = cipher_for(mut d, r, fs)
+    // One big Flate stream is most of what there is: spread it over the workers.
+    if m is .None && fs.len() == 1 && fs[0].kind is .Flate {
+        let out: Vec<u8> = []
+        let ok = codec.inflate_par(d.data[from..from + len], max_out, mut out)
+        let p = predictor_of(mut d, fs[0].parms)
+        if !undo_predictor(mut out, p) { ok = false }
+        return Decoded { data: move out, codec: .None, complete: ok }
+    }
+    run_filters(mut d, r, from, len, fs, m, max_out)
+}
+/// The same on this thread.
+priv fn decode_seq(mut d: Doc, s: Obj, max_out: u64) -> Decoded {
+    let o = d.resolve(s)
+    let .Stream(id) = o else { return nothing() }
+    let (from, len) = stream_range(mut d, id)
+    let r = d.ar.streams[id.to_u64()]
+    let fs = filters_of(mut d, r.dict, false)
+    let m = cipher_for(mut d, r, fs)
+    run_filters(mut d, r, from, len, fs, m, max_out)
+}
+priv fn nothing() -> Decoded { Decoded { data: [], codec: .None, complete: false } }
+
+priv fn run_filters(mut d: Doc, r: StreamRec, from: u64, len: u64, fs: Vec<Filter>, m: Method, max_out: u64) -> Decoded {
+    if m is .None {
+        let start = from
+        return chain(mut d, .File(start, len), fs, max_out)
+    }
+    let plain: Vec<u8> = []
+    decipher(d.crypt, m, r.num, r.gen, d.data[from..from + len], mut plain)
+    chain(mut d, .Own(move plain), fs, max_out)
+}
+priv enum Source { File(u64, u64), Own(Vec<u8>) }
+
+/// Decodes the data of an inline image, or any bytes with the /Filter and /DecodeParms of `dict` (abbreviated or not).
+pub fn Doc.decode_with(mut d: Doc, dict: Obj, raw: [u8], max_out: u64) -> Decoded {
+    let fs = filters_of(mut d, dict, true)
+    chain(mut d, .Own(raw.to_vec()), fs, max_out)
+}
+
+priv fn chain(mut d: Doc, move src: Source, fs: Vec<Filter>, max_out: u64) -> Decoded {
+    let cur: Vec<u8> = []
+    let range = (0u64, 0u64)
+    let in_file = false
+    match move src {
+        .File(a, n) => {
+            range = (a, n)
+            in_file = true
+        }
+        .Own(v) => { cur = move v }
+    }
+    let ok = true
+    // What goes into the last filter may be a little bigger than what comes out of it.
+    let slack = if max_out > 0x4000_0000 { max_out } else { max_out * 2 + 65536 }
+    for i in 0..fs.len() {
+        let f = fs[i]
+        if f.kind is .Crypt { continue }
+        if f.kind is .Unknown {
+            ok = false
+            break
+        }
+        if f.kind is .Dct | .Jpx | .Jbig2 | .Fax {
+            if in_file { cur.push_bytes(d.data[range.0..range.0 + range.1]) }
+            let c = image_codec(mut d, f)
+            return Decoded { data: move cur, codec: move c, complete: ok }
+        }
+        let last = true
+        for j in i + 1..fs.len() { if !(fs[j].kind is .Crypt) { last = false } }
+        let limit = if last { max_out } else { slack }
+        let early = !(f.kind is .Lzw) || int_or(mut d, f.parms, "EarlyChange", 1) != 0
+        let p = predictor_of(mut d, f.parms)
+        let out: Vec<u8> = []
+        let good = if in_file { run_one(f.kind, d.data[range.0..range.0 + range.1], early, limit, mut out) } else { run_one(f.kind, cur, early, limit, mut out) }
+        in_file = false
+        if !good { ok = false }
+        if (f.kind is .Flate | .Lzw) && !undo_predictor(mut out, p) { ok = false }
+        cur = move out
+    }
+    if in_file {
+        let n = if range.1 > max_out { max_out } else { range.1 }
+        if n < range.1 { ok = false }
+        cur.push_bytes(d.data[range.0..range.0 + n])
+    } else if cur.len() > max_out {
+        cur.truncate(max_out)
+        ok = false
+    }
+    Decoded { data: move cur, codec: .None, complete: ok }
+}
+priv fn run_one(k: Kind, input: [u8], early: bool, limit: u64, mut out: Vec<u8>) -> bool {
+    match k {
+        .Flate => codec.inflate(input, limit, mut out)
+        .Lzw => codec.lzw(input, early, limit, mut out)
+        .A85 => codec.ascii85(input, limit, mut out)
+        .Hex => codec.ascii_hex(input, limit, mut out)
+        _ => codec.run_length(input, limit, mut out)
+    }
+}
+/// (predictor, colors, bits, columns)
+priv fn predictor_of(mut d: Doc, parms: Obj) -> [i64; 4] {
+    if !(parms is .Dict(_)) { return [1, 1, 8, 1] }
+    [int_or(mut d, parms, "Predictor", 1), int_or(mut d, parms, "Colors", 1), int_or(mut d, parms, "BitsPerComponent", 8), int_or(mut d, parms, "Columns", 1)]
+}
+priv fn undo_predictor(mut out: Vec<u8>, p: [i64; 4]) -> bool {
+    if p[0] < 2 { return true }
+    if p[1] < 1 || p[1] > 4096 || p[2] < 1 || p[2] > 32 || p[3] < 1 || p[3] > 0x4000_0000 { return false }
+    codec.unpredict(mut out, p[0], p[1], p[2], p[3])
+}
+priv fn image_codec(mut d: Doc, f: Filter) -> Codec {
+    match f.kind {
+        .Dct => .Dct { transform: int_or(mut d, f.parms, "ColorTransform", -1) }
+        .Jpx => .Jpx
+        .Jbig2 => {
+            let g = d.get(f.parms, "JBIG2Globals")
+            // Globals that need globals would be a way to loop.
+            if !(g is .Stream(_)) || d.nest > 0 { return .Jbig2 { globals: [] } }
+            d.nest += 1
+            let b = decode_seq(mut d, g, 0x1000_0000).data
+            d.nest -= 1
+            .Jbig2 { globals: move b }
+        }
+        _ => .Fax(codec.Fax {
+            k: int_or(mut d, f.parms, "K", 0)
+            columns: int_or(mut d, f.parms, "Columns", 1728)
+            rows: int_or(mut d, f.parms, "Rows", 0)
+            end_of_line: bool_or(mut d, f.parms, "EndOfLine", false)
+            byte_align: bool_or(mut d, f.parms, "EncodedByteAlign", false)
+            end_of_block: bool_or(mut d, f.parms, "EndOfBlock", true)
+            black_is_1: bool_or(mut d, f.parms, "BlackIs1", false)
+        })
+    }
+}
+priv fn bool_or(mut d: Doc, o: Obj, key: str, other: bool) -> bool { if d.get(o, key) is .Bool(b) { b } else { other } }
+
+priv fn kind_of(name: str) -> Kind {
+    match name {
+        "FlateDecode" | "Fl" => .Flate
+        "LZWDecode" | "LZW" => .Lzw
+        "ASCII85Decode" | "A85" => .A85
+        "ASCIIHexDecode" | "AHx" => .Hex
+        "RunLengthDecode" | "RL" => .Rle
+        "Crypt" => .Crypt
+        "DCTDecode" | "DCT" => .Dct
+        "JPXDecode" => .Jpx
+        "JBIG2Decode" => .Jbig2
+        "CCITTFaxDecode" | "CCF" => .Fax
+        _ => .Unknown
+    }
+}
+/// `short`: the abbreviated keys of inline images too. In a stream, /F is a file name.
+priv fn filters_of(mut d: Doc, dict: Obj, short: bool) -> Vec<Filter> {
+    let f = if short { get_either(mut d, dict, "Filter", "F") } else { d.get(dict, "Filter") }
+    if f is .Null { return [] }
+    let p = get_either(mut d, dict, "DecodeParms", "DP")
+    let out: Vec<Filter> = []
+    if f is .Name(_) {
+        let parms = if p is .Arr(_) { d.at(p, 0) } else { p }
+        out.push(Filter { kind: kind_of(d.name(f)), parms })
+        return out
+    }
+    let n = d.arr_len(f)
+    if n > MAX_FILTERS { n = MAX_FILTERS }
+    for i in 0..n {
+        let name = d.at(f, i)
+        let parms = if p is .Arr(_) { d.at(p, i) } else if n == 1 { p } else { Obj.Null }
+        out.push(Filter { kind: kind_of(d.name(name)), parms })
+    }
+    out
+}
+
+/// How the bytes of a stream are encrypted.
+priv fn cipher_for(mut d: Doc, r: StreamRec, fs: Vec<Filter>) -> Method {
+    if !d.crypt.on || r.num == 0 { return .None }
+    for f in fs {
+        if f.kind is .Crypt {
+            let name = d.get(f.parms, "Name")
+            return named_filter(d.ar, d.crypt.filters, name)
+        }
+    }
+    let t = d.get(r.dict, "Type")
+    if d.is_name(t, "XRef") { return .None }
+    if !d.crypt.metadata && d.is_name(t, "Metadata") { return .None }
+    d.crypt.stm
+}
+
+/// The stream's undecoded, undecrypted bytes in the file (offset, length), and whether it is a single Flate filter
+/// without encryption. (A predictor may still have to be undone: look at /DecodeParms.)
+pub fn Doc.stream_raw(mut d: Doc, s: Obj) -> (u64, u64, bool) {
+    let o = d.resolve(s)
+    let .Stream(id) = o else { return (0, 0, false) }
+    let (from, len) = stream_range(mut d, id)
+    let r = d.ar.streams[id.to_u64()]
+    let fs = filters_of(mut d, r.dict, false)
+    let m = cipher_for(mut d, r, fs)
+    let plain = m is .None && fs.len() == 1 && fs[0].kind is .Flate
+    (from, len, plain)
+}
+
+/// Where the bytes of a stream are. /Length counts only when `endstream` follows it.
+priv fn stream_range(mut d: Doc, id: u32) -> (u64, u64) {
+    let r = d.ar.streams[id.to_u64()]
+    if r.known { return (r.start, r.end - r.start) }
+    let raw = d.get_raw(r.dict, "Length")
+    let end = std.u64.MAX
+    if d.resolve(raw) is .Int(n) && n >= 0 {
+        if r.start <= d.data.len() && n.to_u64() <= d.data.len() - r.start {
+            let e = r.start + n.to_u64()
+            if ends_here(d.data, e) { end = e }
+        }
+    }
+    if end == std.u64.MAX { end = find_end(mut d, r.start) }
+    d.ar.streams[id.to_u64()].end = end
+    d.ar.streams[id.to_u64()].known = true
+    (r.start, end - r.start)
+}
+/// Does the keyword that ends a stream, or at least an object, come after `at` and some white space?
+priv fn ends_here(s: [u8], at: u64) -> bool {
+    let p = at
+    while p < s.len() && is_ws(s[p]) { p += 1 }
+    has_word(s, p, b"endstream") || has_word(s, p, b"endobj")
+}
+/// Is this what comes between two objects?
+priv fn starts_object(s: [u8], at: u64) -> bool {
+    let p = skip_ws(s, at)
+    p >= s.len() || object_head(s, p).0 != 0 || has_word(s, p, b"xref") || has_word(s, p, b"startxref") || has_word(s, p, b"trailer")
+}
+/// The end of the data of a stream without a good /Length: the next `endstream`, or `endobj`, or the end of the file.
+priv fn find_end(mut d: Doc, start: u64) -> u64 {
+    let s = d.data.len()
+    if start >= s { return s }
+    let p = d.end_at
+    // Many streams asking the same question get the answer of the first.
+    if start < d.end_from || start > d.end_at {
+        p = std.bytes.find(d.data, start, s, b"endstream")
+        d.end_from = start
+        d.end_at = p
+    }
+    // The object may end first, when it is its own `endstream` that is missing.
+    let far = if p - start > 0x100_0000 { start + 0x100_0000 } else { p }
+    let q = std.bytes.find(d.data, start, far, b"endobj")
+    if q < far && starts_object(d.data, q + 6) { p = q }
+    // The end of line before the keyword is not data.
+    if p > start && d.data[p - 1] == '\n' { p -= 1 }
+    if p > start && d.data[p - 1] == '\r' { p -= 1 }
+    p
+}

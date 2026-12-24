@@ -1,4 +1,8 @@
 /// PDF objects: lexer, xref (tables, streams, hybrids, repair), object streams, encryption and the page tree.
+///
+/// Objects are parsed when somebody asks for them and kept; an [[Obj]] is a number into the document's arena and stays
+/// good as long as the [[Doc]]. `xref.blood` knows where objects are, `load.blood` brings them in, `repair.blood` finds
+/// them when the file lies, `pages.blood` walks the page tree and `spine.blood` walks the ones a million levels deep.
 namespace cos
 @derive(Copy, Eq) pub enum Error { NotPdf, Malformed, NeedsPassword, TooDeep, TooBig, NoPage }
 
@@ -6,48 +10,172 @@ namespace cos
 @derive(Copy, Eq)
 pub enum Obj { Null, Bool(bool), Int(i64), Real(f64), Name(u32), Str(u32), Arr(u32), Dict(u32), Stream(u32), Ref { num: u32, gen: u32 } }
 
-pub struct Doc { pub data: [u8], pub trailer: Obj }
-/// `data` starts at byte 0 of the file. Falls back to a full scan when the xref is damaged.
-pub fn Doc.open(data: [u8]) -> Doc needs { std.tasks.Tasks } fails { Error } { fail .Malformed }
-pub fn Doc.page_count(mut d: Doc) -> u32 { 0 }
+pub struct Doc {
+    pub data: [u8]
+    /// The newest trailer that names a /Root.
+    pub trailer: Obj
+    priv ar: Arena
+    priv xr: Xref
+    priv trailers: Vec<Obj>
+    /// Where `%PDF-` is: offsets may count from there.
+    priv base: u64
+    priv slots: Slots
+    priv stms: Vec<ObjStm>
+    priv stm_index: Sparse
+    priv stm_bytes: u64
+    priv crypt: Crypt
+    priv scan: Scan
+    priv repaired: bool
+    priv tree: Tree
+    priv oc: OcConfig
+    /// The last search for a missing `endstream`: from here, it is there.
+    priv end_from: u64
+    priv end_at: u64
+    /// Streams being decoded to decode another.
+    priv nest: u32
+}
 
-/// Page `n` (from 1) with inherited attributes resolved. Boxes are normalized.
-@derive(Copy)
-pub struct Page { pub obj: Obj, pub resources: Obj, pub media: [f64; 4], pub crop: [f64; 4], pub rotate: i32, pub user_unit: f64 }
-pub fn Doc.page(mut d: Doc, n: u32) -> Page needs { std.tasks.Tasks } fails { Error } { fail .NoPage }
+/// `data` starts at byte 0 of the file. Falls back to a full scan when the xref is damaged.
+pub fn Doc.open(data: [u8]) -> Doc needs { std.tasks.Tasks } fails { Error } {
+    let d = new_doc(data)
+    d.base = find_header(data)
+    let ok = read_xrefs(mut d)
+    if ok {
+        setup_crypt(mut d)?
+        ok = has_pages(mut d)
+    }
+    if !ok { repair(mut d)? }
+    d
+}
 
 /// Follows references (bounded); a missing object is Null.
-pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj { o }
-/// Dictionary (or stream dictionary) entry, resolved; Null when absent.
-pub fn Doc.get(mut d: Doc, dict: Obj, key: str) -> Obj { .Null }
-/// The same without resolving, so a caller can use the reference as an identity.
-pub fn Doc.get_raw(mut d: Doc, dict: Obj, key: str) -> Obj { .Null }
-pub fn Doc.dict_len(d: Doc, dict: Obj) -> u64 { 0 }
-/// Entry `i`: (key, unresolved value).
-pub fn Doc.dict_at(d: Doc, dict: Obj, i: u64) -> (str, Obj) { ("", .Null) }
-pub fn Doc.arr_len(d: Doc, a: Obj) -> u64 { 0 }
-pub fn Doc.at(mut d: Doc, a: Obj, i: u64) -> Obj { .Null }
-pub fn Doc.at_raw(d: Doc, a: Obj, i: u64) -> Obj { .Null }
-pub fn Doc.num(mut d: Doc, o: Obj) -> Option<f64> { .None }
-/// Every number of an array.
-pub fn Doc.nums(mut d: Doc, a: Obj) -> Vec<f64> { [] }
-/// "" unless `o` is a name.
-pub fn Doc.name(mut d: Doc, o: Obj) -> str { "" }
-pub fn Doc.is_name(mut d: Doc, o: Obj, s: str) -> bool { false }
-/// Decrypted bytes of a string.
-pub fn Doc.string(mut d: Doc, o: Obj) -> Vec<u8> { [] }
+pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj {
+    let x = o
+    let hops: u64 = 0
+    while x is .Ref { num, .. } {
+        if hops == 32 { return .Null }
+        x = load(mut d, num)
+        hops += 1
+    }
+    x
+}
 
-/// What is left of a filter chain at the first image codec.
-pub enum Codec { None, Dct { transform: i64 }, Jpx, Jbig2 { globals: Vec<u8> }, Fax(codec.Fax) }
-pub struct Decoded { pub data: Vec<u8>, pub codec: Codec, pub complete: bool }
-/// Decrypts and runs the filters, stopping at the first image codec. CCITT is left for the caller, which knows /Height.
-pub fn Doc.stream(mut d: Doc, s: Obj, max_out: u64) -> Decoded needs { std.tasks.Tasks } { Decoded { data: [], codec: .None, complete: false } }
-/// The stream's undecoded, undecrypted bytes in the file, and whether it is a single Flate filter without encryption.
-pub fn Doc.stream_raw(mut d: Doc, s: Obj) -> (u64, u64, bool) { (0, 0, false) }
+/// The dictionary behind a dictionary or a stream.
+@inline priv fn dict_of(ar: Arena, o: Obj) -> u32 {
+    match o {
+        .Dict(i) => i
+        .Stream(i) => match ar.streams[i.to_u64()].dict {
+            .Dict(k) => k
+            _ => NO_NAME
+        }
+        _ => NO_NAME
+    }
+}
+/// Dictionary (or stream dictionary) entry, resolved; Null when absent.
+pub fn Doc.get(mut d: Doc, dict: Obj, key: str) -> Obj {
+    let v = d.get_raw(dict, key)
+    if v is .Ref { .. } { d.resolve(v) } else { v }
+}
+/// The same without resolving, so a caller can use the reference as an identity. (`dict` itself may be a reference.)
+pub fn Doc.get_raw(mut d: Doc, dict: Obj, key: str) -> Obj {
+    let o = if dict is .Ref { .. } { d.resolve(dict) } else { dict }
+    let i = dict_of(d.ar, o)
+    if i == NO_NAME { return .Null }
+    lookup_key(d.ar, i, key)
+}
+/// The first of two spellings of a key that is there: inline images abbreviate theirs.
+priv fn get_either(mut d: Doc, dict: Obj, a: str, b: str) -> Obj {
+    let v = d.get(dict, a)
+    if v is .Null { d.get(dict, b) } else { v }
+}
+pub fn Doc.dict_len(d: Doc, dict: Obj) -> u64 {
+    let i = dict_of(d.ar, dict)
+    if i == NO_NAME { 0 } else { d.ar.dicts[i.to_u64()].len.to_u64() }
+}
+/// Entry `i`: (key, unresolved value).
+pub fn Doc.dict_at(d: Doc, dict: Obj, i: u64) -> (str, Obj) {
+    let k = dict_of(d.ar, dict)
+    if k == NO_NAME { return ("", .Null) }
+    let r = d.ar.dicts[k.to_u64()]
+    if i >= r.len.to_u64() { return ("", .Null) }
+    let e = d.ar.entries[r.at + i]
+    (d.ar.names[e.key.to_u64()].clone(), e.val)
+}
+pub fn Doc.arr_len(d: Doc, a: Obj) -> u64 { if a is .Arr(i) { d.ar.arrs[i.to_u64()].len } else { 0 } }
+pub fn Doc.at(mut d: Doc, a: Obj, i: u64) -> Obj {
+    let v = d.at_raw(a, i)
+    if v is .Ref { .. } { d.resolve(v) } else { v }
+}
+pub fn Doc.at_raw(d: Doc, a: Obj, i: u64) -> Obj {
+    let .Arr(k) = a else { return .Null }
+    let r = d.ar.arrs[k.to_u64()]
+    if i < r.len { d.ar.items[r.at + i] } else { .Null }
+}
+pub fn Doc.num(mut d: Doc, o: Obj) -> Option<f64> {
+    match d.resolve(o) {
+        .Int(i) => .Some(i.to_f64())
+        .Real(x) => .Some(x)
+        _ => .None
+    }
+}
+/// Every number of an array.
+pub fn Doc.nums(mut d: Doc, a: Obj) -> Vec<f64> {
+    let v = d.resolve(a)
+    let n = d.arr_len(v)
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = d.at_raw(v, i)
+        if d.num(x) is .Some(f) { out.push(f) }
+    }
+    out
+}
+/// The integer behind `o` (a real is truncated).
+pub fn Doc.int(mut d: Doc, o: Obj) -> Option<i64> {
+    match d.resolve(o) {
+        .Int(i) => .Some(i)
+        .Real(x) => .Some(x.to_i64())
+        _ => .None
+    }
+}
+/// "" unless `o` is a name.
+pub fn Doc.name(mut d: Doc, o: Obj) -> str {
+    if d.resolve(o) is .Name(i) { d.ar.names[i.to_u64()].clone() } else { "" }
+}
+pub fn Doc.is_name(mut d: Doc, o: Obj, s: str) -> bool {
+    if d.resolve(o) is .Name(i) { d.ar.names[i.to_u64()] == s } else { false }
+}
+/// Decrypted bytes of a string.
+pub fn Doc.string(mut d: Doc, o: Obj) -> Vec<u8> {
+    let .Str(i) = d.resolve(o) else { return [] }
+    let r = d.ar.strs[i.to_u64()]
+    d.ar.bytes[r.at..r.at + r.len].to_vec()
+}
 
 /// Parses the inline dictionary of BI ... ID or any direct object of a content stream at `at`; returns the new position.
-pub fn Doc.parse_inline(mut d: Doc, src: [u8], at: u64) -> (Obj, u64) { (.Null, at + 1) }
-/// Runs the filters of an inline image dictionary (abbreviated names allowed) over `data`.
-pub fn Doc.decode_with(mut d: Doc, dict: Obj, data: [u8], max_out: u64) -> Decoded { Decoded { data: data.to_vec(), codec: .None, complete: true } }
-/// Is this optional content group or membership visible in the default configuration?
-pub fn Doc.oc_visible(mut d: Doc, oc: Obj) -> bool { true }
+/// At a `BI` keyword the answer is the dictionary of the image and the position just past `ID` (the byte of white
+/// space before the data comes next); at anything else, the object there and its end. The position always advances.
+pub fn Doc.parse_inline(mut d: Doc, src: [u8], at: u64) -> (Obj, u64) {
+    let p = skip_ws(src, at)
+    if has_word(src, p, b"BI") && !(p + 2 < src.len() && is_regular(src[p + 2])) { return d.parse_image_dict(src, p + 2) }
+    let (o, end) = parse_value(src, p, mut d.ar)
+    (o, if end > at { end } else { at + 1 })
+}
+/// The keys and values between `BI` and `ID`, for a caller that already read `BI`.
+pub fn Doc.parse_image_dict(mut d: Doc, src: [u8], at: u64) -> (Obj, u64) {
+    let start = d.ar.stack.len()
+    let p = at
+    loop {
+        p = skip_ws(src, p)
+        if p >= src.len() { break }
+        if has_word(src, p, b"ID") && !(p + 2 < src.len() && is_regular(src[p + 2])) {
+            p += 2
+            break
+        }
+        // An image that never gets to its data.
+        if has_word(src, p, b"EI") && !(p + 2 < src.len() && is_regular(src[p + 2])) { break }
+        let (o, end) = parse_value(src, p, mut d.ar)
+        d.ar.stack.push(o)
+        p = if end > p { end } else { p + 1 }
+    }
+    (close_dict(mut d.ar, start), if p > at { p } else { at + 1 })
+}

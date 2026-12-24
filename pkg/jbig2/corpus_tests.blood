@@ -1,0 +1,99 @@
+/// SerenityOS's test streams (fixtures/, BSD): every one codes the same picture with another part of the standard.
+namespace jbig2
+
+priv fn picture(pbm: Vec<u8>) -> Vec<u8> {
+    // "P4\n399 400\n", then rows of bytes with 1 for black.
+    let out: Vec<u8> = []
+    for i in 11..pbm.len() { out.push(~pbm[i]) }
+    out
+}
+
+test "every fixture decodes to the picture" {
+    provide { std.sys.Host } {
+        let dir = "pkg/jbig2/fixtures"
+        let want = picture(std.sys.Fs.read("$dir/imagen.pbm")?)
+        let seen: u64 = 0
+        let bad: str = ""
+        for e in std.sys.Fs.list(dir)? {
+            if !e.name.ends_with(".jb2") || e.name.ends_with(".globales.jb2") { continue }
+            let stem = e.name.replace(".jb2", "")
+            let data = std.sys.Fs.read("$dir/${e.name}")?
+            let shared = "$dir/$stem.globales.jb2"
+            let globals = if std.sys.Fs.exists(shared)? { std.sys.Fs.read(shared)? } else { [] }
+            seen += 1
+            let got = decode(data, globals, 399, 400) catch { Error.Malformed => [], Error.TooBig => [] }
+            if got.len() != want.len() {
+                bad.push(" $stem:fail")
+                continue
+            }
+            let wrong: u64 = 0
+            for i in 0..got.len() {
+                let mask: u8 = if i % 50 == 49 { 0xfe } else { 0xff }
+                wrong += ((got[i] ^ want[i]) & mask).popcount().to_u64()
+            }
+            if wrong != 0 { bad.push(" $stem:$wrong") }
+        }
+        assert seen == 111
+        assert bad == ""
+    }
+}
+
+test "whole files in either organisation, and images larger than the page" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("pkg/jbig2/fixtures/symbol-textrefine.jb2")?
+        let want = decode(data, [], 399, 400)?
+        let magic: [u8; 8] = b"\x97JB2\x0d\x0a\x1a\x0a"
+        let heads: Vec<u8> = []
+        let bodies: Vec<u8> = []
+        let at: u64 = 0
+        while read_header(data, at) is .Some(h) {
+            heads.push_bytes(data[at..h.at])
+            bodies.push_bytes(data[h.at..h.at + h.len])
+            at = h.at + h.len
+        }
+        assert at == data.len()
+        let end: [u8; 11] = [0, 0, 0, 99, 51, 0, 0, 0, 0, 0, 0]
+        let file: Vec<u8> = []
+        file.push_bytes(magic)
+        file.push(2)
+        file.push_bytes(heads)
+        file.push_bytes(end)
+        file.push_bytes(bodies)
+        assert decode(file, [], 399, 400)? == want
+        file.clear()
+        file.push_bytes(magic)
+        file.push(1)
+        file.push_u32_be(1)
+        file.push_bytes(data)
+        file.push_bytes(end)
+        assert decode(file, [], 399, 400)? == want
+
+        // The page is the image's size: what the stream does not cover stays white, what does not fit is cut.
+        let big = decode(data, [], 420, 410)?
+        assert big.len() == 53 * 410
+        let small = decode(data, [], 100, 50)?
+        for y in 0..410 {
+            for x in 0..420 {
+                let bit = (big[y * 53 + x / 8] >> (7 - x % 8).to_u8()) & 1
+                let there: u8 = if x < 399 && y < 400 { (want[y * 50 + x / 8] >> (7 - x % 8).to_u8()) & 1 } else { 1 }
+                assert bit == there
+                if x < 100 && y < 50 { assert ((small[y * 13 + x / 8] >> (7 - x % 8).to_u8()) & 1) == there }
+            }
+        }
+    }
+}
+
+/// The bytes a decode gives, or 1 or 2 past any size for its two failures.
+priv fn outcome(data: [u8], w: u64, h: u64) -> u64 {
+    let out = decode(data, [], w, h) catch {
+        Error.Malformed => return 0x1_0000_0001
+        Error.TooBig => return 0x1_0000_0002
+    }
+    out.len()
+}
+
+test "what is not an image fails, and an empty one is empty" {
+    assert outcome([], 8, 8) == 0x1_0000_0001
+    assert outcome([], 0x1_0000_0000, 0x1_0000_0000) == 0x1_0000_0002
+    assert outcome([], 0, 8) == 0
+}

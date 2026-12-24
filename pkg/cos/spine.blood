@@ -1,0 +1,426 @@
+/// Page trees that are one long way down: each node holds a few pages and then the node with all the rest. Following
+/// a million references one by one is slow, and almost all of the time goes to waiting for the next one, so every
+/// object stream is read at once and each node noted under its /Count. On such a way down /Count only goes down, so
+/// the notes, read from the top, are the way itself: each one names the object that has to be in the next.
+///
+/// Writers go through the tree in order, so the nodes near the top tend to be at the start of every stream: a few
+/// streams are read in full, and the others only as far as those say is enough, or in full if it was not.
+///
+/// Nothing is taken on trust. A node counts only if the cross-reference table gives that very place in that very
+/// stream for its number, and a step is taken only if the last kid of a node is the object noted under what is left
+/// of its /Count. Where a step fails (another shape, a repeated count, a damaged stream) the general way goes on from
+/// the last good node.
+namespace cos
+
+/// Notes by /Count, packed: 27 bits the object, 27 the last kid, 6 how many kids, 4 what it sets for its pages.
+/// `floor`: the lowest /Count the notes are meant to reach.
+priv struct Spine { ready: bool, notes: Vec<Atomic<u64>>, packs: Vec<u32>, floor: u64 }
+priv fn new_spine() -> Spine { Spine { ready: false, notes: [], packs: [], floor: std.u64.MAX } }
+@derive(Copy) priv struct Ride { node: Obj, left: u64, up: Inherited }
+
+/// Levels of the right shape to go down before looking for a spine, and pages that have to be left for it to be worth it.
+priv const SPINE_DEPTH: u64 = 3
+priv const SPINE_PAGES: u64 = 4096
+
+/// Goes down from node `id`, which has `count` pages, while `left` pages have to be skipped.
+priv fn ride_spine(mut d: Doc, id: Obj, total: i64, count: i64, left: u64) -> Option<Ride> needs { std.tasks.Tasks } {
+    let .Ref { num, .. } = id else { return .None }
+    if left < 256 || count < 2 || d.crypt.on || d.repaired { return .None }
+    if !d.tree.spine.ready {
+        if left < SPINE_PAGES || total < SPINE_PAGES.to_i64() || total > MAX_PAGES.to_i64() { return .None }
+        d.tree.spine.ready = true
+        d.tree.spine.packs = packs_in_use(d.xr)
+        if d.tree.spine.packs.len() > 0 { d.tree.spine.notes = Vec.zeroed_atomic_u64(total.to_u64() + 1) }
+    }
+    let top = count.to_u64()
+    if top >= d.tree.spine.notes.len() || left >= top { return .None }
+    let w = walk_notes(d.tree.spine.notes, num, top, left)
+    // A little further than asked, for the pages asked next.
+    let floor = if top - left < total.to_u64() / 8 { 1u64 } else { (top - left) / 8 * 7 }
+    if !w.whole && floor < d.tree.spine.floor {
+        let near = note_all(d.data, d.xr, d.tree.spine.packs, d.tree.spine.notes, floor, false)
+        d.tree.spine.floor = floor
+        w = walk_notes(d.tree.spine.notes, num, top, left)
+        if !w.whole && near {
+            let _ = note_all(d.data, d.xr, d.tree.spine.packs, d.tree.spine.notes, floor, true)
+            d.tree.spine.floor = 0
+            w = walk_notes(d.tree.spine.notes, num, top, left)
+        }
+    }
+    if w.steps == 0 { return .None }
+    let up = Inherited {}
+    if w.set[0] != 0 { up.resources = d.get_raw(load(mut d, w.set[0]), "Resources") }
+    if w.set[1] != 0 { up.media = d.get_raw(load(mut d, w.set[1]), "MediaBox") }
+    if w.set[2] != 0 { up.crop = d.get_raw(load(mut d, w.set[2]), "CropBox") }
+    if w.set[3] != 0 { up.rotate = d.get_raw(load(mut d, w.set[3]), "Rotate") }
+    .Some(Ride { node: load(mut d, w.num), left: w.left, up })
+}
+
+/// `set`: for resources, media, crop and rotate, the last node passed that has its own. `whole`: got to the node with
+/// the page.
+@derive(Copy) priv struct Walk { num: u32, left: u64, steps: u64, set: [u32; 4], whole: bool }
+@overflow(wrap)
+priv fn walk_notes(notes: [Atomic<u64>], from: u32, count: u64, skip: u64) -> Walk {
+    let w = Walk { num: from, left: skip, steps: 0, set: [0u32; 4], whole: false }
+    let a = count
+    let note = notes[a].load(.Relaxed)
+    if (note >> 37) != from.to_u64() { return w }
+    loop {
+        // The pages before the last kid.
+        let ahead = ((note >> 4) & 63) - 1
+        if w.left < ahead || a == 1 {
+            w.whole = true
+            return w
+        }
+        // From here on `a` goes down.
+        if ahead == 0 || a <= ahead { return w }
+        let next = (note >> 10) & 0x07ff_ffff
+        let below = notes[a - ahead].load(.Relaxed)
+        if (below >> 37) != next { return w }
+        let set = note & 15
+        if set != 0 { for k in 0..4 { if ((set >> k) & 1) != 0 { w.set[k] = w.num } } }
+        w.left -= ahead
+        w.num = next.to_u32()
+        w.steps += 1
+        a -= ahead
+        note = below
+    }
+}
+
+/// Reads the object streams and notes the nodes in them: only as far as it takes to get down to `floor`, going by a
+/// few of them, unless `full`. Answers whether something was left unread.
+priv fn note_all(data: [u8], xr: Xref, packs: Vec<u32>, notes: [Atomic<u64>], floor: u64, full: bool) -> bool needs { std.tasks.Tasks } {
+    let tries = if full || packs.len() < 64 { packs.len() } else { SAMPLES }
+    let reach = note_some(data, xr, packs, 0, tries, notes, floor, MAX_STM)
+    if tries == packs.len() { return false }
+    let limit = reach + reach / 16 + 2048
+    let _ = note_some(data, xr, packs, tries, packs.len(), notes, floor, limit)
+    true
+}
+priv const SAMPLES: u64 = 20
+/// Notes the nodes in the first `limit` bytes of `packs[from..to]`; how far the last one with `floor` pages is.
+priv fn note_some(data: [u8], xr: Xref, packs: Vec<u32>, from: u64, to: u64, notes: [Atomic<u64>], floor: u64, limit: u64) -> u64 needs { std.tasks.Tasks } {
+    let next = Atomic.new(from)
+    let far = Atomic.new(0u64)
+    let width = std.tasks.Tasks.width()
+    std.tasks.parallel_for(if width < to - from { width } else { to - from }) { _ =>
+        let ar = new_arena()
+        let buf: Vec<u8> = []
+        let mine: u64 = 0
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= to { break }
+            let r = note_pack(data, xr, packs[i], notes, floor, limit, mut ar, mut buf)
+            if r > mine { mine = r }
+        }
+        let seen = far.load(.Relaxed)
+        while seen < mine {
+            let (now, ok) = far.compare_exchange(seen, mine, .Relaxed, .Relaxed)
+            if ok { break }
+            seen = now
+        }
+    }
+    far.load(.Relaxed)
+}
+
+/// The object streams the cross-reference streams mention.
+priv fn packs_in_use(xr: Xref) -> Vec<u32> needs { std.tasks.Tasks } {
+    let tiles: Vec<(u64, u64)> = []
+    let end: u64 = 0
+    for k in 0..xr.secs.len() {
+        let s = xr.secs[k]
+        if s.kind != 1 { continue }
+        let i: u64 = 0
+        while i < s.count {
+            tiles.push((k, i))
+            i += ROWS_AT_ONCE
+        }
+        if s.first + s.count > end { end = s.first + s.count }
+    }
+    let used = Vec.zeroed_atomic_u64(MAX_OBJ / 64 + 1)
+    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), 1) { _, tile =>
+        let (k, from) = tile[0]
+        let s = xr.secs[k]
+        let to = if s.count - from < ROWS_AT_ONCE { s.count } else { from + ROWS_AT_ONCE }
+        mark_packs(xr.bufs[s.buf], s, from, to, used)
+    }
+    let out: Vec<u32> = []
+    for i in 0..used.len() {
+        let bits = word_at(used, i)
+        while bits != 0 {
+            out.push((i * 64 + bits.trailing_zeros()).to_u32())
+            bits = bits & (bits - 1)
+        }
+    }
+    out
+}
+@inline priv fn word_at(xs: [Atomic<u64>], i: u64) -> u64 { xs[i].load(.Relaxed) }
+priv const ROWS_AT_ONCE: u64 = 65536
+@overflow(wrap)
+priv fn mark_packs(b: [u8], s: Sec, from: u64, to: u64, used: [Atomic<u64>]) {
+    let w = s.w0 + s.w1 + s.w2
+    for i in from..to {
+        let at = s.at + i * w
+        let stm: u64 = 0
+        if s.w0 == 1 && s.w1 > 0 && s.w1 <= 8 && at + 9 <= b.len() {
+            if b[at] != 2 { continue }
+            stm = std.bytes.load_u64_be(b, at + 1) >> (64 - 8 * s.w1)
+        } else {
+            let .InStm { stm: x, .. } = stream_loc(b, at, s) else { continue }
+            stm = x.to_u64()
+        }
+        if stm == 0 || stm > MAX_OBJ { continue }
+        let bit = 1u64 << (stm & 63)
+        if (used[stm >> 6].load(.Relaxed) & bit) == 0 { let _ = used[stm >> 6].fetch_or(bit, .Relaxed) }
+    }
+}
+
+/// An integer, given here or in an object of its own outside object streams.
+priv fn peek_int(data: [u8], xr: Xref, o: Obj) -> i64 {
+    if o is .Int(n) { return n }
+    let .Ref { num, .. } = o else { return -1 }
+    let .File(off) = find_loc(xr, data, num.to_u64()) else { return -1 }
+    let h = object_head(data, off)
+    if h.0 == 0 || h.1 != num.to_u64() { return -1 }
+    let (v, e) = read_uint(data, skip_ws(data, h.0))
+    if has_word(data, skip_ws(data, e), b"endobj") { v.to_i64() } else { -1 }
+}
+
+/// Notes the nodes of one object stream. Whatever is not as simple as it should be is left out.
+priv fn note_pack(data: [u8], xr: Xref, stm: u32, notes: [Atomic<u64>], floor: u64, limit: u64, mut ar: Arena, mut buf: Vec<u8>) -> u64 {
+    let .File(off) = find_loc(xr, data, stm.to_u64()) else { return 0 }
+    let h = object_head(data, off)
+    if h.0 == 0 || h.1 != stm.to_u64() { return 0 }
+    let m = mark(ar)
+    let (v, end) = parse_value(data, h.0, mut ar)
+    defer release(mut ar, m)
+    let .Dict(k) = v else { return 0 }
+    let n = peek_int(data, xr, lookup_key(ar, k, b"N"))
+    let first = peek_int(data, xr, lookup_key(ar, k, b"First"))
+    let len = peek_int(data, xr, lookup_key(ar, k, b"Length"))
+    let p = skip_ws(data, end)
+    if n <= 0 || first <= 0 || len <= 0 || !has_word(data, p, b"stream") { return 0 }
+    let from = p + 6
+    if from < data.len() && data[from] == '\r' { from += 1 }
+    if from < data.len() && data[from] == '\n' { from += 1 }
+    if len.to_u64() > data.len() - from || !ends_here(data, from + len.to_u64()) { return 0 }
+    let f = lookup_key(ar, k, b"Filter")
+    if !same_name(ar, f, b"FlateDecode") || !(lookup_key(ar, k, b"DecodeParms") is .Null) { return 0 }
+    buf.clear()
+    if !codec.inflate(data[from..from + len.to_u64()], limit, mut buf) && buf.len() < limit { return 0 }
+    note_kids(mut buf, n.to_u64(), first.to_u64(), stm, data, xr, notes, floor)
+}
+
+/// The decimal at `at`, which has eight bytes after it, and how many digits it has: 0 to 7, or 8 for "eight or more"
+/// (and then no value).
+@inline @overflow(wrap)
+priv fn short_uint(b: [u8], at: u64) -> (u64, u64) {
+    let t = std.bytes.load_u64_le(b, at) ^ 0x3030_3030_3030_3030
+    let other = ((t + 0x7676_7676_7676_7676) | t) & 0x8080_8080_8080_8080
+    if other == 0 { return (0, 8) }
+    let n = other.trailing_zeros() >> 3
+    if n == 0 { return (0, 0) }
+    let v = t << (64 - 8 * n)
+    v = ((v & 0x0f0f_0f0f_0f0f_0f0f) * 2561) >> 8
+    v = ((v & 0x00ff_00ff_00ff_00ff) * 6553601) >> 16
+    (((v & 0x0000_ffff_0000_ffff) * 42949672960001) >> 32, n)
+}
+
+/// Where the next `number offset` pair of the head of an object stream is.
+@derive(Copy) priv struct Pairs { at: u64, k: u64, num: u64, off: u64 }
+@inline @overflow(wrap)
+priv fn next_pair(b: [u8], first: u64, n: u64, end: u64, mut p: Pairs) {
+    if p.k < n && p.at < first {
+        let (num, x) = short_uint(b, p.at)
+        let (off, y) = short_uint(b, p.at + x + 1)
+        if x & 7 != 0 && y & 7 != 0 && b[p.at + x] == ' ' && b[p.at + x + y + 1] <= ' ' {
+            p.num = num
+            p.off = first + off
+            p.at += x + y + 2
+        } else {
+            next_pair_slow(b, first, mut p)
+        }
+    } else {
+        p.off = end
+    }
+    p.k += 1
+}
+@overflow(wrap)
+priv fn next_pair_slow(b: [u8], first: u64, mut p: Pairs) {
+    let (num, e) = read_uint(b, skip_ws(b, p.at))
+    let (off, f) = read_uint(b, skip_ws(b, e))
+    p.at = f
+    p.num = num
+    p.off = first + off
+}
+
+/// The next `/Kids` from `at` on, or the end.
+@overflow(wrap)
+priv fn find_kids(b: [u8], from: u64) -> u64 {
+    let at = from
+    let slash = std.simd.u8x32.splat('/')
+    let k = std.simd.u8x32.splat('K')
+    while at + 33 <= b.len() {
+        let bits = ((std.simd.u8x32.load(b, at) == slash) & (std.simd.u8x32.load(b, at + 1) == k)).bitmask()
+        if bits != 0 {
+            let p = at + bits.trailing_zeros().to_u64()
+            if has_word(b, p, b"/Kids") { return p }
+            at = p + 1
+        } else {
+            at += 32
+        }
+    }
+    std.bytes.find(b, at, b.len(), b"/Kids")
+}
+/// Reads a node past its own end when it is damaged, never past the buffer.
+priv const SLACK: u64 = 32
+@overflow(wrap)
+priv fn note_kids(mut buf: Vec<u8>, n: u64, first: u64, stm: u32, data: [u8], xr: Xref, notes: [Atomic<u64>], floor: u64) -> u64 {
+    let end = buf.len()
+    if first >= end { return 0 }
+    for _ in 0..SLACK { buf.push(0) }
+    let b = buf.view_of()
+    let reach: u64 = 0
+    let cur = Pairs { at: 0, k: 0, num: 0, off: 0 }
+    next_pair(b, first, n, end, mut cur)
+    let ahead = cur
+    next_pair(b, first, n, end, mut ahead)
+    let at = first
+    loop {
+        let p = find_kids(b, at)
+        if p >= end { return reach }
+        while ahead.off <= p {
+            // Objects out of order: not worth the trouble.
+            if ahead.off < cur.off { return reach }
+            cur = ahead
+            next_pair(b, first, n, end, mut ahead)
+        }
+        if cur.off > p || ahead.off > end || ahead.off < cur.off { return reach }
+        let note = read_node(b, cur.off, ahead.off)
+        if note.count >= floor && note.count > 0 && note.count < notes.len() && cur.num <= MAX_OBJ {
+            reach = ahead.off
+            if find_loc(xr, data, cur.num) == (Loc.InStm { stm, idx: (cur.k - 1).to_u32() }) {
+                notes[note.count].store((cur.num << 37) | note.rest, .Relaxed)
+            }
+        }
+        at = ahead.off
+    }
+}
+
+/// A /Pages node read without the arena: its /Count and the rest of its note. Count 0 when it is out of the ordinary.
+@derive(Copy) priv struct Node { count: u64, rest: u64 }
+@inline @overflow(wrap)
+priv fn past_ws(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && b[at] <= ' ' && b[at] != 0 && is_ws(b[at]) { at += 1 }
+    at
+}
+/// The decimal at `at` and its end, with [[SLACK]] after the text.
+@inline @overflow(wrap)
+priv fn node_uint(b: [u8], at: u64) -> (u64, u64) {
+    let (v, n) = short_uint(b, at)
+    if n == 8 { read_uint(b, at) } else { (v, at + n) }
+}
+/// The end of `num gen R` at `at` and the number; end 0 when it is something else.
+@inline @overflow(wrap)
+priv fn node_ref(b: [u8], at: u64) -> (u64, u64) {
+    let (num, e) = node_uint(b, at)
+    let p = past_ws(b, e)
+    let (_, f) = node_uint(b, p)
+    let q = past_ws(b, f)
+    if e == at || p == e || f == p || q == f || b[q] != 'R' || is_regular(b[q + 1]) || num == 0 || num > MAX_OBJ { return (0, 0) }
+    (num, q + 1)
+}
+/// The object in `b[from..end]`; past `b` there are always [[SLACK]] bytes of nothing.
+@overflow(wrap)
+priv fn read_node(b: [u8], from: u64, end: u64) -> Node {
+    let bad = Node { count: 0, rest: 0 }
+    if end + SLACK > b.len() { return bad }
+    let at = past_ws(b, from)
+    if at >= end || b[at] != '<' || b[at + 1] != '<' { return bad }
+    at += 2
+    let count: u64 = 0
+    let last: u64 = 0
+    let kids: u64 = 0
+    let set: u64 = 0
+    loop {
+        at = past_ws(b, at)
+        if at >= end { return bad }
+        if b[at] == '>' { break }
+        if b[at] != '/' { return bad }
+        let w = std.bytes.load_u64_le(b, at + 1)
+        if (w & 0xffff_ffff) == 0x7364_694b && !is_regular(b[at + 5]) {
+            // Kids
+            at = past_ws(b, at + 5)
+            if b[at] != '[' { return bad }
+            at += 1
+            kids = 0
+            loop {
+                at = past_ws(b, at)
+                if at >= end { return bad }
+                if b[at] == ']' { break }
+                let (num, e) = node_ref(b, at)
+                if e == 0 { return bad }
+                last = num
+                kids += 1
+                at = e
+            }
+            at += 1
+        } else if (w & 0xff_ffff_ffff) == 0x74_6e75_6f43 && !is_regular(b[at + 6]) {
+            // Count
+            let p = past_ws(b, at + 6)
+            let (c, f) = node_uint(b, p)
+            if f == p { return bad }
+            count = c
+            at = past_ws(b, f)
+            // Not the start of a reference, nor a real.
+            if b[at] != '/' && b[at] != '>' { return bad }
+        } else if (w & 0xffff_ffff_ffff) == 0x746e_6572_6150 && !is_regular(b[at + 7]) {
+            // Parent: the way down does not need it, so anything will do.
+            let p = past_ws(b, at + 7)
+            let (_, e) = node_ref(b, p)
+            at = if e != 0 { e } else { pass_value(b, p, end) }
+            if at == 0 { return bad }
+        } else if (w & 0xffff_ffff) == 0x6570_7954 && !is_regular(b[at + 5]) {
+            // Type
+            at = past_ws(b, at + 5)
+            if (std.bytes.load_u64_le(b, at) & 0xffff_ffff_ffff) != 0x7365_6761_502f || is_regular(b[at + 6]) { return bad }
+            at += 6
+        } else {
+            let e = word_end(b, at + 1)
+            let key = b[at + 1..e]
+            at = past_ws(b, e)
+            if at >= end || b[at] == 'n' { return bad }
+            let bit: u64 = if std.bytes.eq(key, b"Resources") { 1 } else if std.bytes.eq(key, b"MediaBox") { 2 } else if std.bytes.eq(key, b"CropBox") { 4 } else if std.bytes.eq(key, b"Rotate") { 8 } else { 0 }
+            // An escape could spell any of the keys above.
+            if bit == 0 { for c in key { if c == '#' { return bad } } }
+            set = set | bit
+            at = pass_value(b, at, end)
+            if at == 0 { return bad }
+        }
+    }
+    if at >= end || kids < 1 || kids > 63 { return bad }
+    Node { count, rest: (last << 10) | (kids << 4) | set }
+}
+/// The end of the value at `from` in a dictionary, or 0 when it is too much for this.
+@overflow(wrap)
+priv fn pass_value(b: [u8], from: u64, end: u64) -> u64 {
+    let at = from
+    if at >= end { return 0 }
+    if b[at] == '/' { return word_end(b, at + 1) }
+    let deep: u64 = 0
+    while at < end {
+        let c = b[at]
+        if c == '(' || c == '%' { return 0 }
+        if deep == 0 && at > from && (c == '/' || c == '>') { return at }
+        if c == '[' || c == '<' {
+            deep += 1
+        } else if c == ']' || c == '>' {
+            if deep == 0 { return 0 }
+            deep -= 1
+            if deep == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    0
+}

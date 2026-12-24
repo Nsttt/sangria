@@ -1,0 +1,137 @@
+/// Optional content: which layers the default configuration shows on screen.
+namespace cos
+
+/// The hidden groups, by their dictionary in the arena (one per object, however it is referred to).
+priv struct OcConfig { ready: bool, any: bool, hidden: Map<u32, bool> }
+
+/// Is this optional content group or membership visible in the default configuration?
+pub fn Doc.oc_visible(mut d: Doc, oc: Obj) -> bool {
+    let o = d.resolve(oc)
+    if !(o is .Dict(_)) { return true }
+    if !d.oc.ready { read_config(mut d) }
+    let t = d.get_raw(o, "Type")
+    if !d.is_name(t, "OCMD") { return !is_hidden(d, o) }
+    let ve = d.get(o, "VE")
+    if ve is .Arr(_) {
+        let work: u64 = 10_000
+        return eval_ve(mut d, ve, 0, mut work)
+    }
+    let gs = d.get(o, "OCGs")
+    if gs is .Dict(_) {
+        let p = d.get(o, "P")
+        let on = !is_hidden(d, gs)
+        return if d.is_name(p, "AllOff") || d.is_name(p, "AnyOff") { !on } else { on }
+    }
+    let n = d.arr_len(gs)
+    let on: u64 = 0
+    let off: u64 = 0
+    for i in 0..n {
+        let g = d.at(gs, i)
+        if !(g is .Dict(_)) { continue }
+        if is_hidden(d, g) { off += 1 } else { on += 1 }
+    }
+    // No groups, no opinion.
+    if on + off == 0 { return true }
+    let p = d.get(o, "P")
+    match d.name(p) {
+        "AllOn" => off == 0
+        "AnyOff" => off > 0
+        "AllOff" => on == 0
+        _ => on > 0
+    }
+}
+priv fn is_hidden(d: Doc, g: Obj) -> bool {
+    if !d.oc.any { return false }
+    if g is .Dict(i) { d.oc.hidden.contains(i) } else { false }
+}
+
+/// A visibility expression: [/And ...], [/Or ...] or [/Not x], over groups and more of the same.
+priv fn eval_ve(mut d: Doc, e: Obj, depth: u64, mut work: u64) -> bool {
+    if e is .Dict(_) { return !is_hidden(d, e) }
+    let n = d.arr_len(e)
+    if n == 0 || depth > 32 { return true }
+    let op = d.name(d.at_raw(e, 0))
+    if op == "Not" {
+        let x = d.at(e, 1)
+        return if x is .Null { true } else { !eval_ve(mut d, x, depth + 1, mut work) }
+    }
+    let and = op == "And"
+    let seen = false
+    for i in 1..n {
+        if work == 0 { return true }
+        work -= 1
+        let x = d.at(e, i)
+        if !(x is .Dict(_) | .Arr(_)) { continue }
+        seen = true
+        if eval_ve(mut d, x, depth + 1, mut work) != and { return !and }
+    }
+    !seen || and
+}
+
+/// Does an /Intent (a name, an array or nothing, which is View) reach `want`, or anything if that is All?
+priv fn has_intent(mut d: Doc, v: Obj) -> bool {
+    if v is .Null { return true }
+    if v is .Name(_) { return d.is_name(v, "View") || d.is_name(v, "All") }
+    let n = d.arr_len(v)
+    for i in 0..n {
+        let x = d.at_raw(v, i)
+        if d.is_name(x, "View") || d.is_name(x, "All") { return true }
+    }
+    n == 0
+}
+priv fn read_config(mut d: Doc) {
+    d.oc.ready = true
+    let root = d.get(d.trailer, "Root")
+    let props = d.get(root, "OCProperties")
+    if !(props is .Dict(_)) { return }
+    let conf = d.get(props, "D")
+    let base = d.get(conf, "BaseState")
+    let all = d.get(props, "OCGs")
+    if d.is_name(base, "OFF") { set_all(mut d, all, true) }
+    let on = d.get(conf, "ON")
+    set_all(mut d, on, false)
+    let off = d.get(conf, "OFF")
+    set_all(mut d, off, true)
+    // Usage dictionaries that apply on their own when viewing.
+    let auto = d.get(conf, "AS")
+    for i in 0..d.arr_len(auto) {
+        let u = d.at(auto, i)
+        let ev = d.get(u, "Event")
+        if !d.is_name(ev, "View") { continue }
+        let cats = d.get(u, "Category")
+        let gs = d.get(u, "OCGs")
+        for j in 0..d.arr_len(gs) {
+            let g = d.at(gs, j)
+            let .Dict(id) = g else { continue }
+            let usage = d.get(g, "Usage")
+            let part = d.get(usage, "View")
+            let state = d.get(part, "ViewState")
+            let viewing = false
+            for c in 0..d.arr_len(cats) {
+                let cat = d.at_raw(cats, c)
+                if d.is_name(cat, "View") { viewing = true }
+            }
+            let hide = viewing && d.is_name(state, "OFF")
+            let show = viewing && d.is_name(state, "ON")
+            if hide { set_hidden(mut d, id, true) } else if show { set_hidden(mut d, id, false) }
+        }
+    }
+    // Groups with another intent do not count.
+    for i in 0..d.arr_len(all) {
+        let g = d.at(all, i)
+        let .Dict(id) = g else { continue }
+        let intent = d.get(g, "Intent")
+        if d.oc.any && !has_intent(mut d, intent) { set_hidden(mut d, id, false) }
+    }
+}
+priv fn set_all(mut d: Doc, gs: Obj, hide: bool) {
+    for i in 0..d.arr_len(gs) { if d.at(gs, i) is .Dict(id) { set_hidden(mut d, id, hide) } }
+}
+priv fn set_hidden(mut d: Doc, id: u32, hide: bool) {
+    if hide {
+        d.oc.hidden.insert(id, true)
+        d.oc.any = true
+    } else {
+        let _ = d.oc.hidden.remove(id)
+    }
+}

@@ -1,0 +1,482 @@
+/// Segments (clause 7): their headers, and what each kind adds to the page or to later segments.
+namespace jbig2
+
+@derive(Copy, Eq)
+priv enum Kind { Symbols, Patterns, Table, Region }
+
+/// A segment later ones may refer to, and its place in the list of its kind.
+@derive(Copy)
+priv struct Segment { number: u32, kind: Kind, at: u64 }
+
+priv struct Decoder {
+    page: Bitmap
+    /// By number.
+    segments: Vec<Segment>
+    dicts: Vec<Dict>
+    patterns: Vec<Patterns>
+    /// The standard tables, once some segment needs them, and then the custom ones.
+    tables: Vec<Huff>
+    regions: Vec<Bitmap>
+    work: Work
+    /// A page or a region has been seen.
+    started: bool
+    ended: bool
+}
+
+@derive(Copy)
+priv struct Header { number: u32, kind: u32, refs: u64, ref_count: u64, ref_size: u64, len: u64, at: u64 }
+
+priv const UNKNOWN: u64 = 0xffff_ffff
+
+@overflow(wrap)
+priv fn be(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    v
+}
+
+/// The segment header at `at` (7.2); `Header.at` is where it ends. Nothing when it does not fit.
+@overflow(wrap)
+priv fn read_header(d: [u8], at: u64) -> Option<Header> {
+    let n = d.len()
+    if at + 11 > n { return .None }
+    let number = be(d, at, 4)
+    let flags = d[at + 4].to_u32()
+    let p = at + 5
+    let count = (d[p] >> 5).to_u64()
+    if count == 7 {
+        count = be(d, p, 4) & 0x1fff_ffff
+        p += 4 + ((count + 8) >> 3)
+    } else {
+        p += 1
+    }
+    let size: u64 = if number <= 256 { 1 } else if number <= 65536 { 2 } else { 4 }
+    let refs = p
+    p += count * size + (if (flags & 0x40) != 0 { 4 } else { 1 })
+    if p + 4 > n { return .None }
+    .Some(Header { number: number.to_u32(), kind: flags & 63, refs, ref_count: count, ref_size: size, len: be(d, p, 4), at: p + 4 })
+}
+
+/// The length of a generic region that does not tell it: up to its end mark and row count (7.2.7).
+@overflow(wrap)
+priv fn unknown_length(d: [u8]) -> u64 {
+    if d.len() < 18 { return d.len() }
+    let mmr = (d[17] & 1) != 0
+    let first: u8 = if mmr { 0 } else { 0xff }
+    let second: u8 = if mmr { 0 } else { 0xac }
+    let i: u64 = 18
+    while i + 1 < d.len() {
+        if d[i] == first && d[i + 1] == second {
+            return if i + 6 < d.len() { i + 6 } else { d.len() }
+        }
+        i += 1
+    }
+    d.len()
+}
+
+/// Reads the segments of an embedded stream, or of a whole file in either organisation.
+@overflow(wrap)
+priv fn read_segments(mut d: Decoder, data: [u8]) {
+    let at: u64 = 0
+    let apart = false
+    let magic: [u8; 8] = b"\x97JB2\x0d\x0a\x1a\x0a"
+    if data.len() > 9 && std.slice.eq(data[..8], magic) {
+        apart = (data[8] & 1) == 0
+        at = if (data[8] & 2) != 0 { 9 } else { 13 }
+    }
+    if !apart {
+        while !d.ended {
+            let .Some(h) = read_header(data, at) else { return }
+            at = read_body(mut d, data, h, h.at)
+        }
+        return
+    }
+    // Random access: every header first, then every segment's data in the same order.
+    let headers: Vec<Header> = []
+    loop {
+        let .Some(h) = read_header(data, at) else { break }
+        headers.push(h)
+        at = h.at
+        if h.kind == 51 { break }
+    }
+    for h in headers {
+        if d.ended { return }
+        at = read_body(mut d, data, h, at)
+    }
+}
+
+/// Handles the segment whose data starts at `at` and tells where it ends.
+@overflow(wrap)
+priv fn read_body(mut d: Decoder, data: [u8], h: Header, at: u64) -> u64 {
+    if at >= data.len() && h.len != 0 { return data.len() }
+    let rest = data[at..]
+    let len = h.len
+    if len == UNKNOWN && h.kind >= 36 && h.kind <= 39 { len = unknown_length(rest) }
+    if len > rest.len() { len = rest.len() }
+    let body = rest[..len]
+    // Each segment pays for its fixed costs, contexts above all.
+    if !spend(mut d.work, 4096 + h.ref_count) {
+        d.ended = true
+        return at + len
+    }
+    if h.kind == 0 { symbol_segment(mut d, data, h, body) }
+    else if h.kind == 4 || h.kind == 6 || h.kind == 7 { text_segment(mut d, data, h, body) }
+    else if h.kind == 16 { pattern_segment(mut d, h, body) }
+    else if h.kind == 20 || h.kind == 22 || h.kind == 23 { halftone_segment(mut d, data, h, body) }
+    else if h.kind == 36 || h.kind == 38 || h.kind == 39 { generic_segment(mut d, h, body) }
+    else if h.kind == 40 || h.kind == 42 || h.kind == 43 { refinement_segment(mut d, data, h, body) }
+    else if h.kind == 48 { page_segment(mut d, body) }
+    else if h.kind == 49 || h.kind == 51 { d.ended = true }
+    else if h.kind == 53 { table_segment(mut d, h, body) }
+    // The rest say nothing about pixels: end of stripe, profiles, colour palettes, extensions.
+    at + len
+}
+
+/// Makes a segment available to later ones. A repeated number replaces the older segment.
+@overflow(wrap)
+priv fn remember(mut d: Decoder, number: u32, kind: Kind, at: u64) {
+    let lo: u64 = 0
+    let hi = d.segments.len()
+    if hi > 0 && d.segments[hi - 1].number < number { lo = hi }
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if d.segments[mid].number < number { lo = mid + 1 } else { hi = mid }
+    }
+    let s = Segment { number, kind, at }
+    if lo < d.segments.len() && d.segments[lo].number == number {
+        d.segments[lo] = s
+        return
+    }
+    let last = d.segments.len()
+    d.segments.push(s)
+    if lo < last {
+        d.segments.copy_within(lo + 1, lo, last - lo)
+        d.segments[lo] = s
+    }
+}
+
+@overflow(wrap)
+priv fn lookup(d: Decoder, number: u64) -> Option<Segment> {
+    let lo: u64 = 0
+    let hi = d.segments.len()
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if d.segments[mid].number.to_u64() < number { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < d.segments.len() && d.segments[lo].number.to_u64() == number { .Some(d.segments[lo]) } else { .None }
+}
+
+/// The segments a header refers to that exist and are of kind `kind`, as places in that kind's list.
+@overflow(wrap)
+priv fn referred(d: Decoder, data: [u8], h: Header, kind: Kind) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..h.ref_count {
+        if lookup(d, be(data, h.refs + i * h.ref_size, h.ref_size)) is .Some(s) {
+            if s.kind == kind { out.push(s.at) }
+        }
+    }
+    out
+}
+
+/// The start of every region segment (7.4.1).
+@derive(Copy)
+priv struct Region { w: u64, h: u64, x: i64, y: i64, op: u32 }
+
+priv fn read_region(b: [u8]) -> Option<Region> {
+    if b.len() < 17 { return .None }
+    let op = (b[16] & 7).to_u32()
+    .Some(Region {
+        w: be(b, 0, 4), h: be(b, 4, 4),
+        x: be(b, 8, 4).to_u32().to_i32().to_i64(), y: be(b, 12, 4).to_u32().to_i32().to_i64(),
+        op: if op > OP_REPLACE { OP_OR } else { op },
+    })
+}
+
+/// Rows of an immediate region that can reach the page: later ones need no decoding.
+@overflow(wrap)
+priv fn visible_rows(d: Decoder, r: Region) -> u64 {
+    let room = d.page.h.to_i64() - r.y
+    if room <= 0 { 0 } else if r.h.to_i64() > room { room.to_u64() } else { r.h }
+}
+
+/// A finished region goes to the page, or is kept for a refinement when its segment is an intermediate one.
+priv fn finish(mut d: Decoder, h: Header, r: Region, move b: Bitmap, kept: bool) {
+    if kept {
+        remember(mut d, h.number, .Region, d.regions.len())
+        d.regions.push(b)
+        return
+    }
+    d.started = true
+    let t = Target { w: d.page.w, h: d.page.h, stride: d.page.stride }
+    let cost = blit(mut d.page.bits, t, r.x, r.y, b.bits, Source { base: 0, stride: b.stride, sx: 0, w: b.w, h: b.h }, r.op)
+    let _ = spend(mut d.work, cost)
+}
+
+/// A zeroed bitmap for a region, paid for.
+priv fn region_bitmap(mut d: Decoder, w: u64, h: u64) -> Option<Bitmap> {
+    if afford(mut d.work, w, h) is .None { return .None }
+    new_bitmap(w, h)
+}
+
+@inline priv fn signed_byte(b: [u8], at: u64) -> i32 { if at < b.len() { b[at].to_i8().to_i32() } else { 0 } }
+
+priv fn page_segment(mut d: Decoder, b: [u8]) {
+    if b.len() < 17 { return }
+    // One page per image: a second one is not part of it.
+    if d.started {
+        d.ended = true
+        return
+    }
+    d.started = true
+    if (b[16] & 4) != 0 {
+        for y in 0..d.page.h { set_span(mut d.page.bits, y * d.page.stride, 0, d.page.w) }
+    }
+}
+
+@overflow(wrap)
+priv fn generic_segment(mut d: Decoder, h: Header, b: [u8]) {
+    let .Some(r) = read_region(b) else { return }
+    if b.len() < 18 { return }
+    let kept = h.kind == 36
+    let end = b.len()
+    if h.len == UNKNOWN && end >= 22 {
+        // The true height follows the data.
+        let rows = be(b, end - 4, 4)
+        if rows < r.h { r.h = rows }
+        end -= 4
+    }
+    let flags = b[17]
+    let rows = if kept { r.h } else { visible_rows(d, r) }
+    let .Some(m) = region_bitmap(mut d, r.w, rows) else { return }
+    if (flags & 1) != 0 {
+        decode_mmr(b[18..end], r.w, rows, mut m.bits)
+    } else {
+        let template = ((flags >> 1) & 3).to_u32()
+        let ext = template == 0 && (flags & 16) != 0
+        let count: u64 = if ext { 24 } else if template == 0 { 8 } else { 2 }
+        let at: [i32; 24] = [0; 24]
+        for i in 0..count { at[i] = signed_byte(b, 18 + i) }
+        let from = if 18 + count < end { 18 + count } else { end }
+        let body = b[from..end]
+        let cx = std.Vec.zeroed_u8(generic_contexts(template))
+        let mq = mq_new(body)
+        let empty: [u64; 1] = [0]
+        let g = Generic { w: r.w, h: rows, template, ext, typical: (flags & 8) != 0, at }
+        decode_generic(body, mut mq, mut cx, g, mut m.bits, empty[..0])
+    }
+    finish(mut d, h, r, move m, kept)
+}
+
+@overflow(wrap)
+priv fn refinement_segment(mut d: Decoder, data: [u8], h: Header, b: [u8]) {
+    let .Some(r) = read_region(b) else { return }
+    if b.len() < 18 { return }
+    let kept = h.kind == 40
+    let flags = b[17]
+    let template = (flags & 1).to_u32()
+    let at: [i32; 4] = [-1; 4]
+    let from: u64 = 18
+    if template == 0 {
+        for i in 0..4 { at[i] = signed_byte(b, 18 + i) }
+        from = if b.len() < 22 { b.len() } else { 22 }
+    }
+    let rows = if kept { r.h } else { visible_rows(d, r) }
+    let .Some(m) = region_bitmap(mut d, r.w, rows) else { return }
+    let body = b[from..]
+    let cx = std.Vec.zeroed_u8(REFINE_CONTEXTS)
+    let mq = mq_new(body)
+    let g = Refine { w: r.w, h: rows, template, typical: (flags & 2) != 0, at }
+    let refs = referred(d, data, h, .Region)
+    if refs.len() > 0 {
+        let v: view Bitmap = d.regions[refs[refs.len() - 1]]
+        decode_refine(body, mut mq, mut cx, g, Reference { bits: v.bits, base: 0, stride: v.stride, h: v.h }, mut m.bits)
+    } else {
+        // With nothing to refer to, it refines what the page holds in its place.
+        let .Some(v) = region_bitmap(mut d, r.w, rows) else { return }
+        let page = Source { base: 0, stride: d.page.stride, sx: 0, w: d.page.w, h: d.page.h }
+        blit(mut v.bits, Target { w: v.w, h: v.h, stride: v.stride }, -r.x, -r.y, d.page.bits, page, OP_OR)
+        decode_refine(body, mut mq, mut cx, g, Reference { bits: v.bits, base: 0, stride: v.stride, h: v.h }, mut m.bits)
+    }
+    finish(mut d, h, r, move m, kept)
+}
+
+priv fn pattern_segment(mut d: Decoder, h: Header, b: [u8]) {
+    let .Some(p) = decode_patterns(mut d.work, b) else { return }
+    remember(mut d, h.number, .Patterns, d.patterns.len())
+    d.patterns.push(p)
+}
+
+@overflow(wrap)
+priv fn halftone_segment(mut d: Decoder, data: [u8], h: Header, b: [u8]) {
+    let .Some(r) = read_region(b) else { return }
+    if b.len() < 38 { return }
+    let refs = referred(d, data, h, .Patterns)
+    if refs.len() == 0 { return }
+    let flags = b[17]
+    let op = ((flags >> 4) & 7).to_u32()
+    let t = Halftone {
+        w: r.w, h: r.h, mmr: (flags & 1) != 0, template: ((flags >> 1) & 3).to_u32(), skip: (flags & 8) != 0,
+        op: if op > OP_REPLACE { OP_OR } else { op },
+        gw: be(b, 18, 4), gh: be(b, 22, 4),
+        x: be(b, 26, 4).to_u32().to_i32().to_i64(), y: be(b, 30, 4).to_u32().to_i32().to_i64(),
+        rx: be(b, 34, 2).to_i64(), ry: be(b, 36, 2).to_i64(),
+    }
+    let .Some(m) = region_bitmap(mut d, r.w, r.h) else { return }
+    if (flags & 128) != 0 {
+        for y in 0..m.h { set_span(mut m.bits, y * m.stride, 0, m.w) }
+    }
+    decode_halftone(mut d.work, b[38..], t, d.patterns[refs[0]], mut m.bits)
+    finish(mut d, h, r, move m, h.kind == 20)
+}
+
+priv fn table_segment(mut d: Decoder, h: Header, b: [u8]) {
+    let .Some(t) = read_table(b) else { return }
+    need_tables(mut d)
+    remember(mut d, h.number, .Table, d.tables.len())
+    d.tables.push(t)
+}
+
+priv fn need_tables(mut d: Decoder) {
+    if d.tables.len() == 0 { d.tables = standard_tables() }
+}
+
+/// Picks the table a flag field asks for: one of the `choices` standard ones from place `standard` on, or with the
+/// field's highest value (`custom`) the next custom table referred to.
+priv fn pick(field: u64, custom: u64, standard: u64, choices: u64, refs: [u64], mut used: u64) -> Option<u64> {
+    if field < choices { return .Some(standard + field) }
+    if field != custom || used >= refs.len() { return .None }
+    used += 1
+    .Some(refs[used - 1])
+}
+
+/// The symbols of every dictionary a segment refers to, in order.
+priv fn imported(mut d: Decoder, dicts: [u64]) -> Option<Vec<Glyph>> {
+    let out: Vec<Glyph> = []
+    for i in dicts {
+        if !spend(mut d.work, d.dicts[i].glyphs.len() * 32) || out.len() + d.dicts[i].glyphs.len() > MAX_SYMBOLS { return .None }
+        out.append_copy(d.dicts[i].glyphs)
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn symbol_segment(mut d: Decoder, data: [u8], h: Header, b: [u8]) {
+    if b.len() < 10 { return }
+    let flags = be(b, 0, 2)
+    let huff = (flags & 1) != 0
+    let aggregate = (flags & 2) != 0
+    let template = ((flags >> 10) & 3).to_u32()
+    let rtemplate = ((flags >> 12) & 1).to_u32()
+    let p: u64 = 2
+    let at: [i32; 24] = [0; 24]
+    if !huff {
+        let count: u64 = if template == 0 { 8 } else { 2 }
+        for i in 0..count { at[i] = signed_byte(b, p + i) }
+        p += count
+    }
+    let rat: [i32; 4] = [-1; 4]
+    if aggregate && rtemplate == 0 {
+        for i in 0..4 { rat[i] = signed_byte(b, p + i) }
+        p += 4
+    }
+    // The count of exported symbols comes first; the export flags say the same.
+    let count = be(b, p + 4, 4)
+    p += 8
+    if p > b.len() { return }
+    let refs = referred(d, data, h, .Symbols)
+    let .Some(glyphs) = imported(mut d, refs) else { return }
+    if count > MAX_SYMBOLS - glyphs.len() || !spend(mut d.work, count >> 2) { return }
+    let dh: u64 = 3
+    let dw: u64 = 1
+    let bmsize: u64 = 0
+    let agginst: u64 = 0
+    if huff || aggregate { need_tables(mut d) }
+    if huff {
+        let custom = referred(d, data, h, .Table)
+        let used: u64 = 0
+        let .Some(a) = pick((flags >> 2) & 3, 3, 3, 2, custom, mut used) else { return }
+        let .Some(w) = pick((flags >> 4) & 3, 3, 1, 2, custom, mut used) else { return }
+        let .Some(s) = pick((flags >> 6) & 1, 1, 0, 1, custom, mut used) else { return }
+        let .Some(n) = pick((flags >> 7) & 1, 1, 0, 1, custom, mut used) else { return }
+        dh = a
+        dw = w
+        bmsize = s
+        agginst = n
+    }
+    let s = Symbols { huff, aggregate, new_count: count, dh, dw, bmsize, agginst, template, at, rtemplate, rat }
+    let generic: Vec<u8> = []
+    let refine: Vec<u8> = []
+    if (flags & 0x100) != 0 && refs.len() > 0 {
+        let from = refs[refs.len() - 1]
+        generic = d.dicts[from].generic.clone()
+        refine = d.dicts[from].refine.clone()
+    }
+    if !huff && generic.len() != generic_contexts(template) { generic = std.Vec.zeroed_u8(generic_contexts(template)) }
+    if aggregate && refine.len() != REFINE_CONTEXTS { refine = std.Vec.zeroed_u8(REFINE_CONTEXTS) }
+    let me = d.dicts.len()
+    let retain = (flags & 0x200) != 0 && spend(mut d.work, (generic.len() + refine.len()) * 4)
+    let made = decode_symbols(mut d.work, b[p..], s, move glyphs, d.dicts, me, d.tables, move generic, move refine, retain)
+    remember(mut d, h.number, .Symbols, me)
+    d.dicts.push(made)
+}
+
+@overflow(wrap)
+priv fn text_segment(mut d: Decoder, data: [u8], h: Header, b: [u8]) {
+    let .Some(r) = read_region(b) else { return }
+    if b.len() < 23 { return }
+    let flags = be(b, 17, 2)
+    let huff = (flags & 1) != 0
+    let refine = (flags & 2) != 0
+    let template = ((flags >> 15) & 1).to_u32()
+    let p: u64 = 19
+    let tables = TextTables {}
+    let glyphs_from = referred(d, data, h, .Symbols)
+    if huff {
+        need_tables(mut d)
+        let f = be(b, p, 2)
+        p += 2
+        let custom = referred(d, data, h, .Table)
+        let used: u64 = 0
+        let .Some(fs) = pick(f & 3, 3, 5, 2, custom, mut used) else { return }
+        let .Some(ds) = pick((f >> 2) & 3, 3, 7, 3, custom, mut used) else { return }
+        let .Some(dt) = pick((f >> 4) & 3, 3, 10, 3, custom, mut used) else { return }
+        let .Some(rdw) = pick((f >> 6) & 3, 3, 13, 2, custom, mut used) else { return }
+        let .Some(rdh) = pick((f >> 8) & 3, 3, 13, 2, custom, mut used) else { return }
+        let .Some(rdx) = pick((f >> 10) & 3, 3, 13, 2, custom, mut used) else { return }
+        let .Some(rdy) = pick((f >> 12) & 3, 3, 13, 2, custom, mut used) else { return }
+        let .Some(rsize) = pick((f >> 14) & 1, 1, 0, 1, custom, mut used) else { return }
+        tables = TextTables { fs, ds, dt, rdw, rdh, rdx, rdy, rsize }
+    }
+    let at: [i32; 4] = [-1; 4]
+    if refine && template == 0 {
+        for i in 0..4 { at[i] = signed_byte(b, p + i) }
+        p += 4
+    }
+    let count = be(b, p, 4)
+    p += 4
+    if p > b.len() { return }
+    let .Some(glyphs) = imported(mut d, glyphs_from) else { return }
+    let c = Coded { data: b[p..], mq: mq_new(b[p..]), bits: Bits { data: b[p..], pos: 0 } }
+    let ids = if huff { read_symbol_codes(mut c.bits, glyphs.len()) } else { Option.Some(new_huff([])) }
+    let .Some(codes) = ids else { return }
+    if huff { c.mq.over = 0 }
+    let code_len = code_bits(glyphs.len())
+    let cx = Contexts {
+        ints: std.Vec.zeroed_u8(if huff { 0 } else { INT_CONTEXTS }),
+        ids: std.Vec.zeroed_u8(if huff { 0 } else { 1u64 << code_len }),
+        refine: std.Vec.zeroed_u8(if refine { REFINE_CONTEXTS } else { 0 }),
+    }
+    let .Some(m) = region_bitmap(mut d, r.w, r.h) else { return }
+    if (flags & 0x200) != 0 {
+        for y in 0..m.h { set_span(mut m.bits, y * m.stride, 0, m.w) }
+    }
+    let offset = ((flags >> 10) & 31).to_i64()
+    let t = Text {
+        w: r.w, h: r.h, count, huff, refine, log_strips: (flags >> 2) & 3, code_len,
+        transposed: (flags & 0x40) != 0, corner: ((flags >> 4) & 3).to_u32(),
+        ds_offset: if offset > 15 { offset - 32 } else { offset }, op: ((flags >> 7) & 3).to_u32(), template, at, tables,
+    }
+    let none: [u64; 1] = [0]
+    decode_text(mut d.work, mut c, mut cx, t, glyphs, d.dicts, none, d.dicts.len(), d.tables, codes, mut m.bits)
+    finish(mut d, h, r, move m, h.kind == 4)
+}

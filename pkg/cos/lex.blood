@@ -1,0 +1,279 @@
+/// Bytes to tokens. Every function takes a position and answers a new one, never past the end, so a caller can
+/// start anywhere in a damaged file.
+namespace cos
+
+/// 1 white space, 2 delimiter, 4 digit, 8 the other bytes a number can start with.
+priv fn class_table() -> [u8; 256] {
+    let t = [0u8; 256]
+    let ws: [u8; 6] = [0, 9, 10, 12, 13, 32]
+    for c in ws { t[c.to_u64()] = 1 }
+    let delims: [u8; 10] = ['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']
+    for c in delims { t[c.to_u64()] = 2 }
+    let i: u64 = 48
+    while i < 58 {
+        t[i] = 4
+        i += 1
+    }
+    let signs: [u8; 3] = ['+', '-', '.']
+    for c in signs { t[c.to_u64()] = 8 }
+    t
+}
+priv const CLASS: [u8; 256] = class_table()
+
+@inline priv fn class_of(c: u8) -> u8 { CLASS[c.to_u64()] }
+@inline priv fn is_ws(c: u8) -> bool { CLASS[c.to_u64()] == 1 }
+@inline priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// Part of a name or keyword?
+@inline priv fn is_regular(c: u8) -> bool { (CLASS[c.to_u64()] & 3) == 0 }
+
+/// The first byte of the next token at or after `at`: skips white space and comments.
+@inline @overflow(wrap)
+priv fn skip_ws(s: [u8], at: u64) -> u64 {
+    if at < s.len() && (CLASS[s[at].to_u64()] & 1) == 0 && s[at] != '%' { return at }
+    skip_ws_slow(s, at)
+}
+@overflow(wrap)
+priv fn skip_ws_slow(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = s[at]
+        if is_ws(c) {
+            at += 1
+        } else if c == '%' {
+            at = std.bytes.find_byte2(s, at, s.len(), '\n', '\r')
+        } else {
+            return at
+        }
+    }
+    s.len()
+}
+
+/// Is `word` at `at`?
+@inline priv fn has_word(s: [u8], at: u64, word: [u8]) -> bool {
+    at <= s.len() && word.len() <= s.len() - at && std.bytes.eq(s[at..at + word.len()], word)
+}
+
+/// The end of the run of regular characters that starts at `at`.
+@inline @overflow(wrap)
+priv fn word_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_regular(s[at]) { at += 1 }
+    at
+}
+
+/// An unsigned decimal at exactly `at`, with its end; the end is `at` when there is none. Saturates.
+@inline @overflow(wrap)
+priv fn read_uint(s: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    let v: u64 = 0
+    while at < s.len() {
+        let c = s[at] - '0'
+        if c > 9 { break }
+        v = if v > 1_000_000_000_000_000_000 { 1_000_000_000_000_000_001 } else { v * 10 + c.to_u64() }
+        at += 1
+    }
+    (v, at)
+}
+
+/// The number at `at` in the lenient dialect readers accept: repeated signs, a sign in the middle (ignored), a second
+/// point (ends it), exponents. Never answers the same position.
+@overflow(wrap)
+priv fn read_number(s: [u8], from: u64) -> (Obj, u64) {
+    let at = from
+    let n = s.len()
+    let neg = false
+    while at < n && (s[at] == '-' || s[at] == '+') {
+        if s[at] == '-' { neg = true }
+        at += 1
+    }
+    let v: u64 = 0
+    // Digits past what a u64 holds only scale the value.
+    let scale: i64 = 0
+    let real = false
+    let digits = false
+    while at < n {
+        let c = s[at]
+        let x = c - '0'
+        if x <= 9 {
+            digits = true
+            if v < 922_337_203_685_477_580 {
+                v = v * 10 + x.to_u64()
+                if real { scale -= 1 }
+            } else if !real {
+                scale += 1
+            }
+        } else if c == '.' {
+            if real { break }
+            real = true
+        } else if c == '-' {
+            // "12-34" reads as 1234, as Acrobat does.
+            if !digits { break }
+        } else {
+            break
+        }
+        at += 1
+    }
+    let exp = false
+    if digits && at < n && (s[at] == 'e' || s[at] == 'E') {
+        let p = at + 1
+        let eneg = false
+        if p < n && (s[p] == '-' || s[p] == '+') {
+            eneg = s[p] == '-'
+            p += 1
+        }
+        let (e, end) = read_uint(s, p)
+        if end > p {
+            let e2 = if e > 400 { 400i64 } else { e.to_i64() }
+            scale += if eneg { - e2 } else { e2 }
+            exp = true
+            at = end
+        }
+    }
+    if at == from { at += 1 }
+    if real || exp || scale != 0 {
+        let f = scaled(v.to_f64(), scale)
+        return (.Real(if neg { 0.0 - f } else { f }), at)
+    }
+    let i = v.to_i64()
+    (.Int(if neg { 0 - i } else { i }), at)
+}
+
+priv const POW10: [f64; 23] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0,
+    100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+    100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0,
+    1000000000000000000000.0, 10000000000000000000000.0,
+]
+@overflow(wrap)
+priv fn scaled(v: f64, scale: i64) -> f64 {
+    if scale == 0 || v == 0.0 { return v }
+    let r = v
+    let left = if scale < 0 { 0 - scale } else { scale }
+    if left > 700 { left = 700 }
+    while left > 0 {
+        let step = if left > 22 { 22i64 } else { left }
+        let p = POW10[step.to_u64()]
+        r = if scale < 0 { r / p } else { r * p }
+        left -= step
+    }
+    // An infinity would poison every matrix it reaches.
+    if r > 1.0e300 { 1.0e300 } else { r }
+}
+
+@inline @overflow(wrap)
+priv fn hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 255 }
+}
+
+/// The text a name's bytes (after the slash) stand for: `#41` escapes undone, and Latin-1 when they are not UTF-8,
+/// so different names stay different. Use it for the names of a content stream before asking the document for them.
+pub fn name_text(raw: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '#' && i + 2 < raw.len() {
+            let h = hex_val(raw[i + 1])
+            let l = hex_val(raw[i + 2])
+            if h < 16 && l < 16 {
+                out.push((h << 4) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.bytes.to_str(out) catch { std.Malformed { .. } => latin1(out) }
+}
+priv fn latin1(raw: [u8]) -> str {
+    let s = ""
+    for c in raw { s.push_scalar(c.to_u32()) }
+    s
+}
+
+/// The end of the literal string whose opening parenthesis is at `at`, decoded onto `out`.
+@overflow(wrap)
+priv fn read_literal(s: [u8], from: u64, mut out: Vec<u8>) -> u64 {
+    let at = from + 1
+    let depth: u64 = 1
+    let n = s.len()
+    while at < n {
+        // Copy the plain run in one go.
+        let run = at
+        while at < n && s[at] != '(' && s[at] != ')' && s[at] != '\\' && s[at] != '\r' { at += 1 }
+        if at > run { out.push_bytes(s[run..at]) }
+        if at >= n { break }
+        let c = s[at]
+        at += 1
+        if c == '(' {
+            depth += 1
+            out.push(c)
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return at }
+            out.push(c)
+        } else if c == '\r' {
+            // An end of line reads as \n whatever it was.
+            if at < n && s[at] == '\n' { at += 1 }
+            out.push('\n')
+        } else {
+            if at >= n { break }
+            let e = s[at]
+            at += 1
+            match e {
+                'n' => out.push('\n')
+                'r' => out.push('\r')
+                't' => out.push('\t')
+                'b' => out.push(8)
+                'f' => out.push(12)
+                '\n' => {}
+                '\r' => { if at < n && s[at] == '\n' { at += 1 } }
+                _ => {
+                    if e >= '0' && e <= '7' {
+                        let v = (e - '0').to_u32()
+                        let k: u64 = 0
+                        while k < 2 && at < n && s[at] >= '0' && s[at] <= '7' {
+                            v = v * 8 + (s[at] - '0').to_u32()
+                            at += 1
+                            k += 1
+                        }
+                        out.push(v.to_u8())
+                    } else {
+                        out.push(e)
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// The end of the hexadecimal string whose `<` is at `at`, decoded onto `out`.
+@overflow(wrap)
+priv fn read_hex(s: [u8], from: u64, mut out: Vec<u8>) -> u64 {
+    let at = from + 1
+    let have = false
+    let hi: u8 = 0
+    while at < s.len() {
+        let c = s[at]
+        at += 1
+        if c == '>' {
+            if have { out.push(hi << 4) }
+            return at
+        }
+        let v = hex_val(c)
+        if v > 15 { continue }
+        if have {
+            out.push((hi << 4) | v)
+            have = false
+        } else {
+            hi = v
+            have = true
+        }
+    }
+    if have { out.push(hi << 4) }
+    at
+}

@@ -1,0 +1,261 @@
+/// The two ciphers of PDF encryption: AES in CBC mode and RC4. Speed matters, side channels do not: the key of a file
+/// opened with the empty password is no secret.
+namespace cos
+
+@overflow(wrap) priv fn xtime(a: u8) -> u8 { (a << 1) ^ (if a >= 128 { 0x1bu8 } else { 0 }) }
+@overflow(wrap)
+priv fn gmul(x: u8, y: u8) -> u8 {
+    let r: u8 = 0
+    let a = x
+    let b = y
+    while b != 0 {
+        if (b & 1) != 0 { r = r ^ a }
+        a = xtime(a)
+        b = b >> 1
+    }
+    r
+}
+@overflow(wrap)
+priv fn build_sbox() -> [u8; 256] {
+    let t = [0u8; 256]
+    let p: u8 = 1
+    let q: u8 = 1
+    loop {
+        // p runs over the powers of 3 and q over those of its inverse.
+        p = p ^ xtime(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q >= 128 { q = q ^ 9 }
+        let x = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4)
+        t[p.to_u64()] = x ^ 0x63
+        if p == 1 { break }
+    }
+    t[0] = 0x63
+    t
+}
+priv const SBOX: [u8; 256] = build_sbox()
+priv fn build_inv() -> [u8; 256] {
+    let t = [0u8; 256]
+    let i: u64 = 0
+    while i < 256 {
+        t[SBOX[i].to_u64()] = i.to_u8()
+        i += 1
+    }
+    t
+}
+priv const INV: [u8; 256] = build_inv()
+/// SubBytes and MixColumns of one byte in row 0, little endian; the other rows are rotations.
+@overflow(wrap)
+priv fn build_te() -> [u32; 256] {
+    let t = [0u32; 256]
+    let i: u64 = 0
+    while i < 256 {
+        let s = SBOX[i]
+        let s2 = xtime(s)
+        t[i] = s2.to_u32() | (s.to_u32() << 8) | (s.to_u32() << 16) | ((s2 ^ s).to_u32() << 24)
+        i += 1
+    }
+    t
+}
+priv const TE: [u32; 256] = build_te()
+@overflow(wrap)
+priv fn build_td() -> [u32; 256] {
+    let t = [0u32; 256]
+    let i: u64 = 0
+    while i < 256 {
+        let s = INV[i]
+        t[i] = gmul(s, 14).to_u32() | (gmul(s, 9).to_u32() << 8) | (gmul(s, 13).to_u32() << 16) | (gmul(s, 11).to_u32() << 24)
+        i += 1
+    }
+    t
+}
+priv const TD: [u32; 256] = build_td()
+
+/// Round keys, little-endian columns.
+@derive(Copy) priv struct AesKey { rk: [u32; 60], rounds: u64 }
+
+@inline @overflow(wrap)
+priv fn sub_word(w: u32) -> u32 {
+    SBOX[(w & 255).to_u64()].to_u32() | (SBOX[((w >> 8) & 255).to_u64()].to_u32() << 8)
+        | (SBOX[((w >> 16) & 255).to_u64()].to_u32() << 16) | (SBOX[(w >> 24).to_u64()].to_u32() << 24)
+}
+/// `key` is 16 or 32 bytes.
+@overflow(wrap)
+priv fn aes_encrypt_key(key: [u8]) -> AesKey {
+    let nk = key.len() / 4
+    let k = AesKey { rk: [0u32; 60], rounds: nk + 6 }
+    for i in 0..nk { k.rk[i] = std.bytes.load_u32_le(key, i * 4) }
+    let rcon: u8 = 1
+    let i = nk
+    while i < 4 * (k.rounds + 1) {
+        let t = k.rk[i - 1]
+        if i % nk == 0 {
+            t = sub_word(t.rotate_right(8)) ^ rcon.to_u32()
+            rcon = xtime(rcon)
+        } else if nk == 8 && i % 8 == 4 {
+            t = sub_word(t)
+        }
+        k.rk[i] = k.rk[i - nk] ^ t
+        i += 1
+    }
+    k
+}
+@inline @overflow(wrap)
+priv fn inv_mix(w: u32) -> u32 {
+    TD[SBOX[(w & 255).to_u64()].to_u64()] ^ TD[SBOX[((w >> 8) & 255).to_u64()].to_u64()].rotate_left(8)
+        ^ TD[SBOX[((w >> 16) & 255).to_u64()].to_u64()].rotate_left(16) ^ TD[SBOX[(w >> 24).to_u64()].to_u64()].rotate_left(24)
+}
+/// The keys of the equivalent inverse cipher.
+priv fn aes_decrypt_key(key: [u8]) -> AesKey {
+    let e = aes_encrypt_key(key)
+    let d = AesKey { rk: [0u32; 60], rounds: e.rounds }
+    for r in 0..e.rounds + 1 {
+        for c in 0..4 {
+            let w = e.rk[(e.rounds - r) * 4 + c]
+            d.rk[r * 4 + c] = if r == 0 || r == e.rounds { w } else { inv_mix(w) }
+        }
+    }
+    d
+}
+
+@inline @overflow(wrap)
+priv fn td_col(a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+    TD[(a & 255).to_u64()] ^ TD[((b >> 8) & 255).to_u64()].rotate_left(8) ^ TD[((c >> 16) & 255).to_u64()].rotate_left(16)
+        ^ TD[(d >> 24).to_u64()].rotate_left(24) ^ k
+}
+@inline @overflow(wrap)
+priv fn inv_col(a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+    (INV[(a & 255).to_u64()].to_u32() | (INV[((b >> 8) & 255).to_u64()].to_u32() << 8)
+        | (INV[((c >> 16) & 255).to_u64()].to_u32() << 16) | (INV[(d >> 24).to_u64()].to_u32() << 24)) ^ k
+}
+@inline @overflow(wrap)
+priv fn te_col(a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+    TE[(a & 255).to_u64()] ^ TE[((b >> 8) & 255).to_u64()].rotate_left(8) ^ TE[((c >> 16) & 255).to_u64()].rotate_left(16)
+        ^ TE[(d >> 24).to_u64()].rotate_left(24) ^ k
+}
+@inline @overflow(wrap)
+priv fn sub_col(a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+    (SBOX[(a & 255).to_u64()].to_u32() | (SBOX[((b >> 8) & 255).to_u64()].to_u32() << 8)
+        | (SBOX[((c >> 16) & 255).to_u64()].to_u32() << 16) | (SBOX[(d >> 24).to_u64()].to_u32() << 24)) ^ k
+}
+
+/// CBC decryption of the whole blocks of `src` onto `out`, without touching the padding.
+@overflow(wrap)
+priv fn cbc_decrypt(k: AesKey, iv: [u8], src: [u8], mut out: Vec<u8>) {
+    let n = src.len() / 16 * 16
+    let p0 = std.bytes.load_u32_le(iv, 0)
+    let p1 = std.bytes.load_u32_le(iv, 4)
+    let p2 = std.bytes.load_u32_le(iv, 8)
+    let p3 = std.bytes.load_u32_le(iv, 12)
+    let _ = out.write_zeroed_u8(n) { dst =>
+        let at: u64 = 0
+        while at < n {
+            let c0 = std.bytes.load_u32_le(src, at)
+            let c1 = std.bytes.load_u32_le(src, at + 4)
+            let c2 = std.bytes.load_u32_le(src, at + 8)
+            let c3 = std.bytes.load_u32_le(src, at + 12)
+            let a = c0 ^ k.rk[0]
+            let b = c1 ^ k.rk[1]
+            let c = c2 ^ k.rk[2]
+            let d = c3 ^ k.rk[3]
+            let r: u64 = 4
+            while r < k.rounds * 4 {
+                let a2 = td_col(a, d, c, b, k.rk[r])
+                let b2 = td_col(b, a, d, c, k.rk[r + 1])
+                let c22 = td_col(c, b, a, d, k.rk[r + 2])
+                d = td_col(d, c, b, a, k.rk[r + 3])
+                a = a2
+                b = b2
+                c = c22
+                r += 4
+            }
+            put_word(mut dst, at, inv_col(a, d, c, b, k.rk[r]) ^ p0)
+            put_word(mut dst, at + 4, inv_col(b, a, d, c, k.rk[r + 1]) ^ p1)
+            put_word(mut dst, at + 8, inv_col(c, b, a, d, k.rk[r + 2]) ^ p2)
+            put_word(mut dst, at + 12, inv_col(d, c, b, a, k.rk[r + 3]) ^ p3)
+            p0 = c0
+            p1 = c1
+            p2 = c2
+            p3 = c3
+            at += 16
+        }
+        n
+    }
+}
+@inline @overflow(wrap)
+priv fn put_word(mut dst: [u8], at: u64, w: u32) {
+    dst[at] = w.to_u8()
+    dst[at + 1] = (w >> 8).to_u8()
+    dst[at + 2] = (w >> 16).to_u8()
+    dst[at + 3] = (w >> 24).to_u8()
+}
+
+/// CBC encryption of the whole blocks of `buf` in place (the hash of revision 6 needs it).
+@overflow(wrap)
+priv fn cbc_encrypt(k: AesKey, iv: [u8], mut buf: Vec<u8>) {
+    let a = std.bytes.load_u32_le(iv, 0)
+    let b = std.bytes.load_u32_le(iv, 4)
+    let c = std.bytes.load_u32_le(iv, 8)
+    let d = std.bytes.load_u32_le(iv, 12)
+    let at: u64 = 0
+    while at + 16 <= buf.len() {
+        a = a ^ std.bytes.load_u32_le(buf, at) ^ k.rk[0]
+        b = b ^ std.bytes.load_u32_le(buf, at + 4) ^ k.rk[1]
+        c = c ^ std.bytes.load_u32_le(buf, at + 8) ^ k.rk[2]
+        d = d ^ std.bytes.load_u32_le(buf, at + 12) ^ k.rk[3]
+        let r: u64 = 4
+        while r < k.rounds * 4 {
+            let a2 = te_col(a, b, c, d, k.rk[r])
+            let b2 = te_col(b, c, d, a, k.rk[r + 1])
+            let c2 = te_col(c, d, a, b, k.rk[r + 2])
+            d = te_col(d, a, b, c, k.rk[r + 3])
+            a = a2
+            b = b2
+            c = c2
+            r += 4
+        }
+        let a3 = sub_col(a, b, c, d, k.rk[r])
+        let b3 = sub_col(b, c, d, a, k.rk[r + 1])
+        let c3 = sub_col(c, d, a, b, k.rk[r + 2])
+        d = sub_col(d, a, b, c, k.rk[r + 3])
+        a = a3
+        b = b3
+        c = c3
+        buf.put_u32_le(at, a)
+        buf.put_u32_le(at + 4, b)
+        buf.put_u32_le(at + 8, c)
+        buf.put_u32_le(at + 12, d)
+        at += 16
+    }
+}
+
+/// `src` deciphered (or ciphered: it is the same) onto `out`.
+@overflow(wrap)
+priv fn rc4(key: [u8], src: [u8], mut out: Vec<u8>) {
+    if key.len() == 0 { return }
+    let s = [0u32; 256]
+    for i in 0..256 { s[i] = i.to_u32() }
+    let j: u32 = 0
+    for i in 0..256 {
+        let t = s[i]
+        j = (j + t + key[i % key.len()].to_u32()) & 255
+        s[i] = s[j.to_u64()]
+        s[j.to_u64()] = t
+    }
+    let x: u32 = 0
+    let y: u32 = 0
+    out.reserve(src.len())
+    let _ = out.write_zeroed_u8(src.len()) { dst =>
+        for i in 0..src.len() {
+            x = (x + 1) & 255
+            let a = s[x.to_u64()]
+            y = (y + a) & 255
+            let b = s[y.to_u64()]
+            s[x.to_u64()] = b
+            s[y.to_u64()] = a
+            dst[i] = src[i] ^ s[((a + b) & 255).to_u64()].to_u8()
+        }
+        src.len()
+    }
+}

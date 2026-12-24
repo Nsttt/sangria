@@ -1,0 +1,97 @@
+/// Pattern dictionaries (6.7) and halftone regions (6.6).
+namespace jbig2
+
+/// `count` patterns of `w` x `h` pixels side by side in one bitmap.
+priv struct Patterns { w: u64, h: u64, count: u64, stride: u64, bits: Vec<u64> }
+
+@overflow(wrap)
+priv fn decode_patterns(mut k: Work, data: [u8]) -> Option<Patterns> {
+    if data.len() < 7 { return .None }
+    let flags = data[0]
+    let w = data[1].to_u64()
+    let h = data[2].to_u64()
+    let count = std.bytes.load_u32_be(data, 3).to_u64() + 1
+    if w == 0 || h == 0 { return .None }
+    let wide = w * count
+    let .Some(n) = afford(mut k, wide, h) else { return .None }
+    let bits: Vec<u64> = Vec.filled(n, 0)
+    let body = data[7..]
+    if (flags & 1) != 0 {
+        decode_mmr(body, wide, h, mut bits)
+    } else {
+        let template = ((flags >> 1) & 3).to_u32()
+        let cx = std.Vec.zeroed_u8(generic_contexts(template))
+        let mq = mq_new(body)
+        let empty: [u64; 1] = [0]
+        decode_generic(body, mut mq, mut cx, Generic { w: wide, h, template, at: four_at(0 - w.to_i32(), 0) }, mut bits, empty[..0])
+    }
+    .Some(Patterns { w, h, count, stride: words_for(wide), bits })
+}
+
+priv struct Halftone {
+    w: u64
+    h: u64
+    mmr: bool
+    template: u32
+    skip: bool
+    op: u32
+    gw: u64
+    gh: u64
+    x: i64
+    y: i64
+    rx: i64
+    ry: i64
+}
+
+/// Decodes a halftone region over what `out` already holds.
+@overflow(wrap)
+priv fn decode_halftone(mut k: Work, data: [u8], t: Halftone, p: Patterns, mut out: [u64]) {
+    let planes = code_bits(p.count)
+    let .Some(n) = area_words(t.gw, t.gh) else { return }
+    if n == 0 || !spend(mut k, n * 64 * (planes + 1)) { return }
+    let stride = words_for(t.gw)
+    let pw = p.w.to_i64()
+    let ph = p.h.to_i64()
+    let skip: Vec<u64> = []
+    if t.skip {
+        grow_zero(mut skip, n)
+        for m in 0..t.gh {
+            for i in 0..t.gw {
+                let x = (t.x + m.to_i64() * t.ry + i.to_i64() * t.rx) >> 8
+                let y = (t.y + m.to_i64() * t.rx - i.to_i64() * t.ry) >> 8
+                if x + pw <= 0 || x >= t.w.to_i64() || y + ph <= 0 || y >= t.h.to_i64() {
+                    skip[m * stride + (i >> 6)] |= 0x8000_0000_0000_0000u64 >> (i & 63)
+                }
+            }
+        }
+    }
+    // The grey values' bit planes, highest first; each is coded as its difference from the one above.
+    let grid: Vec<u64> = Vec.filled(n * (planes + 1), 0)
+    let cx = std.Vec.zeroed_u8(if t.mmr { 0 } else { generic_contexts(t.template) })
+    let mq = mq_new(data)
+    let at: u64 = 0
+    let shape = Generic { w: t.gw, h: t.gh, template: t.template, at: four_at(if t.template <= 1 { 3 } else { 2 }, -1) }
+    for j in 0..planes {
+        let base = (j + 1) * n
+        if t.mmr { at += decode_mmr(data[at..], t.gw, t.gh, mut grid.slice_mut(base, base + n)) }
+        else { decode_generic(data, mut mq, mut cx, shape, mut grid.slice_mut(base, base + n), skip) }
+        for i in 0..n { grid[base + i] ^= grid[base + i - n] }
+    }
+    let target = Target { w: t.w, h: t.h, stride: words_for(t.w) }
+    for m in 0..t.gh {
+        for i in 0..t.gw {
+            let x = (t.x + m.to_i64() * t.ry + i.to_i64() * t.rx) >> 8
+            let y = (t.y + m.to_i64() * t.rx - i.to_i64() * t.ry) >> 8
+            if x + pw <= 0 || x >= t.w.to_i64() || y + ph <= 0 || y >= t.h.to_i64() { continue }
+            let v: u64 = 0
+            let word = n + m * stride + (i >> 6)
+            for _ in 0..planes {
+                v = (v << 1) | ((grid[word] >> (63 - (i & 63))) & 1)
+                word += n
+            }
+            if v >= p.count { v = p.count - 1 }
+            let cost = blit(mut out, target, x, y, p.bits, Source { base: 0, stride: p.stride, sx: v * p.w, w: p.w, h: p.h }, t.op)
+            if !spend(mut k, cost + 8) { return }
+        }
+    }
+}

@@ -1,0 +1,325 @@
+/// From an object number to an object.
+namespace cos
+
+/// Loaded objects by number, in blocks of 256 made when first needed.
+priv struct Slots { top: Vec<u32>, cells: Vec<Obj> }
+/// No reference names object 0: here, "not loaded" and, with generation 1, "loading".
+priv const UNLOADED: Obj = Obj.Ref { num: 0, gen: 0 }
+priv const LOADING: Obj = Obj.Ref { num: 0, gen: 1 }
+
+priv fn get_slot(s: Slots, num: u32) -> Obj {
+    let k = (num >> 8).to_u64()
+    if k >= s.top.len() || s.top[k] == 0 { return UNLOADED }
+    s.cells[(s.top[k].to_u64() - 1) * 256 + (num & 255).to_u64()]
+}
+priv fn put_slot(mut s: Slots, num: u32, v: Obj) {
+    let k = (num >> 8).to_u64()
+    grow_top(mut s.top, k)
+    if s.top[k] == 0 {
+        s.top[k] = (s.cells.len() / 256).to_u32() + 1
+        for _ in 0..256 { s.cells.push(UNLOADED) }
+    }
+    s.cells[(s.top[k].to_u64() - 1) * 256 + (num & 255).to_u64()] = v
+}
+
+/// An object stream, decoded: where each object starts, by its order in the stream.
+priv struct ObjStm { num: u32, bytes: Vec<u8>, nums: Vec<u32>, offs: Vec<u64>, extends: u32 }
+/// Decoded object streams kept at once.
+priv const STM_CACHE: u64 = 0x1000_0000
+/// Object streams waiting for a /Length that is in another.
+priv const MAX_OPENING: u32 = 16
+priv const MAX_STM: u64 = 0x2000_0000
+
+priv fn new_doc(data: [u8]) -> Doc {
+    Doc {
+        data, trailer: .Null, ar: new_arena(), xr: Xref { secs: [], rows: [], bufs: [], dense: [] }, trailers: [], base: 0,
+        slots: Slots { top: [], cells: [] }, stms: [], stm_index: Sparse { top: [], cells: [] }, stm_bytes: 0,
+        crypt: no_crypt(), scan: new_scan(), repaired: false, tree: new_tree(), oc: OcConfig { ready: false, any: false, hidden: Map.new() },
+        end_from: 1, end_at: 0, nest: 0,
+    }
+}
+
+/// Where the file says it starts: junk may come first, and then offsets may or may not count it.
+priv fn find_header(s: [u8]) -> u64 {
+    let end = if s.len() < 4096 { s.len() } else { 4096u64 }
+    let p = std.bytes.find(s, 0, end, b"%PDF-")
+    if p == end { 0 } else { p }
+}
+
+/// The body of the object whose `N G obj` is at `at` (white space allowed before it), with its number and generation;
+/// 0 when there is no such thing there.
+@overflow(wrap)
+priv fn object_head(s: [u8], at: u64) -> (u64, u64, u64) {
+    let p = skip_ws(s, at)
+    let (num, e) = read_uint(s, p)
+    if e == p { return (0, 0, 0) }
+    let q = skip_ws(s, e)
+    let (gen, f) = read_uint(s, q)
+    if f == q || q == e { return (0, 0, 0) }
+    let r = skip_ws(s, f)
+    if has_word(s, r, b"obj") { (r + 3, num, gen) } else { (0, 0, 0) }
+}
+
+/// The object whose body is at `at`, strings decrypted.
+priv fn parse_object(mut d: Doc, at: u64, num: u32, gen: u32) -> Obj {
+    let s0 = d.ar.strs.len()
+    let (v, end) = parse_value(d.data, at, mut d.ar)
+    if d.crypt.on && d.ar.strs.len() > s0 && num != d.crypt.dict_num { decrypt_strings(d.crypt, num, gen, s0, mut d.ar) }
+    if !(v is .Dict(_)) { return v }
+    let p = skip_ws(d.data, end)
+    if !has_word(d.data, p, b"stream") { return v }
+    // White space may follow the keyword before its end of line; a lone CR is wrong and common.
+    let q = p + 6
+    let e = q
+    while e < d.data.len() && (d.data[e] == ' ' || d.data[e] == '\t') { e += 1 }
+    if e < d.data.len() && (d.data[e] == '\r' || d.data[e] == '\n') { q = e }
+    if q < d.data.len() && d.data[q] == '\r' {
+        q += 1
+        if q < d.data.len() && d.data[q] == '\n' { q += 1 }
+    } else if q < d.data.len() && d.data[q] == '\n' {
+        q += 1
+    }
+    d.ar.streams.push(StreamRec { dict: v, start: q, num, gen })
+    .Stream(d.ar.streams.len().to_u32() - 1)
+}
+
+/// Object `num`, from the cache or the file. Asking again while it loads (a cycle) answers Null.
+priv fn load(mut d: Doc, num: u32) -> Obj {
+    if num == 0 { return .Null }
+    let old = get_slot(d.slots, num)
+    if old == LOADING { return .Null }
+    if old != UNLOADED { return old }
+    if num.to_u64() > MAX_OBJ { return .Null }
+    put_slot(mut d.slots, num, LOADING)
+    let v = load_fresh(mut d, num)
+    put_slot(mut d.slots, num, v)
+    v
+}
+priv fn load_fresh(mut d: Doc, num: u32) -> Obj {
+    if !d.repaired {
+        match find_loc(d.xr, d.data, num.to_u64()) {
+            .None => { return .Null }
+            .Free => { return .Null }
+            .File(off) => {
+                let h = object_head(d.data, off)
+                if (h.0 == 0 || h.1 != num.to_u64()) && d.base > 0 { h = object_head(d.data, off.wrapping_add(d.base)) }
+                if h.0 != 0 && h.1 == num.to_u64() { return parse_object(mut d, h.0, num, h.2.to_u32()) }
+            }
+            .InStm { stm, idx } => { if load_packed(mut d, num, stm, idx.to_u64()) is .Some(v) { return v } }
+        }
+        // The table lied: look for the object itself.
+        scan_file(mut d)
+    }
+    match unpack_loc(sparse_get(d.scan.locs, num)) {
+        .File(off) => {
+            let h = object_head(d.data, off)
+            if h.0 != 0 { parse_object(mut d, h.0, num, h.2.to_u32()) } else { .Null }
+        }
+        .InStm { stm, idx } => load_packed(mut d, num, stm, idx.to_u64()) ?? .Null
+        _ => .Null
+    }
+}
+
+/// Object `num`, said to be the `idx`-th of object stream `stm`.
+priv fn load_packed(mut d: Doc, num: u32, stm: u32, idx: u64) -> Option<Obj> {
+    let at = stm
+    let hops: u64 = 0
+    while hops < 16 {
+        let k = open_stm(mut d, at)?
+        let i = idx
+        if hops > 0 || i >= d.stms[k].nums.len() || d.stms[k].nums[i] != num {
+            i = d.stms[k].nums.len()
+            for j in 0..d.stms[k].nums.len() { if d.stms[k].nums[j] == num { i = j } }
+        }
+        if i < d.stms[k].nums.len() { return .Some(parse_packed(d.stms, k, i, mut d.ar)) }
+        at = d.stms[k].extends
+        if at == 0 { return .None }
+        hops += 1
+    }
+    .None
+}
+priv fn parse_packed(stms: Vec<ObjStm>, k: u64, i: u64, mut ar: Arena) -> Obj {
+    let (v, _) = parse_value(stms[k].bytes, stms[k].offs[i], mut ar)
+    v
+}
+
+/// Decodes object stream `num` unless it is there already; its place in `d.stms`.
+priv fn open_stm(mut d: Doc, num: u32) -> Option<u64> {
+    let have = sparse_get(d.stm_index, num)
+    if have != 0 { return .Some(have - 1) }
+    // An object stream inside another would be a way to loop.
+    let direct = if d.repaired { unpack_loc(sparse_get(d.scan.locs, num)) } else { find_loc(d.xr, d.data, num.to_u64()) }
+    if direct is .InStm { .. } { return .None }
+    let s = load(mut d, num)
+    if !(s is .Stream(_)) || d.nest >= MAX_OPENING { return .None }
+    d.nest += 1
+    defer d.nest -= 1
+    let n = int_or(mut d, s, "N", 0)
+    let first = int_or(mut d, s, "First", 0)
+    if n <= 0 || first < 0 { return .None }
+    let ext: u32 = if d.get_raw(s, "Extends") is .Ref { num: e, .. } { e } else { 0 }
+    let bytes = decode_seq(mut d, s, MAX_STM).data
+    if d.stm_bytes + bytes.len() > STM_CACHE && d.stms.len() > 0 {
+        d.stms.clear()
+        d.stm_index = Sparse { top: [], cells: [] }
+        d.stm_bytes = 0
+    }
+    let o = ObjStm { num, bytes: [], nums: [], offs: [], extends: ext }
+    read_pairs(bytes, n.to_u64(), first.to_u64(), mut o.nums, mut o.offs)
+    d.stm_bytes += bytes.len()
+    o.bytes = move bytes
+    d.stms.push(move o)
+    sparse_put(mut d.stm_index, num, d.stms.len())
+    .Some(d.stms.len() - 1)
+}
+/// The `number offset` pairs at the start of an object stream, offsets made absolute.
+@overflow(wrap)
+priv fn read_pairs(b: [u8], n: u64, first: u64, mut nums: Vec<u32>, mut offs: Vec<u64>) {
+    let head = if first < b.len() { first } else { b.len() }
+    let cap = if n < head / 2 + 1 { n } else { head / 2 + 1 }
+    nums.reserve(cap)
+    offs.reserve(cap)
+    let at: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        at = skip_ws(b, at)
+        if at >= head { break }
+        let (num, e) = read_uint(b, at)
+        let p = skip_ws(b, e)
+        let (off, f) = read_uint(b, p)
+        if e == at || f == p { break }
+        nums.push(if num > MAX_OBJ { 0u32 } else { num.to_u32() })
+        let o = first + off
+        offs.push(if o < b.len() { o } else { b.len() })
+        at = f
+        k += 1
+    }
+}
+
+/// Reads the chain of cross-reference sections from `startxref`; false when it does not lead to a /Root.
+priv fn read_xrefs(mut d: Doc) -> bool needs { std.tasks.Tasks } {
+    let p = find_last(d.data, b"startxref")
+    if p == std.u64.MAX { return false }
+    let (off, e) = read_uint(d.data, skip_ws(d.data, p + 9))
+    if e == 0 { return false }
+    let seen: Set<u64> = Set.new()
+    let at = off
+    let n: u64 = 0
+    loop {
+        if !seen.insert(at) || d.xr.secs.len() >= MAX_SECS { break }
+        let t = read_section(mut d, at, mut seen)
+        // The first one decides; without an older one, what the newer ones have may do.
+        if t is .Null {
+            if n == 0 { return false }
+            break
+        }
+        n += 1
+        d.trailers.push(t)
+        if d.trailer is .Null && !(d.get_raw(t, "Root") is .Null) { d.trailer = t }
+        // Not resolved: an indirect /Prev is wrong, and the table to look it up in is not there yet.
+        match d.get_raw(t, "Prev") {
+            .Int(prev) if prev > 0 => { at = prev.to_u64() }
+            .Ref { num, .. } => { at = num.to_u64() }
+            _ => break
+        }
+    }
+    merge_secs(mut d.xr, d.data)
+    !(d.trailer is .Null)
+}
+
+/// The section at `off`, table or stream: its entries go to `d.xr` and its trailer comes back. Null if there is none.
+priv fn read_section(mut d: Doc, off: u64, mut seen: Set<u64>) -> Obj needs { std.tasks.Tasks } {
+    let at = skip_ws(d.data, off)
+    if !starts_section(d.data, at) && d.base > 0 { at = skip_ws(d.data, off.wrapping_add(d.base)) }
+    if !has_word(d.data, at, b"xref") { return read_xref_stream(mut d, at) }
+    let secs: Vec<Sec> = []
+    let after = read_table(d.data, at + 4, mut secs, mut d.xr.rows)
+    if after == 0 { return .Null }
+    let (t, _) = parse_value(d.data, after, mut d.ar)
+    if !(t is .Dict(_)) { return .Null }
+    // A hybrid file hides its compressed objects from old readers in a stream that goes before the table.
+    if d.get_raw(t, "XRefStm") is .Int(x) && x > 0 {
+        if seen.insert(x.to_u64()) {
+            let p = skip_ws(d.data, x.to_u64())
+            if !starts_section(d.data, p) { p = skip_ws(d.data, x.to_u64().wrapping_add(d.base)) }
+            let _ = read_xref_stream(mut d, p)
+        }
+    }
+    for s in secs { d.xr.secs.push(s) }
+    t
+}
+priv fn starts_section(s: [u8], at: u64) -> bool { has_word(s, at, b"xref") || object_head(s, at).0 != 0 }
+
+priv fn read_xref_stream(mut d: Doc, at: u64) -> Obj needs { std.tasks.Tasks } {
+    let h = object_head(d.data, at)
+    if h.0 == 0 { return .Null }
+    let s = parse_object(mut d, h.0, 0, 0)
+    let .Stream(id) = s else { return .Null }
+    let dict = d.ar.streams[id.to_u64()].dict
+    let w = d.get_raw(dict, "W")
+    if d.arr_len(w) < 3 { return .Null }
+    let ws = [0u64; 3]
+    for i in 0..3 {
+        let .Int(x) = d.at_raw(w, i) else { return .Null }
+        if x < 0 || x > 16 { return .Null }
+        ws[i] = x.to_u64()
+    }
+    let width = ws[0] + ws[1] + ws[2]
+    if width == 0 { return .Null }
+    let size: i64 = if d.get_raw(dict, "Size") is .Int(x) { x } else { 0 }
+    let index = d.get_raw(dict, "Index")
+    let runs: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    if d.arr_len(index) >= 2 {
+        for i in 0..d.arr_len(index) / 2 {
+            let .Int(a) = d.at_raw(index, i * 2) else { break }
+            let .Int(b) = d.at_raw(index, i * 2 + 1) else { break }
+            // Numbers no reference can name, or a run of nothing: whatever follows cannot be trusted either.
+            if a < 0 || b < 0 || a > MAX_OBJ.to_i64() { break }
+            let n = if b > MAX_OBJ.to_i64() { MAX_OBJ } else { b.to_u64() }
+            runs.push((a.to_u64(), n))
+            total += n
+        }
+    } else if size > 0 {
+        total = if size > MAX_OBJ.to_i64() { MAX_OBJ } else { size.to_u64() }
+        runs.push((0, total))
+    }
+    if total > MAX_OBJ { total = MAX_OBJ }
+    // Room for a predictor byte per row, and for a writer that miscounted.
+    let out = d.stream(s, total * (width + 1) + 65536)
+    let rows = out.data.len() / width
+    if rows == 0 { return .Null }
+    let buf = d.xr.bufs.len()
+    let from: u64 = 0
+    for r in runs {
+        let n = if r.1 < rows - from { r.1 } else { rows - from }
+        if n > 0 { d.xr.secs.push(Sec { kind: 1, first: r.0, count: n, at: from * width, w0: ws[0], w1: ws[1], w2: ws[2], buf }) }
+        from += n
+    }
+    d.xr.bufs.push(move out.data)
+    dict
+}
+
+/// The last place `word` is at in the end of the file, or in all of it; `u64.MAX` when nowhere.
+priv fn find_last(s: [u8], word: [u8]) -> u64 {
+    let window: u64 = 2048
+    loop {
+        let from = if s.len() > window { s.len() - window } else { 0u64 }
+        let found = std.u64.MAX
+        let at = from
+        loop {
+            let p = std.bytes.find(s, at, s.len(), word)
+            if p >= s.len() { break }
+            found = p
+            at = p + 1
+        }
+        if found != std.u64.MAX { return found }
+        if from == 0 || window > 0x10_0000 { return std.u64.MAX }
+        window *= 16
+    }
+}
+
+priv fn has_pages(mut d: Doc) -> bool {
+    let root = d.get(d.trailer, "Root")
+    root is .Dict(_) && d.get(root, "Pages") is .Dict(_)
+}

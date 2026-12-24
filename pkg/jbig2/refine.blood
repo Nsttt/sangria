@@ -1,0 +1,170 @@
+/// Generic refinement regions (6.3): a bitmap coded as its difference from a reference bitmap.
+namespace jbig2
+
+priv const REFINE_CONTEXTS: u64 = 8192
+
+@derive(Copy)
+priv struct Refine {
+    w: u64
+    h: u64
+    template: u32
+    typical: bool = false
+    /// Where the reference bitmap's corner falls in the region.
+    dx: i64 = 0
+    dy: i64 = 0
+    /// The adaptive pixels of template 0: one in the region, one in the reference.
+    at: [i32; 4]
+}
+
+/// The bitmap a refinement starts from: `h` rows of `stride` words from word `base` on.
+@derive(Copy)
+priv struct Reference { bits: [u64], base: u64, stride: u64, h: u64 }
+
+/// Word offset and stride of a reference row; rows outside the bitmap get stride 0, which reads as 0.
+@inline(always) @overflow(wrap)
+priv fn reference_row(r: Reference, y: i64) -> (u64, u64) {
+    if y >= 0 && y < r.h.to_i64() { (r.base + y.to_u64() * r.stride, r.stride) } else { (0, 0) }
+}
+
+/// One row. The four rows a context looks at (this bitmap's last one and three of the reference) are seen through
+/// 64-bit windows placed so that one shift puts all their pixels where the context wants them; only its lowest bit
+/// comes from this row, so both states it may choose from load ahead of time.
+@inline(always) @overflow(wrap)
+priv fn refine_row(data: [u8], mut mq: Mq, mut cx: [u8], g: Refine, r: Reference, mut out: [u64], y: u64, ltp: bool, two: bool, moved: bool) {
+    let stride = words_for(g.w)
+    let base = y * stride
+    if cx.len() < REFINE_CONTEXTS || out.len() < base + stride || stride == 0 { return }
+    let ry = y.to_i64() - g.dy
+    let (b0, s0) = reference_row(r, ry - 1)
+    let (b1, s1) = reference_row(r, ry)
+    let (b2, s2) = reference_row(r, ry + 1)
+    let sp: u64 = if y >= 1 { stride } else { 0 }
+    let bp: u64 = if y >= 1 { base - stride } else { 0 }
+    // Template 0's movable pixels: one in this bitmap, one in the reference.
+    let ax = g.at[0].to_i64()
+    let ay = g.at[1].to_i64()
+    let back: u64 = if moved && ay == 0 && ax < 0 && ax >= -64 { (0 - ax).to_u64() } else { 0 }
+    let up = if ay < 0 { (0 - ay).to_u64() } else { 0 }
+    let own_row = moved && (ay < 0 || (ay == 0 && ax < 0)) && up <= y && back == 0
+    let (ba, sa) = if moved { reference_row(r, ry + g.at[3].to_i64()) } else { (0u64, 0u64) }
+    let top: u64 = if two { 53 } else { 51 }
+    let mp: u64 = if moved { 0x6 } else { 0xe }
+    let mu: u64 = if two { 0x30 } else { 0x70 }
+    let mv: u64 = if two { 0x1c0 } else { 0x380 }
+    let mt: u64 = if two { 0x200 } else if moved { 0xc00 } else { 0x1c00 }
+    let m = mq
+    let hist: u64 = 0
+    let last: u64 = 0
+    let left = g.w
+    for k in 0..stride {
+        let x0 = (k << 6).to_i64()
+        let rx = x0 - g.dx
+        let n: u64 = if left < 64 { left } else { 64 }
+        left -= n
+        // tp marks the pixels that typical prediction gives, tv what they are.
+        let tp: u64 = 0
+        let tv: u64 = 0
+        if ltp {
+            let a0 = fetch(r.bits, b0, s0, rx - 1)
+            let a1 = fetch(r.bits, b0, s0, rx)
+            let a2 = fetch(r.bits, b0, s0, rx + 1)
+            let c0 = fetch(r.bits, b1, s1, rx - 1)
+            let c1 = fetch(r.bits, b1, s1, rx)
+            let c2 = fetch(r.bits, b1, s1, rx + 1)
+            let d0 = fetch(r.bits, b2, s2, rx - 1)
+            let d1 = fetch(r.bits, b2, s2, rx)
+            let d2 = fetch(r.bits, b2, s2, rx + 1)
+            tv = a0 & a1 & a2 & c0 & c1 & c2 & d0 & d1 & d2
+            tp = tv | ~(a0 | a1 | a2 | c0 | c1 | c2 | d0 | d1 | d2)
+            let whole = span_mask(0, n)
+            if (tp & whole) == whole {
+                let v = tv & whole
+                out[base + k] = v
+                hist = v >> (64 - n)
+                last = hist & 1
+                continue
+            }
+        }
+        let wa: u64 = if own_row { fetch(out, base - up * stride, stride, x0 + ax) } else { 0 }
+        let wb: u64 = if moved { fetch(r.bits, ba, sa, rx + g.at[2].to_i64()) } else { 0 }
+        let todo = n
+        let from: i64 = 0
+        loop {
+            let run: u64 = if todo < 32 { todo } else { 32 }
+            let vp = fetch(out, bp, sp, x0 + from - (if two { 8 } else { 10 }))
+            let vu = fetch(r.bits, b2, s2, rx + from - (if two { 5 } else { 7 }))
+            let vv = fetch(r.bits, b1, s1, rx + from - (if two { 3 } else { 4 }))
+            let vt = fetch(r.bits, b0, s0, rx + from - 1)
+            let blank = false
+            if (vp | vu | vv | vt | last | wa | wb | tp) == 0 && (!moved || hist == 0) {
+                // Context 0 all along, as long as every decision comes out 0.
+                let st = cx[0]
+                if (st & 1) == 0 {
+                    let need = (MQ_QE[(st & 127).to_u64()].to_i64() << 32) * run.to_i64()
+                    if m.d >= need {
+                        m.d -= need
+                        hist = hist << run
+                        blank = true
+                    }
+                }
+            }
+            if !blank {
+                for i in 0..run {
+                    let sh = top - i
+                    let c = ((vp >> sh) & mp) | ((vu >> sh) & mu) | ((vv >> sh) & mv) | ((vt >> sh) & mt)
+                    if moved {
+                        let own = if back != 0 { hist >> (back - 1) } else { wa >> 63 }
+                        c |= ((own & 1) << 3) | ((wb >> 63) << 12)
+                        wa = wa << 1
+                        wb = wb << 1
+                    }
+                    c = c & (REFINE_CONTEXTS - 2)
+                    let pair = std.bytes.load_u16_le(cx, c).to_u64()
+                    if ltp && (tp >> 63) != 0 { last = tv >> 63 } else { last = mq_step(data, mut m, mut cx, c | last, pair >> (last << 3)) }
+                    if ltp {
+                        tp = tp << 1
+                        tv = tv << 1
+                    }
+                    hist = (hist << 1) | last
+                }
+            }
+            todo -= run
+            from += 32
+            if todo == 0 { break }
+        }
+        out[base + k] = hist << (64 - n)
+    }
+    mq = m
+}
+
+@inline(never)
+priv fn refine_row0(data: [u8], mut mq: Mq, mut cx: [u8], g: Refine, r: Reference, mut out: [u64], y: u64, ltp: bool) {
+    refine_row(data, mut mq, mut cx, g, r, mut out, y, ltp, false, false)
+}
+@inline(never)
+priv fn refine_row0_moved(data: [u8], mut mq: Mq, mut cx: [u8], g: Refine, r: Reference, mut out: [u64], y: u64, ltp: bool) {
+    refine_row(data, mut mq, mut cx, g, r, mut out, y, ltp, false, true)
+}
+@inline(never)
+priv fn refine_row1(data: [u8], mut mq: Mq, mut cx: [u8], g: Refine, r: Reference, mut out: [u64], y: u64, ltp: bool) {
+    refine_row(data, mut mq, mut cx, g, r, mut out, y, ltp, true, false)
+}
+
+/// Decodes a refinement region into `out`: `g.h` zeroed rows. Returns the rows done before the data ran out.
+@overflow(wrap)
+priv fn decode_refine(data: [u8], mut mq: Mq, mut cx: [u8], g: Refine, r: Reference, mut out: [u64]) -> u64 {
+    let stride = words_for(g.w)
+    if stride == 0 || g.h == 0 { return g.h }
+    if out.len() / stride < g.h || cx.len() < REFINE_CONTEXTS { return 0 }
+    let two = g.template != 0
+    let moved = !two && (g.at[0] != -1 || g.at[1] != -1 || g.at[2] != -1 || g.at[3] != -1)
+    let ltp = false
+    for y in 0..g.h {
+        if mq.over > MQ_SLACK { return y }
+        if g.typical && mq_bit(data, mut mq, mut cx, if two { 0x80 } else { 0x100 }) != 0 { ltp = !ltp }
+        if two { refine_row1(data, mut mq, mut cx, g, r, mut out, y, ltp) }
+        else if moved { refine_row0_moved(data, mut mq, mut cx, g, r, mut out, y, ltp) }
+        else { refine_row0(data, mut mq, mut cx, g, r, mut out, y, ltp) }
+    }
+    g.h
+}

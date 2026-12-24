@@ -1,0 +1,462 @@
+namespace cos
+
+/// A file made of `bodies`, objects 1 and up, with a good table; `extra` goes in the trailer.
+priv fn file_of(bodies: Vec<str>, extra: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("%PDF-1.7\n")
+    let offs: Vec<u64> = []
+    for i in 0..bodies.len() {
+        offs.push(b.len())
+        b.push_str("${i + 1} 0 obj\n${bodies[i]}\nendobj\n")
+    }
+    let at = b.len()
+    b.push_str("xref\n0 ${bodies.len() + 1}\n0000000000 65535 f \n")
+    for o in offs {
+        push_padded(mut b, o, 10)
+        b.push_str(" 00000 n \n")
+    }
+    b.push_str("trailer\n<< /Size ${bodies.len() + 1} /Root 1 0 R $extra >>\nstartxref\n$at\n%%EOF\n")
+    b
+}
+priv fn push_padded(mut b: Vec<u8>, x: u64, width: u64) {
+    let s = "$x"
+    for _ in s.len()..width { b.push('0') }
+    b.push_str(s)
+}
+priv fn stream_of(dict: str, data: str) -> str { "<< /Length ${data.len()} $dict >>\nstream\n$data\nendstream" }
+/// One page with `text` for contents.
+priv fn simple(text: str) -> Vec<str> {
+    ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >>", "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>", stream_of("", text)]
+}
+priv fn text_of(mut d: Doc, page: u32) -> str needs { std.tasks.Tasks } {
+    let got = try d.page(page)
+    let .Ok(p) = got else { return "no page" }
+    let c = d.get(p.obj, "Contents")
+    let r = d.stream(c, 1_000_000)
+    std.bytes.to_str(r.data) ?? "not text"
+}
+priv fn parse(s: str) -> (Doc, Obj) {
+    let d = new_doc(b"")
+    let (o, _) = d.parse_inline(std.bytes.of_str(s), 0)
+    (d, o)
+}
+
+test "lexer: numbers" {
+    let cases: Vec<(str, Obj)> = [
+        ("12", .Int(12)), ("-7", .Int(-7)), ("+3", .Int(3)), ("--5", .Int(-5)), ("0.5", .Real(0.5)), ("-.25", .Real(-0.25)), ("4.", .Real(4.0)),
+        ("1.2.3", .Real(1.2)), ("12-34", .Int(1234)), ("1e3", .Real(1000.0)), ("5e-1", .Real(0.5)), (".", .Real(0.0)), ("-", .Int(0)),
+        ("00012", .Int(12)), ("true", .Bool(true)), ("false", .Bool(false)), ("null", .Null), ("whatever", .Null),
+    ]
+    for c in cases {
+        let (_, o) = parse(c.0)
+        assert o == c.1
+    }
+    let (_, big) = parse("123456789012345678901234567890")
+    assert big is .Real(x) && x > 1.2e29 && x < 1.3e29
+    let (_, tiny) = parse("0.00000000000000000000000000000000000000000000000000000000001")
+    assert tiny is .Real(x) && x >= 0.0 && x < 1.0e-50
+}
+
+test "lexer: strings and names" {
+    let (d, a) = parse(r"[(a\(b\)c(d)e) (\101\12\7z\
+x) <48 65 6C6c6> () (open /A#42 /#2F /a#zz /]")
+    assert d.string(d.at(a, 0)) == b"a(b)c(d)e"
+    assert d.string(d.at(a, 1)) == b"A\n\x07zx"
+    assert d.string(d.at(a, 2)) == b"Hell`"
+    assert d.string(d.at(a, 3)).len() == 0
+    // The one without an end takes the rest.
+    assert d.arr_len(a) == 5
+    let (e, n) = parse("[/A#42 /#2F /a#zz / /Lime#20Green]")
+    assert e.name(e.at(n, 0)) == "AB" && e.name(e.at(n, 1)) == "/" && e.name(e.at(n, 2)) == "a#zz" && e.name(e.at(n, 3)) == ""
+    assert e.name(e.at(n, 4)) == "Lime Green"
+    assert e.is_name(e.at(n, 0), "AB") && !e.is_name(e.at(n, 0), "AC") && e.name(.Int(3)) == ""
+}
+
+test "names that are not UTF-8 stay apart" {
+    assert name_text(b"\xe9") == "é"
+    assert name_text(b"#e9") == "é"
+    assert name_text(b"\xc3\xa9") == "é"
+    assert name_text(b"\xe9a") != name_text(b"\xe8a")
+}
+
+test "containers" {
+    let (d, o) = parse("<< /A 1 /B [1 2 [3] << /C (x) >>] /R 5 0 R /A 2 /D << >> % note >>\n /E/F/G 7 0 R>> tail")
+    assert d.dict_len(o) == 6
+    assert d.get(o, "A") == Obj.Int(2)
+    let b = d.get(o, "B")
+    assert d.arr_len(b) == 4 && d.at(d.at(b, 2), 0) == Obj.Int(3)
+    assert d.string(d.get(d.at(b, 3), "C")) == b"x"
+    assert d.get_raw(o, "R") == (Obj.Ref { num: 5, gen: 0 }) && d.get(o, "R") is .Null
+    assert d.is_name(d.get(o, "E"), "F") && d.get_raw(o, "G") == (Obj.Ref { num: 7, gen: 0 })
+    assert d.get(o, "Missing") is .Null && d.at(b, 9) is .Null && d.dict_at(o, 99).0 == ""
+    assert d.dict_at(o, 0).0 == "A"
+}
+
+test "damaged containers give what they have" {
+    let (d, o) = parse("<< /A 1 /B [1 2 /C 3 >> /After")
+    let b = d.get(o, "B")
+    assert d.get(o, "A") == Obj.Int(1) && d.arr_len(b) == 4
+    let (e, p) = parse("<< /A 1 2 /B 3 ] /C 4")
+    assert e.get(p, "A") == Obj.Int(1) && e.get(p, "B") == Obj.Int(3) && e.get(p, "C") == Obj.Int(4)
+    let (f, q) = parse("[1 2 endobj 3]")
+    assert f.arr_len(q) == 2
+    // Too deep to be true: no crash, and the top is there.
+    let s: Vec<u8> = []
+    for _ in 0..100_000 { s.push_str("[<<") }
+    let g = new_doc(b"")
+    let (r, end) = g.parse_inline(s, 0)
+    assert r is .Arr(_) && end == s.len()
+}
+
+test "wide dictionaries are indexed" {
+    let s = "<<"
+    for i in 0..5000 { s.push("/K$i $i ") }
+    s.push("/K77 -1>>")
+    let (d, o) = parse(s)
+    assert d.dict_len(o) == 5000
+    assert d.get(o, "K0") == Obj.Int(0) && d.get(o, "K4999") == Obj.Int(4999) && d.get(o, "K77") == Obj.Int(-1) && d.get(o, "K5000") is .Null
+}
+
+test "inline images" {
+    let d = new_doc(b"")
+    let src = b"q BI /W 10 /H 0004 /BPC 1 /F [/AHx] /D [1 0] ID 00FF> EI Q"
+    let (o, end) = d.parse_inline(src, 1)
+    let range = d.get(o, "D")
+    assert d.get(o, "W") == Obj.Int(10) && d.get(o, "H") == Obj.Int(4) && d.arr_len(range) == 2
+    assert std.bytes.starts_with(src[end..], b" 00FF>")
+    let (p, at) = d.parse_image_dict(src, 4)
+    assert d.dict_len(p) == 5 && at == end
+    let (n, stop) = d.parse_inline(b"/Name 12", 0)
+    assert d.is_name(n, "Name") && stop == 5
+    // Always forward.
+    let (_, e2) = d.parse_inline(b")", 0)
+    let (_, e3) = d.parse_inline(b"", 0)
+    let (_, e4) = d.parse_inline(b"endstream", 0)
+    assert e2 == 1 && e3 == 1 && e4 == 1
+}
+
+test "a plain file" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of(simple("0 g"), "")
+        let d = Doc.open(f)?
+        assert !d.repaired && d.page_count() == 1
+        let p = d.page(1)?
+        assert p.media == [0.0, 0.0, 200.0, 100.0] && p.crop == p.media && p.rotate == 0 && p.user_unit == 1.0
+        assert text_of(mut d, 1) == "0 g"
+        assert (try d.page(2)) is .Err(.NoPage)
+        assert (try d.page(0)) is .Err(.NoPage)
+        assert d.resolve(.Ref { num: 99, gen: 0 }) is .Null
+    }
+}
+
+test "files that are not" {
+    provide { std.tasks.PoolTasks } {
+        assert (try Doc.open(b"")) is .Err(.NotPdf)
+        assert (try Doc.open(b"hello, world")) is .Err(.NotPdf)
+        assert (try Doc.open(b"%PDF-1.4\n")) is .Err(.Malformed)
+    }
+}
+
+/// The file `f` cut, pasted and bent in every way that should not matter.
+test "damage that should not matter" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of(simple("0 g"), "")
+        let whole = std.bytes.to_str(f)?
+        let cases: Vec<str> = [
+            "junk before\n$whole",
+            whole.replace("startxref", "startxxxx"),
+            whole.replace("xref\n0 5", "xref\n3 5"),
+            whole.replace("xref\n0 5", "xref\n1 5"),
+            whole.replace("00000 n", "00000 x"),
+            whole.replace("trailer", "tailer"),
+            whole.replace("%PDF-1.7\n", "%PDF-1.7\n%%%%%%%%%%%\n"),
+            whole.replace("/Length 3", "/Length 300"),
+            whole.replace("/Length 3", "/Length 1"),
+            whole.replace("/Length 3", ""),
+            whole.replace("/Length 3", "/Length 4 0 R"),
+            whole.replace("/Root 1 0 R", ""),
+            whole.replace("/Root 1 0 R", "/Root 3 0 R"),
+            whole.replace("\n", "\r"),
+            whole.replace("\n", "\r\n"),
+            whole.replace("/Type /Pages", ""),
+            whole.replace("/Type /Page ", ""),
+            whole.replace("/Count 1", "/Count 9"),
+            whole.replace("/Count 1", "/Count -1"),
+            whole.replace("/Count 1", ""),
+            whole[0..whole.len() - 60].clone(),
+        ]
+        for c in cases {
+            let d = Doc.open(std.bytes.of_str(c))?
+            assert d.page_count() == 1
+            assert text_of(mut d, 1) == "0 g"
+        }
+    }
+}
+
+test "every cut and every changed byte ends well" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of(simple("0 g"), "")
+        let opened: u64 = 0
+        for i in 0..f.len() {
+            for how in 0..3 {
+                let g = f.clone()
+                if how == 0 { g.truncate(i) } else { g[i] = if how == 1 { 0xffu8 } else { '<' } }
+                let r = try Doc.open(g)
+                if r is .Ok(_) { opened += 1 }
+                let .Ok(d) = r else { continue }
+                let _ = d.page_count()
+                let _ = text_of(mut d, 1)
+            }
+        }
+        assert opened > f.len() * 2
+    }
+}
+
+test "updates, free objects and /Prev" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of(simple("0 g"), "")
+        let old = find_last(f, b"xref\n0")
+        let at4 = f.len()
+        f.push_str("4 0 obj\n${stream_of("", "1 g")}\nendobj\n")
+        let x = f.len()
+        f.push_str("xref\n4 1\n")
+        push_padded(mut f, at4, 10)
+        f.push_str(" 00000 n \n9 1\n0000000000 00001 f \ntrailer\n<< /Size 10 /Root 1 0 R /Prev $old >>\nstartxref\n$x\n%%EOF")
+        let d = Doc.open(f)?
+        assert !d.repaired && text_of(mut d, 1) == "1 g"
+        // A chain that bites its tail.
+        let s = std.bytes.to_str(f)?.replace("/Prev $old", "/Prev $x ")
+        let e = Doc.open(std.bytes.of_str(s))?
+        assert text_of(mut e, 1) == "1 g"
+    }
+}
+
+/// Objects 1 to 3 and 6 in object stream 5, 4 and 5 outside, and a cross-reference stream.
+priv fn packed(hybrid: bool) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("%PDF-1.7\n")
+    let objs: Vec<(u64, str)> = [(1, "<</Type/Catalog/Pages 2 0 R>>"), (2, "<</Type/Pages/Kids[3 0 R]/Count 1>>"), (3, "<</Type/Page/Parent 2 0 R/Contents 4 0 R/MediaBox 6 0 R>>"), (6, "[0 0 50 60]")]
+    let head = ""
+    let body = ""
+    for o in objs {
+        head.push("${o.0} ${body.len()} ")
+        body.push(o.1)
+        body.push(" ")
+    }
+    let at4 = b.len()
+    b.push_str("4 0 obj\n${stream_of("", "0 g")}\nendobj\n")
+    let at5 = b.len()
+    b.push_str("5 0 obj\n${stream_of("/Type /ObjStm /N 4 /First ${head.len()}", "$head$body")}\nendobj\n")
+    let at7 = b.len()
+    let rows: Vec<u8> = []
+    let entry: Vec<(u64, u64, u64)> = [(0, 0, 0), (2, 5, 0), (2, 5, 1), (2, 5, 2), (1, at4, 0), (1, at5, 0), (2, 5, 3), (1, at7, 0)]
+    for e in entry {
+        rows.push(e.0.to_u8())
+        rows.push_u16_be(e.1.to_u16())
+        rows.push(e.2.to_u8())
+    }
+    b.push_str("7 0 obj\n<< /Type /XRef /W [1 2 1] /Index [0 3 3 5] /Size 8 /Root 1 0 R /Length ${rows.len()} >>\nstream\n")
+    b.push_bytes(rows)
+    b.push_str("\nendstream\nendobj\n")
+    let start = at7
+    if hybrid {
+        start = b.len()
+        b.push_str("xref\n0 1\n0000000000 65535 f \n4 1\n")
+        push_padded(mut b, at4, 10)
+        b.push_str(" 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /XRefStm $at7 >>\n")
+    }
+    b.push_str("startxref\n$start\n%%EOF")
+    b
+}
+test "object streams, xref streams and hybrids" {
+    provide { std.tasks.PoolTasks } {
+        for hybrid in [false, true] {
+            let f = packed(hybrid)
+            let d = Doc.open(f)?
+            assert !d.repaired && text_of(mut d, 1) == "0 g" && d.page(1)?.media == [0.0, 0.0, 50.0, 60.0]
+            // Without the table, a scan looks inside object streams.
+            let s: Vec<u8> = f[0..find_last(f, b"startxref")].to_vec()
+            let e = Doc.open(s)?
+            assert e.repaired && text_of(mut e, 1) == "0 g" && e.page(1)?.media == [0.0, 0.0, 50.0, 60.0]
+        }
+    }
+}
+
+test "inherited attributes, boxes and rotation" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 3 /MediaBox [0 0 200 100] /Rotate 90 /Resources << /A 1 >> >>",
+            "<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 /Rotate 450 /CropBox [150 90 -10 10] >>",
+            "<< /Type /Page /Rotate -90 >>",
+            "<< /Type /Page /MediaBox [300 400 100 200] /Resources << /B 1 >> /UserUnit 2.5 >>",
+            "<< /Type /Page /MediaBox [0 0 0 0] /CropBox [500 500 600 600] /Rotate 0 >>",
+        ], "")
+        let d = Doc.open(f)?
+        assert d.page_count() == 3
+        let a = d.page(1)?
+        assert a.media == [0.0, 0.0, 200.0, 100.0] && a.crop == [0.0, 10.0, 150.0, 90.0] && a.rotate == 270 && d.get(a.resources, "A") == Obj.Int(1)
+        let b = d.page(2)?
+        assert b.media == [100.0, 200.0, 300.0, 400.0] && b.crop == b.media && b.rotate == 90 && b.user_unit == 2.5
+        assert d.get(b.resources, "A") is .Null && d.get(b.resources, "B") == Obj.Int(1)
+        let c = d.page(3)?
+        assert c.media == LETTER && c.crop == [500.0, 500.0, 600.0, 600.0] && c.rotate == 0
+    }
+}
+
+test "trees with cycles, holes and wrong counts" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 2 0 R 99 0 R null 4 0 R 5 0 R] /Count 50 >>",
+            "<< /Kids [2 0 R 6 0 R 3 0 R] /Count 1 >>",
+            "<< /Type /Page /Rotate 90 >>",
+            "<< /Type /Pages /Kids [] /Count 4 >>",
+            "<< /Rotate 180 >>",
+        ], "")
+        let d = Doc.open(f)?
+        assert d.page_count() == 2
+        assert d.page(1)?.rotate == 180 && d.page(2)?.rotate == 90 && (try d.page(3)) is .Err(.NoPage)
+    }
+}
+
+test "wide trees" {
+    provide { std.tasks.PoolTasks } {
+        // 3000 kids that are pages, and then with one of them a node of two.
+        for extra in [0u64, 1] {
+            let kids = ""
+            let all: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", ""]
+            for i in 0..3000 {
+                kids.push("${i + 3} 0 R ")
+                all.push(if i == 1500 && extra == 1 { "<< /Kids [3003 0 R 3004 0 R] /Count 2 >>" } else { "<< /Type /Page /UserUnit ${i + 1} >>" })
+            }
+            all.push("<< /UserUnit 0.25 >>")
+            all.push("<< /UserUnit 0.5 >>")
+            all[1] = "<< /Kids [$kids] /Count ${3000 + extra} >>"
+            let f = file_of(all, "")
+            let d = Doc.open(f)?
+            assert d.page_count() == (3000 + extra).to_u32() && !d.tree.walked
+            assert d.page(1500)?.user_unit == 1500.0 && d.page(1502 + extra.to_u32())?.user_unit == 1502.0
+            assert d.page(1501)?.user_unit == (if extra == 1 { 0.25 } else { 1501.0 }) && !d.tree.walked
+        }
+    }
+}
+
+/// A tree of `n` levels, one page at each, packed in object streams that hold every tenth object.
+priv fn deep(n: u64, spoil: u64) -> Vec<u8> {
+    let packs: Vec<(str, str)> = []
+    for _ in 0..80 { packs.push(("", "")) }
+    // 1 the catalog, then the nodes and the pages, shuffled by a multiplication.
+    let total = 1 + 2 * n
+    let place = Vec.filled(total + 1, (0u64, 0u64))
+    let counts = Vec.filled(80, 0u64)
+    for i in 0..total {
+        let num = if i == 0 { 1u64 } else { node_num(i - 1, n) }
+        let body = if i == 0 { "<</Type/Catalog/Pages ${node_num(0, n)} 0 R>>" } else { deep_body(i - 1, n, spoil) }
+        let p = (i * 7) % 80
+        packs[p].0.push("$num ${packs[p].1.len()} ")
+        packs[p].1.push(body)
+        packs[p].1.push("\n")
+        place[num] = (p, counts[p])
+        counts[p] += 1
+    }
+    let b: Vec<u8> = []
+    b.push_str("%PDF-1.7\n")
+    let rows: Vec<u8> = [0, 0, 0, 0, 0, 0]
+    for num in 1..total + 1 {
+        rows.push(2)
+        rows.push_u24_be((total + 1 + place[num].0).to_u32())
+        rows.push_u16_be(place[num].1.to_u16())
+    }
+    for p in 0..80 {
+        rows.push(1)
+        rows.push_u24_be(b.len().to_u32())
+        rows.push_u16_be(0)
+        let text = "${packs[p].0}${packs[p].1}"
+        let z = std.compress.deflate.deflate_zlib(std.bytes.of_str(text))
+        b.push_str("${total + 1 + p} 0 obj\n<< /Type /ObjStm /N ${counts[p]} /First ${packs[p].0.len()} /Filter /FlateDecode /Length ${z.len()} >>\nstream\n")
+        b.push_bytes(z)
+        b.push_str("\nendstream\nendobj\n")
+    }
+    let at = b.len()
+    b.push_str("${total + 81} 0 obj\n<< /Type /XRef /W [1 3 2] /Size ${total + 81} /Root 1 0 R /Length ${rows.len()} >>\nstream\n")
+    b.push_bytes(rows)
+    b.push_str("\nendstream\nendobj\nstartxref\n$at\n%%EOF")
+    b
+}
+/// Thing `i` (even a node, odd its page) of a tree of `n` levels: its object number.
+priv fn node_num(i: u64, n: u64) -> u64 { 2 + (i * 7919) % (2 * n) }
+priv fn deep_body(i: u64, n: u64, spoil: u64) -> str {
+    let k = i / 2
+    if i % 2 == 1 { return "<</Type/Page/Parent ${node_num(i - 1, n)} 0 R/UserUnit ${k + 1}>>" }
+    let own = if k % 1000 == 0 { " /Rotate ${(k / 1000) % 4 * 90}" } else if k == 1234 { "/MediaBox[0 0 7 9]" } else { "" }
+    let last = if k + 1 < n { " ${node_num(i + 2, n)} 0 R" } else { "" }
+    // The spoiled node says so in a way only the general reader understands.
+    let key = if k == spoil { "#4bids" } else { "Kids" }
+    "<< /Type /Pages /$key [${node_num(i + 1, n)} 0 R$last] /Count ${n - k}$own >>"
+}
+test "a tree that is one long way down" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 9000
+        for spoil in [n, 5000u64] {
+            let f = deep(n, spoil)
+            let d = Doc.open(f)?
+            assert !d.repaired && d.page_count() == 9000
+            for p in [1u32, 70, 1234, 1235, 4999, 5000, 5001, 5002, 8999, 9000, 3000] {
+                let x = d.page(p)?
+                assert x.user_unit == p.to_f64()
+                assert x.rotate == (((p - 1) / 1000) % 4 * 90).to_i32()
+                assert x.media == (if p > 1234 { [0.0, 0.0, 7.0, 9.0] } else { LETTER })
+            }
+            assert d.tree.spine.ready && !d.tree.walked
+            // The notes go all the way, or up to the node they cannot read.
+            let w = walk_notes(d.tree.spine.notes, node_num(0, n).to_u32(), n, n - 1)
+            assert w.whole == (spoil == n) && w.steps == (if spoil < n { spoil - 1 } else { n - 1 })
+            assert (try d.page(9001)) is .Err(.NoPage)
+        }
+    }
+}
+
+test "optional content" {
+    provide { std.tasks.PoolTasks } {
+        let f = file_of([
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [3 0 R 4 0 R 5 0 R] /D << /OFF [4 0 R 5 0 R] /AS [<< /Event /View /Category [/View] /OCGs [3 0 R 5 0 R] >>] >> >> >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "<< /Type /OCG /Name (on) >>",
+            "<< /Type /OCG /Name (off) >>",
+            "<< /Type /OCG /Name (auto) /Usage << /View << /ViewState /ON >> >> >>",
+            "[<< /Type /OCMD /OCGs [3 0 R 4 0 R] >> << /Type /OCMD /OCGs [3 0 R 4 0 R] /P /AllOn >> << /Type /OCMD /OCGs 4 0 R /P /AllOff >> << /Type /OCMD /OCGs [4 0 R] /P /AnyOff >> << /Type /OCMD /VE [/And 3 0 R [/Not 4 0 R]] >> << /Type /OCMD /VE [/Or 4 0 R [/Not 3 0 R]] >> << /Type /OCMD >> 7 0 R]",
+            "<< /Type /OCMD /VE [/Not 7 0 R] >>",
+        ], "")
+        let d = Doc.open(f)?
+        assert d.oc_visible(.Ref { num: 3, gen: 0 }) && !d.oc_visible(.Ref { num: 4, gen: 0 }) && d.oc_visible(.Ref { num: 5, gen: 0 })
+        assert !d.oc_visible(d.resolve(.Ref { num: 4, gen: 0 })) && d.oc_visible(.Null)
+        let want = [true, false, true, true, true, false, true]
+        let all = d.resolve(.Ref { num: 6, gen: 0 })
+        for i in 0..7 { assert d.oc_visible(d.at_raw(all, i)) == want[i] }
+        let _ = d.oc_visible(.Ref { num: 7, gen: 0 })
+    }
+}
+
+test "filter chains" {
+    provide { std.tasks.PoolTasks } {
+        let z = std.compress.deflate.deflate_zlib(b"hello hello hello")
+        let y = std.compress.deflate.deflate_zlib(z)
+        let b: Vec<u8> = []
+        b.push_str("%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj 2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj 3 0 obj <</Type/Page>> endobj\n5 0 obj [/Fl 6 0 R] endobj 6 0 obj /FlateDecode endobj\n4 0 obj << /Filter 5 0 R /DecodeParms [null null] /Length ${y.len()} >> stream\r\n")
+        b.push_bytes(y)
+        b.push_str("\r\nendstream endobj 7 0 obj << /Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 0 >>] /Length ${z.len()} >> stream\n")
+        b.push_bytes(z)
+        b.push_str("\nendstream endobj trailer << /Root 1 0 R >>")
+        let d = Doc.open(b)?
+        let r = d.stream(.Ref { num: 4, gen: 0 }, 1000)
+        assert r.data == b"hello hello hello" && r.complete && r.codec is .None
+        let s = d.stream(.Ref { num: 7, gen: 0 }, 1000)
+        assert s.data == b"hello hello hello" && s.codec is .Dct { transform } && transform == 0
+        let (at, len, flate) = d.stream_raw(.Ref { num: 4, gen: 0 })
+        assert len == y.len() && !flate && std.bytes.eq(b[at..at + len], y)
+        let (i, _) = d.parse_inline(b"<< /F /Fl >>", 0)
+        assert d.decode_with(i, z, 5).data == b"hello"
+        assert d.stream(.Int(3), 10).data.len() == 0
+    }
+}

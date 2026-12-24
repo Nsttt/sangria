@@ -1,4 +1,6 @@
 Package {
     name: "cos"
+    // The command-line probe: `blood build cos.probe.main`.
+    entry: "cos.probe.main"
     deps: [ Dep { name: "codec" }, ]
 }

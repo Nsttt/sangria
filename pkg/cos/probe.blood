@@ -1,0 +1,132 @@
+/// A command-line probe: opens files, walks to pages and decodes what they use.
+/// `probe [-q] [-c] [-p N,N...] FILE...`: one line per file, with times in microseconds. `-q` finds the pages and
+/// decodes nothing; `-c` also checks the whole page tree: that every page is there, and that a walk through all of it
+/// finds as many as /Count said.
+namespace cos.probe
+
+@derive(Copy) priv struct Totals { streams: u64, bytes: u64, broken: u64, objects: u64, images: u64, sum: u64 }
+/// Streams one page may decode, and bytes of each: a probe is no place to wait for a bomb.
+priv const MAX_STREAMS: u64 = 400
+priv const MAX_BYTES: u64 = 0x400_0000
+
+/// Decodes every stream reachable from `root` in a few levels, breadth first.
+priv fn visit(mut d: cos.Doc, root: cos.Obj, mut t: Totals) needs { std.tasks.Tasks } {
+    let queue: Vec<(cos.Obj, u32)> = [(root, 0)]
+    let seen: Set<u32> = Set.new()
+    let at: u64 = 0
+    while at < queue.len() && queue.len() < 50_000 {
+        let (raw, depth) = queue[at]
+        at += 1
+        if raw is .Ref { num, .. } && !seen.insert(num) { continue }
+        let o = d.resolve(raw)
+        t.objects += 1
+        if o is .Stream(_) && t.streams < MAX_STREAMS {
+            let r = d.stream(o, MAX_BYTES)
+            t.streams += 1
+            t.bytes += r.data.len()
+            if !r.complete { t.broken += 1 }
+            if !(r.codec is .None) { t.images += 1 }
+            for i in 0..std.num.min(r.data.len(), 64) { t.sum = (t.sum * 31 + r.data[i].to_u64()) & 0xffff_ffff }
+        }
+        if depth >= 6 { continue }
+        for i in 0..d.dict_len(o) {
+            let (k, v) = d.dict_at(o, i)
+            if k != "Parent" && k != "P" && !(v is .Null | .Int(_) | .Real(_) | .Bool(_)) { queue.push((v, depth + 1)) }
+        }
+        for i in 0..d.arr_len(o) {
+            let v = d.at_raw(o, i)
+            if v is .Ref { .. } | .Arr(_) | .Dict(_) { queue.push((v, depth + 1)) }
+        }
+    }
+}
+
+priv fn probe(data: [u8], pages: Vec<u32>, quick: bool, census: bool) -> str needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let opened = try cos.Doc.open(data)
+    let t1 = std.perf.now_ns()
+    let why = if opened is .Err(e) { name_of(e) } else { "" }
+    let .Ok(d) = opened else { return "FAIL $why" }
+    let n = d.page_count()
+    let t2 = std.perf.now_ns()
+    let line = "ok n=$n open=${(t1 - t0) / 1000} count=${(t2 - t1) / 1000}"
+    for p in pages {
+        let a = std.perf.now_ns()
+        let got = try d.page(p)
+        let b = std.perf.now_ns()
+        let .Ok(page) = got else {
+            line.push(" p$p=none:${(b - a) / 1000}")
+            continue
+        }
+        let m = page.crop
+        line.push(" p$p=${(b - a) / 1000}us ${m[0]},${m[1]},${m[2]},${m[3]} r${page.rotate} u${page.user_unit}")
+        if quick { continue }
+        let t = Totals { streams: 0, bytes: 0, broken: 0, objects: 0, images: 0, sum: 0 }
+        let c = d.get_raw(page.obj, "Contents")
+        visit(mut d, c, mut t)
+        let own = t.bytes
+        visit(mut d, page.resources, mut t)
+        let an = d.get_raw(page.obj, "Annots")
+        visit(mut d, an, mut t)
+        let e = std.perf.now_ns()
+        line.push(" text=$own objs=${t.objects} streams=${t.streams} bytes=${t.bytes} broken=${t.broken} images=${t.images} sum=${t.sum} in ${(e - b) / 1000}")
+    }
+    if census {
+        let missing: u64 = 0
+        for k in 1..n + 1 { if (try d.page(k)) is .Err(_) { missing += 1 } }
+        let beyond = (try d.page(n + 1)) is .Ok(_)
+        let after = d.page_count()
+        let e = std.perf.now_ns()
+        line.push(if missing == 0 && !beyond && after == n { " census=good" } else { " census=BAD missing=$missing beyond=$beyond walked=$after" })
+        line.push(" in ${(e - t2) / 1000}")
+    }
+    line
+}
+priv fn name_of(e: cos.Error) -> str {
+    match e {
+        .NotPdf => "NotPdf"
+        .Malformed => "Malformed"
+        .NeedsPassword => "NeedsPassword"
+        .TooDeep => "TooDeep"
+        .TooBig => "TooBig"
+        .NoPage => "NoPage"
+    }
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let pages: Vec<u32> = [1]
+    let quick = false
+    let census = false
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-q" {
+            quick = true
+        } else if args[i] == "-c" {
+            census = true
+        } else if args[i] == "-p" && i + 1 < args.len() {
+            i += 1
+            pages.clear()
+            for x in args[i].split(",") { pages.push((std.num.parse_u64(x) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u32()) }
+        } else {
+            let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[i]))?
+            let line = probe(m.view_of(), pages, quick, census)
+            std.ReadMap.close(move m)?
+            std.sys.Stdio.write_out("${args[i]}: $line\n")?
+        }
+        i += 1
+    }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read $path")
+                1
+            }
+            std.os.Errno { .. } => 1
+        }
+    }
+}
