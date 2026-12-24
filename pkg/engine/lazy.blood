@@ -25,7 +25,7 @@ fn reach(p: geo.Path, m: geo.Mat, pen: Option<rast.Stroke>) -> geo.IRect {
 }
 
 fn flat(p: geo.Path, q: Pending) -> rast.Edges {
-    if q.pen is .Some(k) { rast.stroke(p, k, q.m, TOL, 1.0) } else { rast.flatten_in(p, q.m, TOL, q.view) }
+    if q.pen is .Some(k) { rast.stroke(p, k, q.m, TOL, if k.width == 0.0 { 1.0 } else { 0.0 }) } else { rast.flatten_in(p, q.m, TOL, q.view) }
 }
 
 /// Fewer shapes than this are not worth waking the workers for.
