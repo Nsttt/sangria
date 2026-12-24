@@ -19,7 +19,6 @@ priv const DIST_SLOW: u64 = 0x1000
 priv const LITS_AT: u64 = 29
 /// Widest main table: 12 bits. Short streams get narrower ones, which cost less to set up.
 priv const MAIN_BITS: u64 = 12
-priv const MAIN_SIZE: u64 = 1u64 << MAIN_BITS
 priv const DIST_BITS: u64 = 10
 priv const WINDOW: u64 = 32_768
 /// Literal-only entries still copy one lane, from this far back: always decoded, never close

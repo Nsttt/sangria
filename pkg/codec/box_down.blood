@@ -38,7 +38,8 @@ impl RowFold for BoxDown {
             if s.sums.len() == 0 { s.top = o }
             s.at = o
             s.until = (o + 1) * s.height / s.out_h
-            for _ in s.sums.len()..(o + 1 - s.top) * s.out_w * s.colors { s.sums.push(0) }
+            let need = (o + 1 - s.top) * s.out_w * s.colors
+            if s.sums.len() < need { s.sums.append_move(Vec.filled<u32>(need - s.sums.len(), 0)) }
         }
         let from = (s.at - s.top) * s.out_w * s.colors
         let to = from + s.out_w * s.colors
@@ -57,15 +58,9 @@ impl RowFold for BoxDown {
         }
         if next.top < s.top { return }
         let skip = (next.top - s.top) * s.out_w * s.colors
-        for i in 0..next.sums.len() {
-            let k = skip + i
-            if k < s.sums.len() {
-                s.sums[k] = s.sums[k] + next.sums[i]
-            } else {
-                while s.sums.len() < k { s.sums.push(0) }
-                s.sums.push(next.sums[i])
-            }
-        }
+        let need = skip + next.sums.len()
+        if s.sums.len() < need { s.sums.append_move(Vec.filled<u32>(need - s.sums.len(), 0)) }
+        for i in 0..next.sums.len() { s.sums[skip + i] = s.sums[skip + i] + next.sums[i] }
         s.until = 0
     }
 }

@@ -311,7 +311,6 @@ priv fn row_paeth(mut d: [u8], stride: u64, row: u64, bpp: u64) {
 /// With b (up) and c (up-left) known, Paeth's choice only depends on where `a` lies: far from both on either side, or
 /// on the other side of b from c, it is `a`; then there is a band next to c where it is c, and b for the rest.
 /// The band edges are plain bytes, so a pixel costs four compares and two selects.
-@derive(Copy)
 priv struct Bands { below: simd<u8, 16>, over: simd<u8, 16>, c_below: simd<u8, 16>, c_over: simd<u8, 16>, x: simd<u8, 16>, bx: simd<u8, 16>, cx: simd<u8, 16> }
 
 @inline(always)

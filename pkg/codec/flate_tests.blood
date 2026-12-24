@@ -1,0 +1,259 @@
+namespace codec
+
+/// Bytes with runs, repeats near and far, text and noise, so that every kind of block and match turns up.
+@overflow(wrap)
+priv fn sample(seed: u64, n: u64) -> Vec<u8> {
+    let r = Lcg { s: seed }
+    let d: Vec<u8> = []
+    while d.len() < n {
+        let kind = roll(mut r) % 7
+        let len = roll(mut r) % 700 + 1
+        if kind == 0 {
+            let b = roll(mut r).to_u8()
+            for _ in 0..len { d.push(b) }
+        } else if kind == 1 {
+            for _ in 0..len { d.push(roll(mut r).to_u8()) }
+        } else if kind == 2 && d.len() > 10 {
+            let back = roll(mut r) % (if d.len() > 32_768 { 32_768u64 } else { d.len() }) + 1
+            for _ in 0..len { d.push(d[d.len() - back]) }
+        } else if kind == 3 && d.len() > 40 {
+            let back = roll(mut r) % 33 + 1
+            for _ in 0..len { d.push(d[d.len() - back]) }
+        } else {
+            for _ in 0..len { d.push("0123456789 .lmTj\n(-"[..].byte(roll(mut r) % 19)) }
+        }
+    }
+    d.truncate(n)
+    d
+}
+
+priv fn check_inflate(z: [u8], want: [u8]) -> bool {
+    let out: Vec<u8> = [7, 7, 7]
+    let ok = inflate(z, 1u64 << 40, mut out)
+    ok && out.len() == want.len() + 3 && out.view_of()[3..] == want
+}
+
+test "inflate undoes every level of the standard encoder" {
+    for n in [0u64, 1, 2, 3, 10, 127, 128, 129, 300, 5000, 70_000, 200_000] {
+        let d = sample(n + 1, n)
+        for level in [0u8, 1, 3, 6, 9] {
+            assert check_inflate(std.compress.deflate.deflate_zlib_level(d, level), d)
+            assert check_inflate(std.compress.deflate.deflate_level(d, level), d)
+        }
+    }
+}
+
+test "inflate stops exactly at max_out and says so" {
+    let d = sample(5, 40_000)
+    let z = std.compress.deflate.deflate_zlib_level(d, 6)
+    for most in [0u64, 1, 100, 257, 39_999] {
+        let out: Vec<u8> = []
+        assert !inflate(z, most, mut out)
+        assert out == d.view_of()[..most]
+    }
+    let out: Vec<u8> = []
+    assert inflate(z, 40_000, mut out) && out == d
+}
+
+test "a cut or damaged stream keeps what came before" {
+    let d = sample(6, 60_000)
+    let z = std.compress.deflate.deflate_zlib_level(d, 6)
+    for cut in [0u64, 1, 2, 5, 60, 1000, 9000] {
+        let out: Vec<u8> = []
+        assert !inflate(z.view_of()[..cut], 1u64 << 40, mut out)
+        assert d.view_of()[..out.len()] == out
+        // Nearly everything that was there comes out.
+        assert cut < 9000 || out.len() > 10_000
+    }
+    let r = Lcg { s: 1 }
+    for _ in 0..200u64 {
+        let bad = z.clone()
+        for _ in 0..3u64 { bad[roll(mut r) % bad.len()] = roll(mut r).to_u8() }
+        let a: Vec<u8> = []
+        let _ = inflate(bad, 200_000, mut a)
+        assert a.len() <= 200_000
+    }
+    for n in 0..300u64 {
+        let junk: Vec<u8> = []
+        for _ in 0..n { junk.push(roll(mut r).to_u8()) }
+        let a: Vec<u8> = []
+        let _ = inflate(junk, 100_000, mut a)
+        assert a.len() <= 100_000
+    }
+}
+
+test "header repairs: raw data, a broken check, a preset dictionary bit" {
+    let d = sample(8, 3000)
+    let z = std.compress.deflate.deflate_zlib_level(d, 6)
+    let bent = z.clone()
+    bent[1] = bent[1] ^ 1
+    assert check_inflate(bent, d)
+    let stored = std.compress.deflate.deflate_level(d, 0)
+    assert check_inflate(stored, d)
+}
+
+/// The parallel decoder in tiny pieces must give the serial one's bytes, whatever the input.
+priv fn check_pieces(z: [u8], most: u64, piece: u64) -> bool needs { std.tasks.Tasks } {
+    let a: Vec<u8> = [1]
+    let b: Vec<u8> = [1]
+    let x = inflate(z, most, mut a)
+    let y = inflate_pieces(z, most, Cut { piece }, mut b)
+    x == y && a == b
+}
+
+test "pieces decoded in parallel join into the serial result" {
+    provide { std.tasks.PoolTasks } {
+        let d = sample(11, 900_000)
+        for level in [1u8, 6, 9] {
+            let z = std.compress.deflate.deflate_zlib_level(d, level)
+            for piece in [2_000u64, 9_000, 40_000, 200_000] { assert check_pieces(z, 1u64 << 40, piece) }
+            assert check_pieces(z, 500_001, 9_000) && check_pieces(z.view_of()[..z.len() / 2], 1u64 << 40, 9_000)
+        }
+        // Stored blocks alone, which nothing can guess at, and a stream that expands a lot.
+        assert check_pieces(std.compress.deflate.deflate_zlib_level(d, 0), 1u64 << 40, 20_000)
+        assert check_pieces(std.compress.deflate.deflate_zlib_level(Vec.zeroed_u8(3_000_000), 6), 1u64 << 40, 500)
+    }
+}
+
+test "one worker alone finishes the job" {
+    // A worker that waited for another one would hang here.
+    provide { std.tasks.PoolTasks } {
+        let d = sample(14, 300_000)
+        let z = std.compress.deflate.deflate_zlib_level(d, 6)
+        let out: Vec<u8> = []
+        assert inflate_pieces(z, 1u64 << 40, Cut { piece: 5_000, workers: 1 }, mut out) && out == d
+        out.clear()
+        assert inflate_pieces(z, 1u64 << 40, Cut { piece: 5_000, workers: 2 }, mut out) && out == d
+    }
+}
+
+test "damage gives the same bytes in parallel" {
+    provide { std.tasks.PoolTasks } {
+        let d = sample(12, 400_000)
+        let z = std.compress.deflate.deflate_zlib_level(d, 6)
+        let r = Lcg { s: 3 }
+        for _ in 0..40u64 {
+            let bad = z.clone()
+            bad[roll(mut r) % bad.len()] = roll(mut r).to_u8()
+            assert check_pieces(bad, 1_000_000, 8_000)
+        }
+    }
+}
+
+priv struct Join { all: Vec<u8>, stop: u64 }
+impl ByteSink for Join {
+    fn take(mut s: Self, bytes: [u8]) -> bool {
+        s.all.push_bytes(bytes)
+        s.all.len() < s.stop
+    }
+    fn fresh(proto: Self) -> Self { Join { all: [], stop: proto.stop } }
+}
+
+test "a stream reaches its sink in order and stops when told to" {
+    provide { std.tasks.PoolTasks } {
+        let d = sample(13, 1_500_000)
+        let z = std.compress.deflate.deflate_zlib_level(d, 6)
+        let (s, n, ok) = inflate_stream(z, 1u64 << 40, Join { all: [], stop: std.u64.MAX })
+        assert ok && n == d.len() && s.all == d
+        let (t, _, whole) = inflate_stream(z, 1u64 << 40, Join { all: [], stop: 1000 })
+        assert !whole && t.all.len() >= 1000 && d.view_of()[..t.all.len()] == t.all
+    }
+}
+
+/// Keeps every row it sees.
+priv struct Keep { from: u64 = std.u64.MAX, all: Vec<u8>, rows: u64 = 0, sound: bool = true }
+impl RowFold for Keep {
+    fn fresh(_proto: Self) -> Self { Keep { all: [] } }
+    fn row(mut s: Self, y: u64, data: [u8]) {
+        if s.rows == 0 { s.from = y }
+        s.sound = s.sound && y == s.from + s.rows
+        s.rows += 1
+        s.all.push_bytes(data)
+    }
+    fn join(mut s: Self, move next: Self) {
+        if next.rows == 0 { return }
+        if s.rows == 0 { s.from = next.from }
+        s.sound = s.sound && next.sound && next.from == s.from + s.rows
+        s.rows += next.rows
+        s.all.push_bytes(next.all)
+    }
+}
+
+priv fn check_rows(seed: u64, predictor: i64, columns: u64, colors: u64, bytes: u64, piece: u64, only: u8) -> bool needs { std.tasks.Tasks } {
+    let d = sample(seed, bytes)
+    let stride = columns * colors + 1
+    if predictor >= 10 {
+        let r = Lcg { s: seed }
+        let i: u64 = 0
+        while i < d.len() {
+            d[i] = if only < 5 { only } else { (roll(mut r) % 5).to_u8() }
+            i += stride
+        }
+    }
+    let z = std.compress.deflate.deflate_zlib_level(d, 1)
+    let want = d.clone()
+    let _ = unpredict(mut want, predictor, colors.to_i64(), 8, columns.to_i64())
+    let plan = RowPlan { predictor, colors: colors.to_i64(), bpc: 8, columns: columns.to_i64() }
+    let (k, rows, ok) = rows_in_pieces(z, plan, Cut { piece }, Keep { all: [] })
+    // The fold gets whole rows: a short last one is filled up.
+    ok && k.sound && k.rows == rows && k.all.len() >= want.len() && k.all.len() < want.len() + stride && k.all.view_of()[..want.len()] == want
+}
+
+test "rows folded in parallel are the rows of the picture" {
+    provide { std.tasks.PoolTasks } {
+        assert check_rows(21, 15, 601, 3, 700_000, 9_000, 9)
+        assert check_rows(22, 15, 601, 3, 700_123, 9_000, 4)
+        assert check_rows(23, 15, 33_000, 3, 800_000, 5_000, 9)
+        assert check_rows(24, 12, 40, 1, 300_000, 9_000, 3)
+        assert check_rows(25, 2, 300, 4, 400_000, 9_000, 9)
+        assert check_rows(26, 1, 500, 3, 400_000, 9_000, 9)
+        assert check_rows(27, 15, 100, 3, 200, 9_000, 9)
+    }
+}
+
+test "the box average is the plain average" {
+    provide { std.tasks.PoolTasks } {
+        for colors in [1u64, 3, 4] {
+            let (w, h, ow, oh) = (331u64, 200u64, 17u64, 9u64)
+            let d = sample(30 + colors, w * h * colors)
+            let z = std.compress.deflate.deflate_zlib_level(d, 6)
+            let Some(b) = BoxDown.new(w, h, colors, ow, oh) else { fail std.NotFound {} }
+            let (got, rows, _) = rows_in_pieces(z, RowPlan { colors: colors.to_i64(), columns: w.to_i64() }, Cut { piece: 9_000 }, b)
+            assert rows == h
+            let out = got.finish()
+            let same = true
+            for y in 0..oh {
+                for x in 0..ow {
+                    for c in 0..colors {
+                        let sum: u64 = 0
+                        let n: u64 = 0
+                        for sy in y * h / oh..(y + 1) * h / oh {
+                            for sx in x * w / ow..(x + 1) * w / ow {
+                                sum += d[(sy * w + sx) * colors + c].to_u64()
+                                n += 1
+                            }
+                        }
+                        same = same && out[(y * ow + x) * colors + c].to_u64() == (sum + n / 2) / n
+                    }
+                }
+            }
+            assert same
+        }
+        assert BoxDown.new(10, 10, 3, 11, 5) is .None
+    }
+}
+
+test "the public parallel calls on a stream big enough for them" {
+    provide { std.tasks.PoolTasks } {
+        // Skewed noise: it hardly shrinks, but still makes Huffman blocks.
+        let r = Lcg { s: 17 }
+        let d: Vec<u8> = []
+        for _ in 0..2_100_000u64 { d.push((roll(mut r) % 11 * (roll(mut r) % 23)).to_u8()) }
+        let z = std.compress.deflate.deflate_zlib_level(d, 1)
+        assert z.len() >= PAR_MIN
+        let out: Vec<u8> = [5]
+        assert inflate_par(z, 1u64 << 40, mut out) && out.view_of()[1..] == d
+        let (k, rows, ok) = inflate_rows(z, RowPlan { colors: 3, columns: 700, rows: 1000 }, Keep { all: [] })
+        assert ok && rows == 1000 && k.sound && k.all == d.view_of()[..2_100_000]
+    }
+}

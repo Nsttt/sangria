@@ -2,7 +2,7 @@
 namespace codec
 
 /// Below this many compressed bytes, handing work around costs more than it saves.
-priv const PAR_MIN: u64 = 768u64 << 10
+priv const PAR_MIN: u64 = 1536u64 << 10
 
 /// Receives a decoded stream. Calls come one at a time and in stream order, though not always from
 /// the same thread. `false` stops the decoding.
@@ -12,19 +12,22 @@ pub trait ByteSink {
     fn fresh(proto: Self) -> Self from {};
 }
 
-priv struct Feed<C> { sink: C }
+/// `sink` holds one, always.
+priv struct Feed<C> { sink: Vec<C> }
 impl<C: ByteSink> Stage for Feed<C> {
-    fn fresh(proto: Self) -> Self { Feed<C> { sink: ByteSink.fresh(proto.sink) } }
+    fn fresh(proto: Self) -> Self { Feed<C> { sink: [ByteSink.fresh(proto.sink[0])] } }
     fn work(mut _s: Self, mut _buf: Vec<u8>, _head: u64, _len: u64, _offset: u64) {}
-    fn merge(mut s: Self, move _next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool { ByteSink.take(mut s.sink, buf.view_of()[head..len]) }
+    fn merge(mut s: Self, move _next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool { ByteSink.take(mut s.sink[0], buf.view_of()[head..len]) }
 }
 
-/// Decodes a zlib or raw DEFLATE stream of any size on every worker, in bounded memory (a few tens of
-/// megabytes per worker at most), handing the bytes to `sink` in order. Returns the sink, the number of bytes
+/// Decodes a zlib or raw DEFLATE stream of any size on every worker, in bounded memory (tens of megabytes
+/// per worker, and about a gigabyte in all at the very worst), handing the bytes to `sink` in order. Returns the sink, the number of bytes
 /// decoded and whether the stream was whole. The bytes are exactly those of [[inflate]].
 pub fn inflate_stream<C: ByteSink + std.Portable + std.Storable + std.Shareable>(input: [u8], max_out: u64, sink: C) -> (C, u64, bool) needs { std.tasks.Tasks } {
-    let (s, made, ok) = run_stage(input, zlib_skip(input) * 8, max_out, Feed<C> { sink: ByteSink.fresh(sink) })
-    (move s.sink, made, ok)
+    let (feed, made, ok) = run_stage(input, zlib_skip(input) * 8, max_out, Cut {}, Feed<C> { sink: [ByteSink.fresh(sink)] })
+    let s = move feed
+    let Some(got) = s.sink.try_pop() else { return (ByteSink.fresh(sink), made, ok) }
+    (move got, made, ok)
 }
 
 priv struct Part { bytes: Vec<u8>, head: u64, len: u64, at: u64 }
@@ -40,12 +43,16 @@ impl Stage for Gather {
 }
 
 /// Same result as [[inflate]], using every worker on large streams.
-@overflow(wrap)
 pub fn inflate_par(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool needs { std.tasks.Tasks } {
     if input.len() < PAR_MIN || std.tasks.Tasks.width() < 2 { return inflate(input, max_out, mut out) }
-    let (g, made, ok) = run_stage(input, zlib_skip(input) * 8, max_out, Gather { parts: [] })
+    inflate_pieces(input, max_out, Cut {}, mut out)
+}
+
+@overflow(wrap)
+priv fn inflate_pieces(input: [u8], max_out: u64, cut: Cut, mut out: Vec<u8>) -> bool needs { std.tasks.Tasks } {
+    let (g, made, ok) = run_stage(input, zlib_skip(input) * 8, max_out, cut, Gather { parts: [] })
     let base = out.len()
-    out.resize_u8(base + made, 0)
+    if base == 0 { out = Vec.zeroed_u8(made) } else { out.resize_u8(base + made, 0) }
     let parts: [Part] = g.parts
     std.tasks.par_for_chunks_mut(mut out.slice_mut(base, base + made), 1u64 << 20) { i, mut dst => copy_parts(parts, i << 20, mut dst) }
     ok

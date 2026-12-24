@@ -164,6 +164,11 @@ priv fn finish_row<T: RowFold>(mut s: Rows<T>, mut value: T) {
 /// A last row that is cut short is filled up with zeros.
 @overflow(wrap)
 pub fn inflate_rows<T: RowFold + std.Portable + std.Storable + std.Shareable>(input: [u8], plan: RowPlan, fold: T) -> (T, u64, bool) needs { std.tasks.Tasks } {
+    rows_in_pieces(input, plan, Cut {}, fold)
+}
+
+@overflow(wrap)
+priv fn rows_in_pieces<T: RowFold + std.Portable + std.Storable + std.Shareable>(input: [u8], plan: RowPlan, cut: Cut, fold: T) -> (T, u64, bool) needs { std.tasks.Tasks } {
     let png = plan.predictor >= 10 && plan.predictor <= 15
     let Some(shape) = shape_of(plan.colors, plan.bpc, plan.columns) else { return (RowFold.fresh(fold), 0, false) }
     if shape.row > (1u64 << 28) { return (RowFold.fresh(fold), 0, false) }
@@ -171,7 +176,7 @@ pub fn inflate_rows<T: RowFold + std.Portable + std.Storable + std.Shareable>(in
         s: shape, png, tiff: plan.predictor == 2, rows: plan.rows, stride: shape.row + (if png { 1u64 } else { 0u64 }),
         value: [RowFold.fresh(fold)], above: [], carry: [],
     }
-    let (s, _, whole) = run_stage(input, zlib_skip(input) * 8, 1u64 << 60, proto)
+    let (s, _, whole) = run_stage(input, zlib_skip(input) * 8, 1u64 << 60, cut, proto)
     let all = move s
     let Some(v) = all.value.try_pop() else { return (RowFold.fresh(fold), 0, false) }
     let value = move v

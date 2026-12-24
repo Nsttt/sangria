@@ -10,9 +10,9 @@
 namespace codec
 
 priv const CHUNK_MIN: u64 = 128u64 << 10
-priv const CHUNK_MAX: u64 = 2u64 << 20
-/// Most bytes in one piece, so that a tiny input that expands a lot cannot fill the memory.
-priv const PIECE_MAX: u64 = 24u64 << 20
+priv const CHUNK_MAX: u64 = 1536u64 << 10
+/// Most bytes in one piece (in cells, twice the memory), so that a small input that expands a lot cannot fill it.
+priv const PIECE_MAX: u64 = 12u64 << 20
 /// Slots only a gap may take, so the frontier can always move.
 priv const RESERVE: u64 = 2
 
@@ -103,7 +103,7 @@ priv fn decode_chunk(input: [u8], mut s: Slot, from: u64, until: u64) {
         run_cells(input, mut s.z[0], mut s.cells, mut pos, stop, until)
         s.marked = pos - WINDOW
         s.len = s.marked
-        if pos < stop || s.marked * 2 >= PIECE_MAX { return }
+        if pos < stop || s.marked >= PIECE_MAX { return }
         if s.marked >= WINDOW && !has_mark(s.cells.view_of()[(pos - WINDOW) * 2..pos * 2]) { break }
     }
     let n = s.marked
@@ -402,13 +402,17 @@ priv fn par_worker<S: Stage + std.Portable + std.Storable + std.Shareable>(input
     }
 }
 
+/// How to cut the work: compressed bytes to a chunk, and workers. 0 lets the size of the stream and the machine decide.
+@derive(Copy)
+priv struct Cut { piece: u64 = 0, workers: u64 = 0 }
+
 /// Decodes `input` from bit `from`, at most `max` bytes, through `proto`'s stage. Returns the merged
 /// total, the bytes made and whether the stream was whole.
 @overflow(wrap)
-priv fn run_stage<S: Stage + std.Portable + std.Storable + std.Shareable>(input: [u8], from: u64, max: u64, proto: S) -> (S, u64, bool) needs { std.tasks.Tasks } {
-    let width = std.tasks.Tasks.width()
-    let chunk = input.len() / (width * 8)
-    if chunk < CHUNK_MIN { chunk = CHUNK_MIN }
+priv fn run_stage<S: Stage + std.Portable + std.Storable + std.Shareable>(input: [u8], from: u64, max: u64, cut: Cut, proto: S) -> (S, u64, bool) needs { std.tasks.Tasks } {
+    let width = if cut.workers > 0 { 4u64 } else { std.tasks.Tasks.width() }
+    let chunk = if cut.piece > 0 { cut.piece } else { input.len() / (width * 8) }
+    if cut.piece == 0 && chunk < CHUNK_MIN { chunk = CHUNK_MIN }
     if chunk > CHUNK_MAX { chunk = CHUNK_MAX }
     let chunks = if width < 2 { 0u64 } else { input.len() / chunk }
     let slots = if chunks == 0 { 2u64 } else { width * 2 + 4 }
@@ -422,7 +426,7 @@ priv fn run_stage<S: Stage + std.Portable + std.Storable + std.Shareable>(input:
     let stop = std.sync.Atomic.new(false)
     advance(mut h, jobs)
     let _ = hub.try_send(move h)
-    std.tasks.parallel_for(if chunks == 0 { 1u64 } else { width }) { _ => par_worker(input, jobs, hub, stop, proto) }
+    std.tasks.parallel_for(if chunks == 0 { 1u64 } else if cut.workers > 0 { cut.workers } else { width }) { _ => par_worker(input, jobs, hub, stop, proto) }
     let last = (try hub.recv()).ok()
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move hub)
