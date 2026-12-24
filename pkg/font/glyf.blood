@@ -26,18 +26,35 @@ priv fn glyf_outline(d: [u8], s: Sfnt, gid: u32, mut out: geo.Path) {
     let (at, end) = glyf_range(d, s, gid)
     if end - at < 10 { return }
     // The left side bearing places the glyph, whatever the coordinates say (`head` flag bit 1 is not trusted).
-    let shift: f64 = 0.0
-    if s.hmetrics > 0 {
-        let h = s.hmetrics.to_u64()
-        let g = gid.to_u64()
-        let b: u64 = if g < h { g * 4 + 2 } else { h * 4 + (g - h) * 2 }
-        if b + 2 <= s.hmtx_len { shift = (rs16(d, s.hmtx + b) - rs16(d, at + 2)).to_f64() * s.scale }
-    }
+    let shift = glyf_shift(d, s, gid, 0).to_f64() * s.scale
     let left = GlyfBudget {}
     let had = (out.ops.len(), out.pts.len())
     glyf_emit(d, s, gid, Xform { a: s.scale, b: 0.0, c: 0.0, d: s.scale, e: shift, f: 0.0 }, 0, mut left, mut out)
     // A glyph made of itself draws nothing, as in other readers.
     if left.endless { out.ops.truncate(had.0); out.pts.truncate(had.1) }
+}
+
+/// How far the left side bearing moves a glyph: bearing minus the xMin of its header. A composite with a USE_MY_METRICS part
+/// takes both from that part, so an accented letter sits where the letter does.
+priv fn glyf_shift(d: [u8], s: Sfnt, gid: u32, depth: u32) -> i32 {
+    let (at, end) = glyf_range(d, s, gid)
+    if end - at < 10 || s.hmetrics == 0 { return 0 }
+    if rs16(d, at) < 0 && depth < GLYF_DEPTH {
+        let p = at + 10
+        let parts: u32 = 0
+        while p + 4 <= end && parts < 64 {
+            let c = glyf_component(d, p)
+            if rd16(d, p) & 0x200 != 0 { return glyf_shift(d, s, c.gid, depth + 1) }
+            parts += 1
+            if !c.more { break }
+            p = c.next
+        }
+    }
+    let h = s.hmetrics.to_u64()
+    let g = gid.to_u64()
+    let b: u64 = if g < h { g * 4 + 2 } else { h * 4 + (g - h) * 2 }
+    if b + 2 > s.hmtx_len { return 0 }
+    rs16(d, s.hmtx + b) - rs16(d, at + 2)
 }
 
 priv fn glyf_emit(d: [u8], s: Sfnt, gid: u32, m: Xform, depth: u32, mut left: GlyfBudget, mut out: geo.Path) {
