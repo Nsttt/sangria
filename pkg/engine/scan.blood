@@ -373,11 +373,32 @@ fn find_tokens(s: [u8], from: u64, to: u64, mut out: Vec<u32>) -> u64 {
     let n: u64 = 0
     let i = from
     let dst = out.items.slice_mut(0, MARKS)
+    let len = s.len()
+    if len > (1u64 << 40) || dst.len() < MARKS { return 0 }
+    while i < to && i + 64 <= len {
+        let bits: u64 = 0
+        for q in 0..4u64 {
+            let v = std.simd.u8x16.load(s, i + q * 16)
+            let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
+            let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
+            prev = k
+            bits |= (start != zero).bitmask().to_u64() << (q * 16).to_u32()
+        }
+        if n >= MARKS - 64 { break }
+        let c = bits.popcount()
+        for q in 0..8u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+        if c > 8 {
+            for q in 8..16u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+            if c > 16 { for q in 16..c { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 } }
+        }
+        n += c
+        i += 64
+    }
     while i < to {
         let bits: u64 = 0
         for q in 0..4u64 {
             let p = i + q * 16
-            let v = if p + 16 <= s.len() { std.simd.u8x16.load(s, p) } else if p < s.len() { std.simd.u8x16.load_tail(s, p, 32) } else { std.simd.u8x16.splat(32) }
+            let v = if p < len { std.simd.u8x16.load_tail(s, p, 32) } else { std.simd.u8x16.splat(32) }
             let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
             let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
             prev = k
@@ -495,6 +516,20 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
             let (x, y) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
             if m.path == 0 { m.begin(done) }
             m.move_to(x, y)
+        } else if op == 'h' && m.path == 1 {
+            let p = m.start
+            m.line_to(p[0], p[1])
+        } else if op == 'f' && m.path == 1 && !m.clipping && m.fill_small() {
+            m.path = 0
+        } else if (op == 'v' || op == 'y') && have >= 4 && have <= 16 && m.path == 1 {
+            let (x1, y1) = m.s.ctm.apply(num[(have - 4) & 15], num[(have - 3) & 15])
+            let (x2, y2) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
+            if op == 'v' { let c0 = m.cur; m.curve_to(c0[0], c0[1], x1, y1, x2, y2) } else { m.curve_to(x1, y1, x2, y2, x2, y2) }
+        } else if op == 'c' && have >= 6 && have <= 16 && m.path == 1 {
+            let (x1, y1) = m.s.ctm.apply(num[(have - 6) & 15], num[(have - 5) & 15])
+            let (x2, y2) = m.s.ctm.apply(num[(have - 4) & 15], num[(have - 3) & 15])
+            let (x3, y3) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
+            m.curve_to(x1, y1, x2, y2, x3, y3)
         } else {
             m.other(op, s, done, a, i, num, have, name)
             if m.bad != 0 { return 0 }
