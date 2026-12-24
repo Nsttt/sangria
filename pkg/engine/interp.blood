@@ -81,6 +81,7 @@ pub struct Ctx {
     stopped: bool = false,
     /// Memory the flattened shapes take.
     edge_bytes: u64 = 0,
+    most_edges: u64 = MOST_EDGES,
 }
 fn Ctx.new() -> Ctx {
     Ctx {

@@ -51,7 +51,7 @@ fn held(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> (f64, f64) {
 /// `stroke_ink` with a pen that is sure to end.
 fn ink(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> rast.Ink {
     let (width, tol) = held(p, q, k, wide)
-    if !k.dash.is_empty() && dash_count(p, q, k) > (if width < k.width || tol > TOL || k.width * (std.f64.abs(q.m.a) + std.f64.abs(q.m.b) + std.f64.abs(q.m.c) + std.f64.abs(q.m.d)) > 4.0 * WIDE_PEN { MOST_WIDE_DASHES } else { MOST_DASHES }) {
+    if !k.dash.is_empty() && (endless(p, q.m) || dash_count(p, q, k) > (if width < k.width || tol > TOL || k.width * (std.f64.abs(q.m.a) + std.f64.abs(q.m.b) + std.f64.abs(q.m.c) + std.f64.abs(q.m.d)) > 4.0 * WIDE_PEN { MOST_WIDE_DASHES } else { MOST_DASHES })) {
         return rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter }, q.m, tol, 0.0, q.view)
     }
     if width == k.width { return rast.stroke_ink(p, k, q.m, tol, 0.0, q.view) }
@@ -91,10 +91,25 @@ const MOST_WIDE_DASHES: f64 = 1.0e5
 /// Rough size in bytes of a shape once flattened, dashes included.
 fn weight(p: geo.Path, q: Pending) -> u64 {
     let n = (p.ops.len() + 1) * 128
-    if q.pen is .Some(k) { if !k.dash.is_empty() { n += std.f64.min(dash_count(p, q, k), MOST_DASHES).to_u64() * 96 } }
+    if q.pen is .Some(k) {
+        if !k.dash.is_empty() { n += std.f64.min(dash_count(p, q, k), MOST_DASHES).to_u64() * 96 }
+        let m = q.m
+        let far = (std.f64.abs(m.a) + std.f64.abs(m.b) + std.f64.abs(m.c) + std.f64.abs(m.d)) * k.width * 0.5 > WIDE_PEN
+        if far || !k.dash.is_empty() {
+            // Curves are followed all the way when every bit of them counts.
+            if p.bounds(m) is .Some(b) { n += std.f64.min((std.f64.abs(b.x1 - b.x0) + std.f64.abs(b.y1 - b.y0)).sqrt() * 2.0, 2.0e5).to_u64() * 96 * (p.pts.len() / 6 + 1) }
+        }
+    }
     n
 }
-/// Flattened shapes of one page may take this much memory; those that do not fit stay out.
-const MOST_EDGES: u64 = 3_000_000_000
+/// Flattened shapes of one page may take this much memory, and more in proportion to the content; those that do not fit stay out.
+const MOST_EDGES: u64 = 2_000_000_000
 /// And this much is worked out before looking at what it took.
-const EDGE_STEP: u64 = 700_000_000
+const EDGE_STEP: u64 = 500_000_000
+
+/// Does a dashed curve run ten million pixels away? Its length has to be followed all along to know where the dashes fall.
+fn endless(p: geo.Path, m: geo.Mat) -> bool {
+    if p.pts.len() <= p.ops.len() * 2 { return false }
+    let .Some(b) = p.bounds(m) else { return false }
+    !(std.f64.abs(b.x0) + std.f64.abs(b.x1) + std.f64.abs(b.y0) + std.f64.abs(b.y1) < 1.0e7)
+}

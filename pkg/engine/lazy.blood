@@ -44,7 +44,7 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     let work: u64 = 0
     for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }
     if todo.len() < LAZY_MIN && work < 4096 {
-        for q in todo { if std.perf.now_ns() > c.settle_by || c.edge_bytes > MOST_EDGES { c.stopped = true; break }; let r = if q.font == NONE { flat_ink(q.path, q, wide) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q, wide) }; c.edge_bytes += r.edges.lines.len() * 4; c.place(q.at, move r) }
+        for q in todo { if std.perf.now_ns() > c.settle_by || c.edge_bytes > c.most_edges { c.stopped = true; break }; let r = if q.font == NONE { flat_ink(q.path, q, wide) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q, wide) }; c.edge_bytes += r.edges.lines.len() * 4; c.place(q.at, move r) }
         return
     }
     let fonts = c.fonts.view_of()
@@ -66,7 +66,7 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
         }
         let i = from
         for e in move done { c.edge_bytes += e.edges.lines.len() * 4; c.place(todo[i].at, move e); i += 1 }
-        if c.edge_bytes > MOST_EDGES { c.stopped = true; break }
+        if c.edge_bytes > c.most_edges { c.stopped = true; break }
         from = to
     }
 }
