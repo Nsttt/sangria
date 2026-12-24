@@ -1,0 +1,77 @@
+/// The mean of a few samples of a texture per pixel, four at a time.
+namespace engine
+
+/// The columns `x` from `a` to `b` for which `u + x * du` is in `[lo, hi]`, within those given.
+fn span(u: f64, du: f64, lo: f64, hi: f64, a: i32, b: i32) -> (i32, i32) {
+    if std.f64.abs(du) < 1.0e-9 { return if u >= lo && u <= hi { (a, b) } else { (a, a) } }
+    let p = (lo - u) / du
+    let q = (hi - u) / du
+    let from = std.f64.clamp(std.f64.floor(std.f64.min(p, q)), a.to_f64(), b.to_f64()).to_i32()
+    let to = std.f64.clamp(std.f64.ceil(std.f64.max(p, q)) + 1.0, a.to_f64(), b.to_f64()).to_i32()
+    (from, std.num.max(from, to))
+}
+
+/// `n` x `n` samples per pixel, each from the texel it falls in; past the edges, the texel at the edge. `clear`: there is
+/// nothing at the edges, so pixels that only see those are empty.
+@overflow(wrap)
+fn sample_near(t: Texture, m: geo.Mat, n: u64, clear: bool, box: geo.IRect, mut out: Vec<f32>) {
+    let w = box.w().to_u64()
+    let tw = t.w.to_u64()
+    let total = w * box.h().to_u64() * 4
+    if tw == 0 || t.h == 0 || t.px.len() < tw * t.h.to_u64() * 4 { return }
+    if out.len() < total { out = Vec.filled(total, 0.0f32) } else { out.truncate(total) }
+    let step = 1.0 / n.to_f64()
+    // Offsets of the samples from the corner of the pixel, padded with copies that are not added.
+    let us: Vec<f32> = []
+    let vs: Vec<f32> = []
+    let lo = [0.0f64, 0.0]
+    let hi = [0.0f64, 0.0]
+    for j in 0..n { for i in 0..n {
+        let (u, v) = m.vec((i.to_f64() + 0.5) * step, (j.to_f64() + 0.5) * step)
+        us.push(u.to_f32())
+        vs.push(v.to_f32())
+        lo = [std.f64.min(lo[0], u), std.f64.min(lo[1], v)]
+        hi = [std.f64.max(hi[0], u), std.f64.max(hi[1], v)]
+    } }
+    let count = n * n
+    while us.len() % 4 != 0 { us.push(0.0); vs.push(0.0) }
+    let whole = count / 4 * 4
+    let px = t.px.view_of()
+    let umax = (t.w - 1).to_f32()
+    let vmax = (t.h - 1).to_f32()
+    let k = std.simd.f32x4.splat(1.0f32 / count.to_f32())
+    let dst = out.slice_mut(0, total)
+    for y in 0..box.h().to_u64() {
+        let (u0, v0) = m.apply(box.x0.to_f64(), box.y0.to_f64() + y.to_f64())
+        let from: i32 = 0
+        let to = box.w()
+        if clear {
+            let a = span(u0, m.a, -hi[0], t.w.to_f64() - lo[0], from, to)
+            let b = span(v0, m.b, -hi[1], t.h.to_f64() - lo[1], a.0, a.1)
+            from = b.0
+            to = b.1
+            for i in y * w * 4..(y * w + from.to_u64()) * 4 { dst[i] = 0.0 }
+            for i in (y * w + to.to_u64()) * 4..(y + 1) * w * 4 { dst[i] = 0.0 }
+        }
+        for x in from.to_u64()..to.to_u64() {
+            let u = std.simd.f32x4.splat((u0 + m.a * x.to_f64()).to_f32())
+            let v = std.simd.f32x4.splat((v0 + m.b * x.to_f64()).to_f32())
+            let acc = std.simd.f32x4.splat(0.0)
+            let i: u64 = 0
+            while i < count {
+                let a = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.clamp(u + std.simd.f32x4.load_slice(us, i), 0.0, umax)))
+                let b = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.clamp(v + std.simd.f32x4.load_slice(vs, i), 0.0, vmax)))
+                if i < whole {
+                    acc = acc + std.simd.f32x4.load_slice(px, (b[0].to_u64() * tw + a[0].to_u64()) * 4)
+                        + std.simd.f32x4.load_slice(px, (b[1].to_u64() * tw + a[1].to_u64()) * 4)
+                        + std.simd.f32x4.load_slice(px, (b[2].to_u64() * tw + a[2].to_u64()) * 4)
+                        + std.simd.f32x4.load_slice(px, (b[3].to_u64() * tw + a[3].to_u64()) * 4)
+                } else {
+                    for c in 0..count - i { acc = acc + std.simd.f32x4.load_slice(px, (b[c].to_u64() * tw + a[c].to_u64()) * 4) }
+                }
+                i += 4
+            }
+            std.simd.f32x4.store_slice(acc * k, mut dst, (y * w + x) * 4)
+        }
+    }
+}

@@ -36,7 +36,7 @@ fn figures(v: Vec<Tape>) -> (Vec<u64>, Vec<f64>, u64) {
 }
 
 @overflow(wrap)
-fn dice(mut x: u64, n: u64) -> u64 { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); (x >> 20) % n }
+fn march_dice(mut x: u64, n: u64) -> u64 { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); (x >> 20) % n }
 
 test "rows read as text give the figures that were written, with every kind of accident in the middle" {
     provide { std.tasks.PoolTasks } {
@@ -49,15 +49,15 @@ test "rows read as text give the figures that were written, with every kind of a
             s.push_str("0.5 g ")
             sizes.push(1)
             for _ in 0..12u64 {
-                let px = dice(mut x, 2000).to_i64() - 300
-                let py = dice(mut x, 120000).to_i64()
-                let dx = dice(mut x, 30).to_i64() - 9
-                let dy = if dice(mut x, 3) == 0 { dice(mut x, 5).to_i64() } else { 0i64 }
-                let kind = dice(mut x, 3)
-                let tail = [" ", ".0 ", ". ", "\n"][dice(mut x, 4)]
-                let n = 1 + dice(mut x, 60)
-                let trip = dice(mut x, 80)
-                let what = dice(mut x, 7)
+                let px = march_dice(mut x, 2000).to_i64() - 300
+                let py = march_dice(mut x, 120000).to_i64()
+                let dx = march_dice(mut x, 30).to_i64() - 9
+                let dy = if march_dice(mut x, 3) == 0 { march_dice(mut x, 5).to_i64() } else { 0i64 }
+                let kind = march_dice(mut x, 3)
+                let tail = [" ", ".0 ", ". ", "\n"][march_dice(mut x, 4)]
+                let n = 1 + march_dice(mut x, 60)
+                let trip = march_dice(mut x, 80)
+                let what = march_dice(mut x, 7)
                 for i in 0..n {
                     let a = px + i.to_i64() * dx
                     let b = py + i.to_i64() * dy

@@ -57,22 +57,23 @@ fn unpack(src: [u8], w: u64, h: u64, comps: u64, bpc: u64, decode: [f64], raw: b
     }
 }
 
-/// Averages `fx` x `fy` blocks into premultiplied float texels.
+/// Averages blocks of about `fx` x `fy` into premultiplied float texels, spread evenly so that every texel is as big as the next.
 @overflow(wrap)
 fn reduce(p: Pixels, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { std.tasks.Tasks } {
-    let tw = (p.w + fx - 1) / fx
-    let th = (p.h + fy - 1) / fy
+    let tw = std.num.max(1, p.w / fx)
+    let th = std.num.max(1, p.h / fy)
     out = Vec.filled(tw * th * 4, 0.0f32)
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), tw * 4) { ty, mut row =>
-        let y1 = std.num.min(p.h, (ty + 1) * fy)
+        let y0 = ty * p.h / th
+        let y1 = (ty + 1) * p.h / th
         for tx in 0..tw {
-            let x0 = tx * fx
-            let x1 = std.num.min(p.w, x0 + fx)
+            let x0 = tx * p.w / tw
+            let x1 = (tx + 1) * p.w / tw
             let r: u64 = 0
             let g: u64 = 0
             let b: u64 = 0
             let a: u64 = 0
-            for y in ty * fy..y1 {
+            for y in y0..y1 {
                 for x in x0..x1 {
                     let i = y * p.w + x
                     let k = if p.alpha.is_empty() { 255u64 } else { p.alpha[i].to_u64() }
@@ -81,7 +82,7 @@ fn reduce(p: Pixels, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { 
                     else { r += p.rgb[i * 3].to_u64() * k; g += p.rgb[i * 3 + 1].to_u64() * k; b += p.rgb[i * 3 + 2].to_u64() * k }
                 }
             }
-            let q = 1.0f32 / ((y1 - ty * fy) * (x1 - x0) * 255).to_f32()
+            let q = 1.0f32 / ((y1 - y0) * (x1 - x0) * 255).to_f32()
             let t = tx * 4
             row[t] = r.to_f32() * q / 255.0f32
             row[t + 1] = g.to_f32() * q / 255.0f32
@@ -92,8 +93,11 @@ fn reduce(p: Pixels, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { 
     (tw, th)
 }
 
-/// Decoded samples of an image dictionary's data, before color conversion.
-struct Samples { w: u64, h: u64, comps: u64, bpc: u64, data: Vec<u8>, space: Option<color.Space>, alpha: Vec<u8>, ready: bool }
+/// Decoded samples of an image dictionary's data, before color conversion. `rw` x `rh`: the size of the whole image in these
+/// samples, which is not a whole number when the decoder left out detail and the last ones are only partly there.
+struct Samples { w: u64, h: u64, comps: u64, bpc: u64, data: Vec<u8>, space: Option<color.Space>, alpha: Vec<u8>, rw: f64, rh: f64 }
+/// `n` samples taken `part` to one make `got`: how many is that really?
+fn real_size(n: u64, part: u64, got: u64) -> f64 { if (n + part - 1) / part == got { n.to_f64() / part.to_f64() } else { got.to_f64() } }
 
 /// Inline images (plain dictionaries) may abbreviate their keys, and an abbreviation wins over the full name.
 fn image_key(mut d: cos.Doc, o: cos.Obj, long: str, short: str) -> cos.Obj {
@@ -115,7 +119,7 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
     let cs = image_key(mut d, o, "ColorSpace", "CS")
     let space: Option<color.Space> = if mask || cs is .Null { .None } else { load_space(mut d, res, cs, 0) }
     if w > 0 && h > 0 && w > MAX_PIXELS / h { return .None }
-    let out = Samples { w: w, h: h, comps: 1, bpc: bpc, data: [], space: move space, alpha: [], ready: false }
+    let out = Samples { w: w, h: h, comps: 1, bpc: bpc, data: [], space: move space, alpha: [], rw: w.to_f64(), rh: h.to_f64() }
     match src.codec {
         .None => { out.data = std.mem.take(mut src.data) },
         .Dct { transform } => {
@@ -125,6 +129,7 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
             let r = try dct.decode_scaled(src.data, transform, MAX_PIXELS, part)
             let .Ok(im) = move r else { return .None }
             out.w = im.w; out.h = im.h; out.comps = im.comps; out.bpc = 8
+            out.rw = real_size(w, part, im.w); out.rh = real_size(h, part, im.h)
             // Adobe writes CMYK upside down; /Decode [1 0 ...] normally says so too, and then both cancel out.
             out.data = std.mem.take(mut im.data)
         },
@@ -133,6 +138,7 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
             let r = try jpx.decode_with(src.data, jpx.Options { max_pixels: MAX_PIXELS, reduce: halves, indexed: out.space is .Some(.Indexed { .. }) })
             let .Ok(im) = move r else { return .None }
             out.w = im.w; out.h = im.h; out.bpc = 8; out.comps = im.comps
+            out.rw = real_size(w, 1u64 << halves.to_u32(), im.w); out.rh = real_size(h, 1u64 << halves.to_u32(), im.h)
             if im.alpha && im.comps > 1 {
                 let n = im.w * im.h
                 let c = im.comps
@@ -255,17 +261,18 @@ fn block(n: u64, px: f64) -> u64 { std.f64.max(1.0, std.f64.floor(n.to_f64() / s
 /// Averages of a byte plane in blocks, 0..1.
 @overflow(wrap)
 fn reduce_plane(v: [u8], w: u64, h: u64, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { std.tasks.Tasks } {
-    let tw = (w + fx - 1) / fx
-    let th = (h + fy - 1) / fy
+    let tw = std.num.max(1, w / fx)
+    let th = std.num.max(1, h / fy)
     out = Vec.filled(tw * th, 0.0f32)
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), tw) { ty, mut row =>
-        let y1 = std.num.min(h, (ty + 1) * fy)
+        let y0 = ty * h / th
+        let y1 = (ty + 1) * h / th
         for tx in 0..tw {
-            let x0 = tx * fx
-            let x1 = std.num.min(w, x0 + fx)
+            let x0 = tx * w / tw
+            let x1 = (tx + 1) * w / tw
             let a: u64 = 0
-            for y in ty * fy..y1 { for x in x0..x1 { a += v[y * w + x].to_u64() } }
-            row[tx] = a.to_f32() / ((y1 - ty * fy) * (x1 - x0) * 255).to_f32()
+            for y in y0..y1 { for x in x0..x1 { a += v[y * w + x].to_u64() } }
+            row[tx] = a.to_f32() / ((y1 - y0) * (x1 - x0) * 255).to_f32()
         }
     }
     (tw, th)
@@ -297,16 +304,17 @@ fn combine(move px: Vec<f32>, w: u64, h: u64, a: [f32], aw: u64, ah: u64, mut si
 }
 
 /// Texels of an image and where its corner texel sits. The matrix is worked out for each use.
-struct Raster { w: u64, h: u64, px: Vec<f32>, smooth: bool, ratio: f64 }
+struct Raster { w: u64, h: u64, px: Vec<f32>, smooth: bool, ratio: f64, real: [f64; 2] = [0.0, 0.0] }
 
 /// Decodes image `o` for drawing at about `dw` x `dh` pixels. Stencils take their color from `ink`.
 fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, dw: f64, dh: f64, ink: [f32; 3]) -> Option<Raster> needs { std.tasks.Tasks } {
     let sv = image_key(mut d, o, "ImageMask", "IM")
     let stencil = sv is .Bool(true)
-    let spare = std.num.min(block(image_int(mut d, o, "Width", "W", 0).to_u64(), dw), block(image_int(mut d, o, "Height", "H", 0).to_u64(), dh))
+    let spare = std.num.min(block(std.num.max(0, image_int(mut d, o, "Width", "W", 0)).to_u64(), dw), block(std.num.max(0, image_int(mut d, o, "Height", "H", 0)).to_u64(), dh))
     let .Some(s) = samples(mut d, res, o, move src, stencil, spare) else { return .None }
     let w = s.w
     let h = s.h
+    let part = [s.rw / w.to_f64(), s.rh / h.to_f64()]
     let px: Vec<f32> = []
     let size: (u64, u64) = (0, 0)
     let fx = block(w, dw)
@@ -329,8 +337,8 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
             let im = d.get(mask, "ImageMask")
             let hard = !(sm is .Stream(_)) && im is .Bool(true)
             let ms = read(mut d, mask, MAX_STREAM)
-            let part = std.num.min(block(int_of(mut d, mask, "Width", 0).to_u64(), dw), block(int_of(mut d, mask, "Height", 0).to_u64(), dh))
-            if samples(mut d, res, mask, move ms, hard, part) is .Some(q) {
+            let spare = std.num.min(block(std.num.max(0, int_of(mut d, mask, "Width", 0)).to_u64(), dw), block(std.num.max(0, int_of(mut d, mask, "Height", 0)).to_u64(), dh))
+            if samples(mut d, res, mask, move ms, hard, spare) is .Some(q) {
                 let mw = q.w
                 let mh = q.h
                 // An explicit mask's painted samples are the ones that show; its plane already says so.
@@ -352,12 +360,12 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
     }
     let iv = image_key(mut d, o, "Interpolate", "I")
     let ratio = std.f64.max(size.0.to_f64() / std.f64.max(1.0, dw), size.1.to_f64() / std.f64.max(1.0, dh))
-    .Some(Raster { w: size.0, h: size.1, px: move px, smooth: iv is .Bool(true), ratio: ratio })
+    .Some(Raster { w: size.0, h: size.1, px: move px, smooth: iv is .Bool(true), ratio: ratio, real: [size.0.to_f64() * part[0], size.1.to_f64() * part[1]] })
 }
 
 /// Device pixels to texels for an image on the unit square under `m`; image space has y up and its first row on top.
-fn texels(m: geo.Mat, w: u64, h: u64) -> geo.Mat {
-    let unit = geo.Mat { a: 1.0 / w.to_f64(), d: -1.0 / h.to_f64(), f: 1.0 }
+fn texels(m: geo.Mat, w: f64, h: f64) -> geo.Mat {
+    let unit = geo.Mat { a: 1.0 / w, d: -1.0 / h, f: 1.0 }
     unit.then(m).invert() ?? geo.Mat { a: 0.0, d: 0.0 }
 }
 fn taps_for(ratio: f64) -> u32 { if ratio > 2.0 { 6 } else if ratio > 1.0 { 4 } else { 2 } }

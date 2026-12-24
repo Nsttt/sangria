@@ -1,0 +1,335 @@
+/// Blending groups nested in one another. Blend modes are not linear, so mixing the means of what falls in a pixel is not the
+/// mean of the mix: such a group is composed at several samples per pixel and averaged at the end, band by band, with the
+/// groups inside it kept as textures at the scale they are seen at.
+namespace engine
+
+/// Samples per pixel side inside nested groups.
+const SAMPLES: i32 = 4
+/// Soft masks inside them are worked out once per this many samples and interpolated.
+const MASK_STEP: i32 = 4
+/// Least side of the texture of a group made of other groups, and of one that draws shapes itself.
+const GROUP_SIDE: u32 = 64
+const LEAF_SIDE: u32 = 256
+/// The largest one, which may be stretched up to `STRETCH` times; bigger ones are drawn in place.
+const MAX_SIDE: u32 = 3072
+const STRETCH: f64 = 4.0
+/// Most texels all of them may take together. Past it they are small and coarse, as drawing them in place would multiply the work
+/// at every level.
+const FORM_POOL: u64 = 24_000_000
+const POOR_SIDE: u32 = 128
+
+/// A scene at `SAMPLES` times the scale of the surface it is painted on.
+@derive(Copy)
+pub struct FineUse { pub scene: u32 }
+
+/// What makes sampling matter in a form: an isolated group that blends, holding another form that does too, and so on.
+/// 0 nothing, 1 it blends forms, 2 or more so do the forms in it.
+fn Ctx.mixing(mut c: Ctx, mut d: cos.Doc, f: cos.Obj, level: u32) -> u32 {
+    let id = ref_key(f)
+    if id == 0 || level > 3 { return 0 }
+    if c.mixes.get_cloned(id) is .Some(v) { return v }
+    // Also what a form inside itself finds.
+    c.mixes.insert(id, 0)
+    let g = d.get(f, "Group")
+    if !flag_of(mut d, g, "I", false) || flag_of(mut d, g, "K", false) { return 0 }
+    let r = d.get(f, "Resources")
+    let gs = d.get(r, "ExtGState")
+    let blends = false
+    for i in 0..std.num.min(d.dict_len(gs), 32) {
+        let (_, raw) = d.dict_at(gs, i)
+        let o = d.resolve(raw)
+        let m = d.get(o, "BM")
+        if m is .Name(_) { if blend_of(d.name(m)) is .Some(b) { if !(b is .Normal) { blends = true } } }
+    }
+    if !blends { return 0 }
+    let xs = d.get(r, "XObject")
+    let best: u32 = 0
+    for i in 0..std.num.min(d.dict_len(xs), 8) {
+        let (_, raw) = d.dict_at(xs, i)
+        let o = d.resolve(raw)
+        if !(o is .Stream(_)) { continue }
+        let st = d.get(o, "Subtype")
+        if d.name(st) == "Form" { best = std.num.max(best, 1 + c.mixing(mut d, o, level + 1)) }
+    }
+    // Cut short by the depth limit, the count is only good for the form it began with.
+    if level == 0 { c.mixes.insert(id, best) } else { let _ = c.mixes.remove(id) }
+    best
+}
+
+/// Draws a group of nested blends at several samples per pixel. False when it is not one.
+fn Ctx.fine(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    if c.mixing(mut d, f, 0) < 3 { return false }
+    let bb = numbers(mut d, f, "BBox")
+    if bb.len() < 4 { return false }
+    let m = matrix_of(mut d, f, "Matrix").then(outer.ctm)
+    let box = rect_of(bb).transform(m).cover().meet(outer.clip_box)
+    if box.is_empty() { return true }
+    if box.x0 < 0 || box.y0 < 0 || box.x1 > 8192 || box.y1 > 8192 { return false }
+    let k = SAMPLES
+    let q = plain_state(outer, m.then(geo.Mat.scale(k.to_f64(), k.to_f64())), geo.IRect { x0: box.x0 * k, y0: box.y0 * k, x1: box.x1 * k, y1: box.y1 * k })
+    let saved = std.mem.take(mut c.items)
+    let blended = c.blended
+    let grain = c.grain
+    let size = c.size
+    c.blended = false
+    c.dense = true
+    c.grain = grain / k.to_f64()
+    c.size = [size[0] * k.to_u32(), size[1] * k.to_u32()]
+    c.form_body(mut d, res, f, q, depth)
+    let sc = c.seal(move saved)
+    c.blended = blended
+    c.dense = false
+    c.grain = grain
+    c.size = size
+    c.book.sources.push(.Fine(FineUse { scene: sc }))
+    c.push(Item { op: .Image, blend: outer.blend, clip: outer.clip, smask: outer.smask, alpha: outer.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: box })
+    true
+}
+
+/// The state a group starts from: what `s` passes on, and nothing of how the group itself is composed.
+fn plain_state(s: State, m: geo.Mat, box: geo.IRect) -> State {
+    State { ctm: m, clip_box: box, clip: NONE, fill_alpha: 1.0, line_alpha: 1.0, blend: .Normal, smask: NONE, ..s }
+}
+
+/// Inside such a group: an isolated form as a texture with at least one texel per sample, whatever its size.
+fn Ctx.grouped(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let id = ref_key(f)
+    if id == 0 || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) || c.form_px > FORM_POOL * 2 { return false }
+    let bb = numbers(mut d, f, "BBox")
+    if bb.len() < 4 { return false }
+    let r = rect_of(bb)
+    if !(r.x1 > r.x0) || !(r.y1 > r.y0) { return false }
+    let m = matrix_of(mut d, f, "Matrix").then(outer.ctm)
+    if r.transform(m).cover().meet(outer.clip_box).is_empty() { return true }
+    let (ax, ay) = m.vec(r.x1 - r.x0, 0.0)
+    let (bx, by) = m.vec(0.0, r.y1 - r.y0)
+    let long = std.f64.max((ax * ax + ay * ay).sqrt(), (bx * bx + by * by).sqrt())
+    if !(long <= MAX_SIDE.to_f64() * STRETCH) { return false }
+    let side: u32 = if c.mixing(mut d, f, 0) >= 2 { GROUP_SIDE } else { LEAF_SIDE }
+    // Powers of two and the steps half-way, so that copies of slightly different sizes share a texture.
+    let most = if c.form_px > FORM_POOL { POOR_SIDE } else { MAX_SIDE }
+    if side > most { side = most }
+    while side.to_f64() < long * 0.999 && side < most { side = if (side & (side - 1)) == 0 { side / 2 * 3 } else { side / 3 * 4 } }
+    let key = (id, inherited(outer, c), side)
+    let to = geo.Mat { a: side.to_f64() / (r.x1 - r.x0), d: side.to_f64() / (r.y1 - r.y0), e: 1.0 - r.x0 * side.to_f64() / (r.x1 - r.x0), f: 1.0 - r.y0 * side.to_f64() / (r.y1 - r.y0) }
+    let at = c.groups.get_cloned(key) ?? NONE
+    if at == NONE {
+        // Counted before what is inside asks for its own.
+        c.form_px += (side + 2).to_u64() * (side + 2).to_u64()
+        let s = side.to_i32()
+        let saved = std.mem.take(mut c.items)
+        let blended = c.blended
+        let grain = c.grain
+        let size = c.size
+        c.blended = false
+        c.grain = grain * std.f64.min(1.0, long / side.to_f64())
+        c.size = [side + 2, side + 2]
+        // One clear texel all around: past its edge a form is transparent.
+        c.form_body(mut d, res, f, plain_state(outer, to, geo.IRect { x0: 1, y0: 1, x1: s + 1, y1: s + 1 }), depth)
+        let sc = c.seal(move saved)
+        c.blended = blended
+        c.grain = grain
+        c.size = size
+        c.book.sources.push(.Texture(Texture { w: side + 2, h: side + 2, px: rasterize_rgba(c.book, sc, side + 2, side + 2), inv: geo.Mat.identity() }))
+        at = (c.book.sources.len() - 1).to_u32()
+        c.groups.insert(key, at)
+    }
+    let .Some(inv) = m.invert() else { return true }
+    // Seen much smaller than it was drawn: halves of it, down to one texel per sample.
+    let half = side
+    while half % 2 == 0 && half > 2 && (half / 2).to_f64() >= long * 0.999 {
+        half /= 2
+        let small = (id, key.1, half | (1u32 << 31) | (std.num.min(side, 65535) << 12))
+        let next = c.groups.get_cloned(small) ?? NONE
+        if next == NONE {
+            let px: Vec<f32> = []
+            if c.book.sources[at.to_u64()] is .Texture(t) { px = halve(t.px, half) }
+            c.form_px += px.len() / 4
+            c.book.sources.push(.Texture(Texture { w: half + 2, h: half + 2, px: move px, inv: geo.Mat.identity() }))
+            next = (c.book.sources.len() - 1).to_u32()
+            c.groups.insert(small, next)
+        }
+        at = next
+    }
+    let z = half.to_f64() / side.to_f64()
+    let look = inv.then(to).then(geo.Mat { a: z, d: z, e: 1.0 - z, f: 1.0 - z })
+    let g = geo.Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }.transform(m)
+    let box = geo.Rect { x0: g.x0 - 0.5, y0: g.y0 - 0.5, x1: g.x1 + 0.5, y1: g.y1 + 0.5 }.cover().meet(outer.clip_box)
+    c.book.sources.push(.Still(TileUse { texture: at, inv: look, taps: 1 }))
+    c.push(Item { op: .Image, blend: outer.blend, clip: outer.clip, smask: outer.smask, alpha: outer.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: box })
+    true
+}
+
+/// A square texture with a clear border at half its scale: `n` texels a side, border apart.
+@overflow(wrap)
+fn halve(px: [f32], n: u32) -> Vec<f32> {
+    let w = n.to_u64() + 2
+    let from = n.to_u64() * 2 + 2
+    let out: Vec<f32> = Vec.filled(w * w * 4, 0.0f32)
+    if px.len() < from * from * 4 { return out }
+    let q = std.simd.f32x4.splat(0.25)
+    for y in 0..n.to_u64() {
+        for x in 0..n.to_u64() {
+            let a = ((y * 2 + 1) * from + x * 2 + 1) * 4
+            let b = a + from * 4
+            let s = std.simd.f32x4.load_slice(px, a) + std.simd.f32x4.load_slice(px, a + 4) + std.simd.f32x4.load_slice(px, b) + std.simd.f32x4.load_slice(px, b + 4)
+            std.simd.f32x4.store_slice(s * q, mut out, ((y + 1) * w + x + 1) * 4)
+        }
+    }
+    out
+}
+
+/// The part of 0..n where `a + d * i` stays within `lo`..`hi`.
+fn within(a: f64, d: f64, lo: f64, hi: f64, n: u64, mut from: u64, mut to: u64) {
+    if std.f64.abs(d) < 1.0e-12 { if a < lo || a > hi { to = from }; return }
+    let p = (lo - a) / d
+    let q = (hi - a) / d
+    let i = std.f64.clamp(std.f64.ceil(std.f64.min(p, q)), 0.0, n.to_f64()).to_u64()
+    let j = std.f64.clamp(std.f64.floor(std.f64.max(p, q)) + 1.0, 0.0, n.to_f64()).to_u64()
+    from = std.num.max(from, i)
+    to = std.num.max(from, std.num.min(to, j))
+}
+
+/// Four linear look-ups per pixel, a quarter of it away from its center each way: together they weigh everything in a pixel of up
+/// to about four texels a side. The texture has a clear margin at least `QUAD_EDGE` wide.
+@overflow(wrap)
+fn sample_quad(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
+    let box = m.box
+    let n = box.w().to_u64()
+    grow(mut out, area4(box))
+    let wide = t.w.to_u64()
+    let zero = std.simd.f32x4.splat(0.0)
+    let px = t.px.view_of()
+    let far = 0.25 * std.f64.max(std.f64.abs(inv_.a) + std.f64.abs(inv_.c), std.f64.abs(inv_.b) + std.f64.abs(inv_.d))
+    let (mw, mh) = (t.w.to_f64() - 1.0 - far, t.h.to_f64() - 1.0 - far)
+    if t.px.len() < wide * t.h.to_u64() * 4 || !(far < QUAD_EDGE.to_f64()) || !(mw > far) || !(mh > far) || !(std.f64.abs(inv_.e) + std.f64.abs(inv_.f) < 1.0e12) {
+        for i in 0..area4(box) { out[i] = 0.0f32 }
+        return
+    }
+    let du = fixed(inv_.a)
+    let dv = fixed(inv_.b)
+    let (pa, pb) = (fixed((inv_.a + inv_.c) * 0.25), fixed((inv_.b + inv_.d) * 0.25))
+    let (qa, qb) = (fixed((inv_.a - inv_.c) * 0.25), fixed((inv_.b - inv_.d) * 0.25))
+    let quarter = std.simd.f32x4.splat(0.25)
+    for y in box.y0..box.y1 {
+        let r = (y - box.y0).to_u64() * n
+        let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let from: u64 = 0
+        let to = n
+        // A little inside, so that rounding cannot take a look-up out.
+        within(u - 0.5, inv_.a, far + 1.0e-3, mw - 1.0e-3, n, mut from, mut to)
+        within(v - 0.5, inv_.b, far + 1.0e-3, mh - 1.0e-3, n, mut from, mut to)
+        for i in 0..from { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
+        for i in to..n { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
+        if from >= to { continue }
+        let a = fixed(u - 0.5 + inv_.a * from.to_f64())
+        let b = fixed(v - 0.5 + inv_.b * from.to_f64())
+        for i in from..to {
+            let s = look_up(px, wide, a + pa, b + pb) + look_up(px, wide, a - pa, b - pb) + look_up(px, wide, a + qa, b + qb) + look_up(px, wide, a - qa, b - qb)
+            std.simd.f32x4.store_slice(s * quarter, mut out, (r + i) * 4)
+            a += du
+            b += dv
+        }
+    }
+}
+/// Clear texels around a texture for `sample_quad`: pixels it leaves out only see these.
+const QUAD_EDGE: u32 = 5
+
+/// The texture at `a`, `b`, in fixed point from the center of its first texel.
+@inline(always) @overflow(wrap)
+fn look_up(px: [f32], wide: u64, a: i64, b: i64) -> simd<f32, 4> {
+    let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
+    let p = std.simd.f32x4.load_slice(px, at)
+    let q = std.simd.f32x4.load_slice(px, at + 4)
+    let s = std.simd.f32x4.load_slice(px, at + wide * 4)
+    let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
+    let ku = std.simd.f32x4.splat((a & FRACTION_MASK).to_f32() * FRACTION_STEP)
+    let kv = std.simd.f32x4.splat((b & FRACTION_MASK).to_f32() * FRACTION_STEP)
+    let top = std.simd.f32x4.fma(q - p, ku, p)
+    let low = std.simd.f32x4.fma(z - s, ku, s)
+    std.simd.f32x4.fma(low - top, kv, top)
+}
+
+/// One linear look-up per pixel in a texture that is clear beyond its border.
+@overflow(wrap)
+fn sample_still(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
+    let box = m.box
+    let n = box.w().to_u64()
+    grow(mut out, area4(box))
+    let wide = t.w.to_u64()
+    if t.px.len() < wide * t.h.to_u64() * 4 || t.w < 3 || t.h < 3 { return }
+    let zero = std.simd.f32x4.splat(0.0)
+    let px = t.px.view_of()
+    let (mw, mh) = (t.w.to_f64() - 1.0, t.h.to_f64() - 1.0)
+    if !(std.f64.abs(inv_.a) < 4096.0) || !(std.f64.abs(inv_.b) < 4096.0) || !(std.f64.abs(inv_.c) + std.f64.abs(inv_.d) < 1.0e6) || !(std.f64.abs(inv_.e) + std.f64.abs(inv_.f) < 1.0e12) {
+        for i in 0..area4(box) { out[i] = 0.0f32 }
+        return
+    }
+    let du = fixed(inv_.a)
+    let dv = fixed(inv_.b)
+    for y in box.y0..box.y1 {
+        let r = (y - box.y0).to_u64() * n
+        let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let from: u64 = 0
+        let to = n
+        within(u - 0.5, inv_.a, 0.0, mw, n, mut from, mut to)
+        within(v - 0.5, inv_.b, 0.0, mh, n, mut from, mut to)
+        // The ends of a straight line in whole numbers say where all of it is.
+        let a = 0i64
+        let b = 0i64
+        if from < to {
+            a = fixed(u - 0.5 + inv_.a * from.to_f64())
+            b = fixed(v - 0.5 + inv_.b * from.to_f64())
+            while from < to && !(inside(a, mw) && inside(b, mh)) { a += du; b += dv; from += 1 }
+            while from < to && !(inside(a + du * (to - from - 1).to_i64(), mw) && inside(b + dv * (to - from - 1).to_i64(), mh)) { to -= 1 }
+        }
+        for i in 0..from { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
+        for i in to..n { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
+        for i in from..to {
+            std.simd.f32x4.store_slice(look_up(px, wide, a, b), mut out, (r + i) * 4)
+            a += du
+            b += dv
+        }
+    }
+}
+/// Texture coordinates in fixed point: exact sums, and the texel and the place inside it come apart with a shift and a mask.
+const FRACTION: i64 = 32
+const FRACTION_MASK: i64 = 4294967295
+const FRACTION_STEP: f32 = 2.3283064365386963e-10
+@inline fn fixed(v: f64) -> i64 { std.f64.round(v * 4294967296.0).to_i64() }
+@inline fn inside(v: i64, top: f64) -> bool { v >= 0 && (v >> FRACTION).to_f64() < top }
+
+/// Pixels composed at a time: few enough for all their samples to stay in cache.
+const FINE_W: i32 = 256
+const FINE_H: i32 = 16
+
+/// The mean over each pixel of `box` of the scene behind `u`.
+@overflow(wrap)
+fn paint_fine(book: Book, u: FineUse, box: geo.IRect, mut out: Vec<f32>, mut w: Worker) {
+    let k = SAMPLES
+    let n = k.to_u64()
+    let wide = box.w().to_u64()
+    grow(mut out, area4(box))
+    let share = std.simd.f32x4.splat(1.0f32 / (k * k).to_f32())
+    let y0 = box.y0
+    while y0 < box.y1 {
+        let y1 = std.num.min(box.y1, y0 + FINE_H)
+        let x0 = box.x0
+        while x0 < box.x1 {
+            let x1 = std.num.min(box.x1, x0 + FINE_W)
+            let l = Layer.clear(geo.IRect { x0: x0 * k, y0: y0 * k, x1: x1 * k, y1: y1 * k })
+            replay(book, u.scene, [], mut l, mut w)
+            let from = (x1 - x0).to_u64() * n * 4
+            for y in y0..y1 {
+                let to = ((y - box.y0).to_u64() * wide + (x0 - box.x0).to_u64()) * 4
+                for x in 0..(x1 - x0).to_u64() {
+                    let s = std.simd.f32x4.splat(0.0)
+                    for j in 0..n { let at = ((y - y0).to_u64() * n + j) * from + x * n * 4; for i in 0..n { s = s + std.simd.f32x4.load_slice(l.px, at + i * 4) } }
+                    std.simd.f32x4.store_slice(s * share, mut out, to + x * 4)
+                }
+            }
+            x0 = x1
+        }
+        y0 = y1
+    }
+}

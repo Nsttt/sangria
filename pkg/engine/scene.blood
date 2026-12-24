@@ -58,6 +58,8 @@ pub struct Texture {
     pub inv: geo.Mat,
     pub wrap: bool = false,
     pub bilinear: bool = false,
+    /// Texels, whole or not, to the whole of the image, when that is not `w` by `h`: a decoder that leaves out detail rounds up.
+    pub real: [f64; 2] = [0.0, 0.0],
     /// Samples per side and pixel, for reductions.
     pub taps: u32 = 1,
 }
@@ -66,9 +68,9 @@ pub struct ShadeUse { pub shading: color.Shading, pub inv: geo.Mat, pub fwd: geo
 
 /// Another source's texels through a different matrix.
 @derive(Copy)
-pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false }
+pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false, pub tint: [f32; 3] = [1.0, 1.0, 1.0] }
 
-pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse) }
+pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse), Cell(TileUse), Still(TileUse), Quad(TileUse), Fine(FineUse) }
 
 pub struct SoftMask {
     pub scene: u32,
@@ -78,6 +80,8 @@ pub struct SoftMask {
     pub transfer: Vec<u8>,
     pub box: geo.IRect,
     pub parent: u32 = NONE,
+    /// Pixels of the painted surface to one of `scene`, each way.
+    pub step: i32 = 1,
 }
 
 pub struct Scene { pub items: Vec<Item> }

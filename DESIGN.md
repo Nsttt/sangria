@@ -46,9 +46,26 @@ Geometry kernels. Each one checks something that makes it exact and leaves the r
   show (runs or clips with contrast that cross) the page is still drawn with 64 samples per pixel.
 - knock: knockout groups, with shape apart from opacity. pen: what one stroke may cost, and dashes of closed paths.
 - Shadings painted twice in the same place (page and soft mask) are read, prepared and painted once.
+
+Images and page trees:
+area: images averaged exactly over page pixels, one row at a time, from memory or straight from the decoder (codec.inflate_rows), so
+a picture of any size takes no memory; images turned at an angle, drawn again, with color keys or with an opacity of their own go in
+blocks (image) under a few samples per pixel (taps). Form tiles and soft masks are only noted down while the content runs: lazy
+flattens all their shapes at once and then draws the tiles by levels. cos/spine: page trees a million levels deep.
 Tests that break every assumption: chain_tests, march_tests, strips_tests, tape_tests.
 Scoring: ../tools/score.py (--sets everyday real conformance stability; add --case NAME), ../tools/mon.sh BINARY "babel 1" ... (time
 and mean difference with the reference), ../tools/cmp.py and show.py (pictures), ../tools/prof.sh (profile), ../tools/dump.py (PDF).
 
 Time: interpretation stops 15 s after the page began (up to 30 s for content that is really there), flattening at 30 s and drawing
 at 35 s (`Book.deadline`, looked at by every band). Whatever may take long asks `Ctx.late` first. Memory: `MOST_EDGES`, `MAX_ITEMS`.
+
+## Nested content
+- cell.blood: a pattern cell is drawn once on a multiple of its device size and convolved, wrapping around, with the parallelogram a
+  pixel covers in it; one linear look-up per pixel then gives the mean over that pixel. When a pixel is a whole number of texels the
+  look-ups fall on exact means. Cells under 0.3 page pixels (`DUST`, through `Ctx.grain`) are only their mean color. Uncolored cells are
+  drawn in white and tinted, if the result is indeed all white. Cells of 64 pixels or more, or a few, are still run in place.
+- fine.blood: three or more isolated blending groups nested in one another are composed at 4 x 4 samples per pixel, band by band
+  (`Source.Fine`), with inner groups as mipmapped textures (`Ctx.grouped`) and soft masks worked out at page resolution (`SoftMask.step`).
+  Blending is not linear, so mixing means is not the mean of the mix. Knockout groups never become textures.
+- Small forms used often (`Ctx.tile`) are read with four linear look-ups per pixel (`Source.Quad`).
+- Known gap: two cells run in place that meet inside a pixel let the backdrop through (thin lines along big turned cells).

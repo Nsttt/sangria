@@ -120,6 +120,70 @@ pub fn row_solid(mut dst: [f32], cov: [u8], rgb: [f32; 3], alpha: f32, m: Blend)
     }
 }
 
+/// Modes with a closed form over premultiplied colors: with `d`, `s` premultiplied and `da`, `sa` their alphas,
+/// d (1 - sa) + s (1 - da) + sa da B(d / da, s / sa) has no division left in it.
+@inline
+fn quick(m: Blend) -> bool { m is .Multiply | .Screen | .Darken | .Lighten | .Difference | .Exclusion | .Luminosity | .Color }
+
+@inline(always) @overflow(wrap)
+fn mix_px(m: Blend, d: simd<f32, 4>, s: simd<f32, 4>) -> simd<f32, 4> {
+    let da = std.simd.f32x4.splat(std.simd.f32x4.lane(d, 3))
+    let sa = std.simd.f32x4.splat(std.simd.f32x4.lane(s, 3))
+    let ds = d * sa
+    let sd = s * da
+    let rest = (d - ds) + (s - sd)
+    match m {
+        .Multiply => rest + d * s,
+        .Screen => d + s - d * s,
+        .Darken => rest + std.simd.f32x4.min(ds, sd),
+        .Lighten => rest + std.simd.f32x4.max(ds, sd),
+        .Difference => rest + std.simd.f32x4.abs(ds - sd) + da * sa * LAST,
+        .Exclusion => rest + ds + sd - (d * s) * TWICE,
+        .Luminosity => rest + tinted(ds, sd, std.simd.f32x4.lane(d, 3) * std.simd.f32x4.lane(s, 3)),
+        _ => rest + tinted(sd, ds, std.simd.f32x4.lane(d, 3) * std.simd.f32x4.lane(s, 3)),
+    }
+}
+const LAST: simd<f32, 4> = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0])
+const TWICE: simd<f32, 4> = std.simd.f32x4.from_array([2.0, 2.0, 2.0, 1.0])
+const LUMA: simd<f32, 4> = std.simd.f32x4.from_array([0.3, 0.59, 0.11, 0.0])
+const COLORS: simd<f32, 4> = std.simd.f32x4.from_array([1.0, 1.0, 1.0, 0.0])
+
+/// SetLum(c, Lum(l)) for colors that go from 0 to `top`, which is what both have in the last lane.
+@inline(always) @overflow(wrap)
+fn tinted(c: simd<f32, 4>, l: simd<f32, 4>, top: f32) -> simd<f32, 4> {
+    let e = (l - c) * LUMA
+    let r = c + std.simd.f32x4.splat(std.simd.f32x4.lane(e, 0) + std.simd.f32x4.lane(e, 1) + std.simd.f32x4.lane(e, 2)) * COLORS
+    if std.simd.boolx4.any(r < std.simd.f32x4.splat(0.0)) || std.simd.boolx4.any(r > std.simd.f32x4.splat(top)) { return clipped(r, l, top) }
+    r
+}
+/// ClipColor of the same.
+@overflow(wrap)
+fn clipped(c: simd<f32, 4>, l: simd<f32, 4>, top: f32) -> simd<f32, 4> {
+    let r = c
+    let a = std.simd.f32x4.to_array(r)
+    let y = std.simd.f32x4.reduce_add(l * LUMA)
+    let n = min3(a[0], a[1], a[2])
+    let x = max3(a[0], a[1], a[2])
+    let v = std.simd.f32x4.splat(y)
+    if n < 0.0 && y - n > 0.0 { r = v + (r - v) * std.simd.f32x4.splat(y / (y - n)) }
+    if x > top && x - y > 0.0 { r = v + (r - v) * std.simd.f32x4.splat(std.f32.max(0.0, top - y) / (x - y)) }
+    r * COLORS + std.simd.f32x4.splat(top) * LAST
+}
+
+@inline(always) @overflow(wrap)
+fn row_mix(mut dst: [f32], src: [f32], cov: [u8], k: f32, m: Blend) {
+    let n = cov.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cov[i].to_f32() * k
+        let s = std.simd.f32x4.load_slice(src, i * 4)
+        if std.simd.f32x4.lane(s, 3) * c > 0.0 {
+            std.simd.f32x4.store_slice(mix_px(m, std.simd.f32x4.load_slice(dst, i * 4), s * std.simd.f32x4.splat(c)), mut dst, i * 4)
+        }
+        i += 1
+    }
+}
+
 /// Premultiplied RGBA source row under coverage. `cov` empty means fully covered.
 @overflow(wrap)
 pub fn row_source(mut dst: [f32], src: [f32], cov: [u8], alpha: f32, m: Blend) {
@@ -127,6 +191,17 @@ pub fn row_source(mut dst: [f32], src: [f32], cov: [u8], alpha: f32, m: Blend) {
     let full = cov.is_empty()
     if !full && cov.len() < n { return }
     let k = alpha / 255.0f32
+    if !full && quick(m) {
+        // One loop per mode, so that none of them has to choose per pixel.
+        let row = cov[0..n]
+        match m {
+            .Multiply => row_mix(mut dst, src, row, k, .Multiply), .Screen => row_mix(mut dst, src, row, k, .Screen),
+            .Difference => row_mix(mut dst, src, row, k, .Difference), .Luminosity => row_mix(mut dst, src, row, k, .Luminosity),
+            .Darken => row_mix(mut dst, src, row, k, .Darken), .Lighten => row_mix(mut dst, src, row, k, .Lighten),
+            .Exclusion => row_mix(mut dst, src, row, k, .Exclusion), _ => row_mix(mut dst, src, row, k, .Color),
+        }
+        return
+    }
     let one = std.simd.f32x4.splat(1.0)
     for i in 0..n {
         let c = if full { alpha } else { cov[i].to_f32() * k }

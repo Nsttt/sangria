@@ -213,3 +213,9 @@ pub fn matrix_of(mut d: cos.Doc, dict: cos.Obj, key: str) -> geo.Mat {
     if v.len() < 6 { return geo.Mat.identity() }
     geo.Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
 }
+
+/// The colors of an axial or radial shading, or the triangles of a mesh, worked out once for all the bands.
+fn ready_shade(mut s: color.Shading, inv: geo.Mat, fwd: geo.Mat) needs { std.tasks.Tasks } {
+    if s.geometry is .Plane { .. } { return }
+    provide { color.Jit.Off } { s.prepare(inv, fwd, geo.IRect {}) }
+}

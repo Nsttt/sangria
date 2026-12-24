@@ -1,0 +1,79 @@
+/// The sums do not depend on how the rows are shared out, and every sample counts exactly once.
+namespace engine
+
+fn area_noise(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let x: u64 = 12345
+    for _ in 0..n { x = (x * 1_103_515_245 + 12_345) % 2_147_483_648; v.push((x >> 16 & 255).to_u8()) }
+    v
+}
+/// Area weights done the slow way, for an image on (e, f) of `kx` x `ky` pixels, y down.
+fn slow(d: [u8], w: u64, h: u64, n: u64, box: geo.IRect, e: f64, f: f64, kx: f64, ky: f64, c: u64, x: i32, y: i32) -> f64 {
+    let sum = 0.0
+    let all = 0.0
+    for j in 0..h {
+        let v0 = std.f64.max(y.to_f64(), f + ky * j.to_f64() / h.to_f64())
+        let v1 = std.f64.min(y.to_f64() + 1.0, f + ky * (j + 1).to_f64() / h.to_f64())
+        if v1 <= v0 { continue }
+        for i in 0..w {
+            let u0 = std.f64.max(x.to_f64(), e + kx * i.to_f64() / w.to_f64())
+            let u1 = std.f64.min(x.to_f64() + 1.0, e + kx * (i + 1).to_f64() / w.to_f64())
+            if u1 > u0 { sum += (u1 - u0) * (v1 - v0) * d[(j * w + i) * n + c].to_f64(); all += (u1 - u0) * (v1 - v0) }
+        }
+    }
+    if all > 0.0 { sum / all / 255.0 } else { 0.0 }
+}
+
+test "area averages are exact however the rows are shared" {
+    let w: u64 = 131
+    let h: u64 = 97
+    let box = geo.IRect { x0: 2, y0: 3, x1: 23, y1: 14 }
+    let m = geo.Mat { a: 20.3, d: -10.4, e: 2.4, f: 13.7 }
+    for n in [1u64, 3] {
+        let d = area_noise(w * h * n)
+        let .Some(g) = grid_of(Place { m: m, box: box }, w, h, w.to_f64(), h.to_f64()) else { assert false; return }
+        provide { std.tasks.PoolTasks } {
+            let all = Area.of(g, .Bytes, n)
+            for y in 0..h { all.rows(y, y + 1, d[y * w * n..(y + 1) * w * n]) }
+            let a = all.means(g, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+            let b = area_rows(Area.of(g, .Bytes, n), g, d, w * n, 0).means(g, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+            assert a.len() == 21 * 11 * n
+            for i in 0..a.len() { assert a[i] == b[i] }
+            for y in 0..11u64 { for x in 0..21u64 { for c in 0..n {
+                let t = slow(d, w, h, n, box, 2.4, 3.3, 20.3, 10.4, c, 2 + x.to_i32(), 3 + y.to_i32())
+                // The edges are rounded to 1/4096 of a sample.
+                assert std.f64.abs(a[(y * 21 + x) * n + c].to_f64() - t) < 0.002
+            } } }
+        }
+    }
+}
+
+test "bits are counted like bytes" {
+    let w: u64 = 203
+    let h: u64 = 50
+    let packed = area_noise((w + 7) / 8 * h)
+    let bytes: Vec<u8> = []
+    for y in 0..h { for x in 0..w { bytes.push(if ((packed[y * 26 + x / 8] >> (7 - x % 8).to_u8()) & 1) != 0 { 255 } else { 0 }) } }
+    let box = geo.IRect { x0: 0, y0: 0, x1: 9, y1: 30 }
+    // Turned a quarter and against the axes.
+    let m = geo.Mat { a: 0.0, b: -29.1, c: 8.2, d: 0.0, e: 0.3, f: 29.6 }
+    let .Some(g) = grid_of(Place { m: m, box: box }, w, h, w.to_f64(), h.to_f64()) else { assert false; return }
+    provide { std.tasks.PoolTasks } {
+        let a = area_rows(Area.of(g, .Bits, 1), g, packed, 26, 0).means(g, [0.0, 1.0])
+        let b = area_rows(Area.of(g, .Bytes, 1), g, bytes, w, 0).means(g, [0.0, 1.0])
+        assert a.len() == 270
+        for i in 0..a.len() { assert std.f32.abs(a[i] - b[i]) < 1.0e-5 }
+    }
+}
+
+test "impossible places have no grid" {
+    let box = geo.IRect { x0: 0, y0: 0, x1: 10, y1: 10 }
+    let turned = geo.Mat { a: 7.0, b: 7.0, c: -7.0, d: 7.0 }
+    let flat = geo.Mat { a: 0.0, d: 0.0 }
+    let wild = geo.Mat { a: std.f64.NAN, d: std.f64.INFINITY }
+    assert grid_of(Place { m: turned, box: box }, 5, 5, 5.0, 5.0) is .None
+    assert grid_of(Place { m: flat, box: box }, 5, 5, 5.0, 5.0) is .None
+    assert grid_of(Place { m: wild, box: box }, 5, 5, 5.0, 5.0) is .None
+    assert grid_of(Place { m: geo.Mat { a: 5.0, d: 5.0 }, box: geo.IRect {} }, 5, 5, 5.0, 5.0) is .None
+    assert even_grid(10, 10, 11, 1) is .None
+}
