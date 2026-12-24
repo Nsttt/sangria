@@ -47,6 +47,8 @@ pub struct Ctx {
     pending: Vec<Pending> = [],
     /// Shapes whose coverage is a share of what their edges say.
     faint: Map<u32, f32>,
+    /// The source made for a shading painted with `sh`, by identity, and the matrix it was for.
+    shades: Map<u64, (u32, geo.Mat)>,
     /// How many of them are not in a run of [[Strips]].
     loose: u64 = 0,
     dashes: Vec<Vec<f64>> = [],
@@ -80,7 +82,7 @@ pub struct Ctx {
 fn Ctx.new() -> Ctx {
     Ctx {
         book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
-        faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
+        faint: Map.new(), shades: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
 
@@ -1067,14 +1069,21 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() {
             let sh = d.get(res, "Shading")
             let o = d.get(sh, cos.name_text(src[f.name.0..f.name.1]))
-            if f.s.ctm.invert() is .Some(inv) {
-                if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
-                    let q = g.clone()
-                    q.background = .None
-                    c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: f.s.ctm }))
-                    c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: f.s.clip_box })
+            let id = ref_key(o)
+            let at = NONE
+            // The same one at the same place, as in a page and in the soft mask made of it, is read only once.
+            if id != 0 { if c.shades.get_cloned(id) is .Some((k, m)) { if m == f.s.ctm { at = k; let _ = c.book.again.insert(k) } } }
+            if at == NONE {
+                if f.s.ctm.invert() is .Some(inv) {
+                    if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
+                        g.background = .None
+                        c.book.sources.push(.Shade(ShadeUse { shading: move g, inv: inv, fwd: f.s.ctm }))
+                        at = (c.book.sources.len() - 1).to_u32()
+                        if id != 0 { c.shades.insert(id, (at, f.s.ctm)) }
+                    }
                 }
             }
+            if at != NONE { c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: at, box: f.s.clip_box }) }
         },
         .FillGray => if n >= 1 && !c.locked { f.s.fill = device_ink(c, 0, f.num[n - 1..n]) },
         .StrokeGray => if n >= 1 && !c.locked { f.s.line = device_ink(c, 0, f.num[n - 1..n]) },

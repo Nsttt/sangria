@@ -92,8 +92,10 @@ pub struct Book {
     pub stamps: Vec<Stamps>,
     pub chains: Vec<Chain>,
     pub strips: Vec<Strips>,
+    /// Shadings that more than one item paints with: a worker keeps the last pixels it made of them.
+    pub again: Set<u32>,
 }
-pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], stamps: [], chains: [], strips: [] } }
+pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], stamps: [], chains: [], strips: [], again: Set.new() } }
 
 /// Works out which clip masks can be updated in place: walking a chain of clips then costs one mask, not one per node.
 pub fn Book.plan_clips(mut b: Book, scene: u64) {
