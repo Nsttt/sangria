@@ -5,6 +5,8 @@ namespace engine
 const FLOOD_MIN: u64 = 3_000_000
 /// Bytes of the beginning that say how the rest probably is.
 const GLIMPSE: u64 = 262_144
+/// As far as it is worth looking for what the content is made of: big things may come first.
+const GLIMPSE_MOST: u64 = 4_194_304
 /// Bytes that one worker reads at a time.
 const SLICE: i64 = 16384
 
@@ -23,6 +25,19 @@ fn flood_ranges(mut d: cos.Doc, page: cos.Obj) -> Vec<(u64, u64)> {
         all += len
     }
     if all < FLOOD_MIN { [] } else { out }
+}
+
+/// The first `n` bytes of the streams at `list`, one after the other as they are read, or less if there are no more.
+fn first_bytes(data: [u8], list: Vec<(u64, u64)>, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in list {
+        if out.len() >= n { break }
+        // Tokens never span streams.
+        if out.len() > 0 { out.push(10) }
+        let whole = codec.inflate(data[r.0..r.0 + r.1], n - out.len(), mut out)
+        if !whole { break }
+    }
+    out
 }
 
 /// Most letters of a font with two-byte codes that get a table.
@@ -134,8 +149,7 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
         plan.fonts.push(if k == NONE { Letters {} } else { c.letters(k.to_u64()) })
     }
     // The beginning says how things probably are all along.
-    let some: Vec<u8> = []
-    let _ = codec.inflate(d.data[list[0].0..list[0].0 + list[0].1], GLIMPSE, mut some)
+    let some = first_bytes(d.data, list, GLIMPSE)
     // Figures that repeat at a constant step fold into a few runs, which the tape reads faster and draws exactly (march, peel).
     let t = Tape.at(0)
     t.fill(some, some.len(), 0)
@@ -144,10 +158,24 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     guess.lead()
     guess.guessing = true
     guess.feed(some)
+    // Mostly text for the ordinary interpreter so far? Then what comes next decides, as big things are often drawn first.
+    let seen = some.len()
+    let text0: u64 = 0
+    let read0: u64 = 0
+    while guess.bad == 0 {
+        let text = guess.left + guess.out.len() + guess.soft.len()
+        if (text - text0) * 2 <= guess.read - read0 { break }
+        if seen < GLIMPSE || seen >= GLIMPSE_MOST { return false }
+        text0 = text
+        read0 = guess.read
+        let more = first_bytes(d.data, list, seen * 4)
+        if more.len() <= seen { return false }
+        guess.feed(more[seen..more.len()])
+        seen = more.len()
+    }
     if guess.bad != 0 { return false }
     guess.close_film()
     guess.harden()
-    if (guess.left + guess.out.len()) * 2 > guess.read { return false }
     if guess.calm.try_pop() is .Some(k) { plan.start = k; plan.saved = guess.calm.clone() } else { plan.start = guess.s; plan.saved = guess.saved.clone() }
     let all = Scan.new(plan)
     let rest = Scan.new(plan)

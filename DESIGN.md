@@ -74,7 +74,8 @@ at 35 s (`Book.deadline`, looked at by every band). Whatever may take long asks 
 Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) first; if it says no, the ordinary path starts over.
 `SANGRIA_PLAIN=1` (engine.render_as) turns it off, to compare.
 - scan.blood: `codec.inflate_rows` hands each worker the bytes it has just inflated, and a `Scan` reads, interprets and draws them
-  there. A stretch starts after a painting operator near its beginning, supposing a graphics state guessed from the first 256 KB. When
+  there. A stretch starts after a painting operator near its beginning, supposing a graphics state guessed from the first 256 KB (up to
+  4 MB, across streams, while it is mostly big things). One that starts inside a path keeps its source too, in case the pen is wide. When
   stretches are joined, the text before that start is read by the one before (it has to end on the same byte), and every field that was
   used without having been set is compared. Anything that does not hold makes the scan `bad`.
 - Things about the size of a pixel go to films (speck.blood): exact area coverage composited in order on sparse tiles. "Over" is
