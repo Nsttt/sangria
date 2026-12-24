@@ -295,7 +295,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
 
 /// Answers the clip of the cell's box, unless it does not cut anything.
 fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat, cell: geo.Rect, q: State, ink: Ink, colored: bool, depth: u32) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
-    let s = q.clone()
+    let s = q
     s.ctm = m
     let p = geo.Path.new()
     p.rect(cell.x0, cell.y0, cell.x1 - cell.x0, cell.y1 - cell.y0)
@@ -561,7 +561,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let before = c.items.len()
     let blended = c.blended
     c.blended = false
-    let s = outer.clone()
+    let s = outer
     s.ctm = matrix_of(mut d, f, "Matrix").then(outer.ctm)
     let bb = numbers(mut d, f, "BBox")
     let p = geo.Path.new()
@@ -576,7 +576,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         if box.is_empty() { c.blended = blended; return }
         // A group that may turn out to be no more than its objects painted straight on the page leaves the clip to them.
         let plain = opaque && !knock && !c.knock
-        let o = outer.clone()
+        let o = outer
         if plain { o.clip = NONE } else { s.clip = NONE }
         at = c.open_group(o, isolated, knock, outer.fill_alpha, box)
         s.fill_alpha = 1.0
@@ -604,7 +604,7 @@ fn Ctx.form_content(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: Sta
 }
 /// The form's BBox and content, for a caller that has already dealt with Matrix and Group.
 fn Ctx.form_body(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s0: State, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
-    let s = s0.clone()
+    let s = s0
     let bb = numbers(mut d, f, "BBox")
     if bb.len() >= 4 { let p = geo.Path.new(); let r = rect_of(bb); p.rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0); c.add_clip(mut s, rast.flatten_in(p, s.ctm, TOL, roomy(s.clip_box)), false) }
     c.form_content(mut d, res, f, s, depth)
@@ -738,7 +738,7 @@ fn Ctx.show(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut s: State, mut t: TextS
             let proc = if code < 256 && c.fonts[fi].procs.len() == 256 { c.fonts[fi].procs[code.to_u64()] } else { cos.Obj.Null }
             let fm = c.fonts[fi].matrix
             if proc is .Stream(_) && depth < MAX_DEPTH && s.mode != 3 {
-                let q = s.clone()
+                let q = s
                 q.ctm = fm.then(trm)
                 let own = c.fonts[fi].resources
                 let st = read(mut d, proc, 67_108_864)
@@ -869,7 +869,7 @@ struct Frame {
     marks: Vec<bool> = [],
 }
 fn Frame.new(s: State) -> Frame {
-    Frame { name: (0, 0), str_: (0, 0), s: s.clone(), path: geo.Path.new(), t: TextState { tm: geo.Mat.identity(), lm: geo.Mat.identity(), clip: [], clip_box: geo.IRect {}, clipping: false } }
+    Frame { name: (0, 0), str_: (0, 0), s: s, path: geo.Path.new(), t: TextState { tm: geo.Mat.identity(), lm: geo.Mat.identity(), clip: [], clip_box: geo.IRect {}, clipping: false } }
 }
 
 /// Streams at least this long are tokenized in parallel first.
@@ -1105,7 +1105,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .CurveY => if n >= 4 { if f.path.is_empty() { f.start = [f.num[n - 4], f.num[n - 3]]; f.path.move_to(f.start[0], f.start[1]) }; f.path.cubic_to(f.num[n - 4], f.num[n - 3], f.num[n - 2], f.num[n - 1], f.num[n - 2], f.num[n - 1]); f.cur = [f.num[n - 2], f.num[n - 1]] },
         .Close => if !f.path.is_empty() { f.path.close(); f.cur = f.start },
         .Rect => if n >= 4 { f.path.rect(f.num[n - 4], f.num[n - 3], f.num[n - 2], f.num[n - 1]); f.cur = [f.num[n - 4], f.num[n - 3]]; f.start = f.cur },
-        .Save => if f.saved.len() < MAX_STATES { f.saved.push(f.s.clone()) },
+        .Save => if f.saved.len() < MAX_STATES { f.saved.push(f.s) },
         .Restore => if f.saved.try_pop() is .Some(o) { f.s = move o },
         .Concat => if n >= 6 { f.s.ctm = geo.Mat { a: f.num[n - 6], b: f.num[n - 5], c: f.num[n - 4], d: f.num[n - 3], e: f.num[n - 2], f: f.num[n - 1] }.then(f.s.ctm) },
         .Width => if n >= 1 { f.s.width = std.f64.abs(f.num[n - 1]) },
@@ -1129,7 +1129,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
                 if c.hidden == 0 {
                     // Filling and stroking at once is one object: the stroke replaces the fill under it instead of mixing with it.
                     let both = fills && lines && see_through(f.s)
-                    let q = f.s.clone()
+                    let q = f.s
                     let g = MISSING
                     if both {
                         g = c.open_group(q, true, true, 1.0, q.clip_box)

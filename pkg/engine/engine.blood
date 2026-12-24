@@ -202,7 +202,7 @@ fn annotations(mut c: Ctx, mut d: cos.Doc, page: cos.Obj, turn: i64, s: State) n
         if !(qw > 0.0) || !(qh > 0.0) { continue }
         let sx = (r.x1 - r.x0) / qw
         let sy = (r.y1 - r.y0) / qh
-        let t = s.clone()
+        let t = s
         t.ctm = geo.Mat { a: sx, d: sy, e: r.x0 - q.x0 * sx, f: r.y0 - q.y0 * sy }.then(upright(flags, turn, r)).then(s.ctm)
         c.form(mut d, .Null, f, t, 1, false)
     }

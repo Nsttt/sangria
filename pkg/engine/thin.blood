@@ -162,7 +162,6 @@ fn stretch_of(inv_: geo.Mat, x: i32, y: i32, n: u64, mw: f64, mh: f64) -> Stretc
 @overflow(wrap)
 fn thin_replay(book: Book, scene: u32, box: geo.IRect, mut px: [f16], mut w: Worker) {
     let saved = std.mem.take(mut w.smasks)
-    let wide = box.w().to_u64()
     let stack: Vec<ClipEntry> = []
     let m = std.mem.replace(mut w.mask, rast.Mask.new())
     let i: i64 = -1
