@@ -27,3 +27,9 @@ Device space: pixels, y down, pixel (i, j) covers [i, i+1) x [j, j+1).
 4. Fast. Hot loops: `@overflow(wrap)`, `std.simd`, no per-item allocation, slices taken once. Measure on this Apple M1 Max.
 5. Tests in `*_tests.blood` beside the code. `blood test pkg/NAME` must pass, and `blood check` + `blood lint pkg/NAME` be clean.
 6. pkg/image, pkg/svg and std in ../blood-src show working, idiomatic, fast Blood.
+
+## State after the first round
+engine: interp.blood (operators), lex/tape (tokenizers), lazy (parallel flattening), scene/band/blend (display list, bands,
+compositing), chain (clip chains), dots (runs of tiny strokes and polygons), relate (shape against box), image, text, res, engine.
+Scoring: ../tools/score.py (--sets everyday real conformance stability; add --case NAME), ../tools/mon.sh BINARY "babel 1" ... (time
+and mean difference with the reference), ../tools/cmp.py and show.py (pictures), ../tools/prof.sh (profile), ../tools/dump.py (PDF).
