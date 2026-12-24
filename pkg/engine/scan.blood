@@ -196,6 +196,8 @@ struct Scan {
     dots_edge: bool = false,
     /// Small things painted in the current color, one right after the other.
     run_len: u64 = 0,
+    /// Box of the last of them.
+    last: [f64; 4] = [0.0, 0.0, 0.0, 0.0],
     film: Grid,
     film_on: bool = false,
     tint: u8 = 0,
@@ -770,11 +772,11 @@ fn Scan.fill_small(mut m: Scan, even_odd: bool) -> bool {
     }
     if !(x1 - x0 < 6.0 && y1 - y0 < 6.0) { return false }
     if x1 <= 0.0 || y1 <= 0.0 || x0 >= m.plan.w || y0 >= m.plan.h { return true }
-    // The second of a run in one color, or one that may follow others from before: they may overlap, so they are joined.
     let edge = (m.s.set & S_FILL) == 0
-    if m.run_len > 0 || edge {
-        m.run_len += 1
+    let k = m.joins(x0, y0, x1, y1, edge)
+    if k > 0 {
         m.want_dots(if m.s.fill_ok { 0 } else { 1 }, m.s.fill, edge)
+        m.run_len = k
         let p = m.pts
         if m.breaks == 1 && (n == 4 || n == 5 && p[8] == p[0] && p[9] == p[1]) && (p[0] == p[2] && p[3] == p[5] && p[4] == p[6] && p[7] == p[1] || p[1] == p[3] && p[2] == p[4] && p[5] == p[7] && p[6] == p[0]) {
             m.dots.all.upright(x0, y0, x1, y1, m.plan.w, m.plan.h)
@@ -833,6 +835,17 @@ fn Scan.fill_window(mut m: Scan, n: u64, x0: f64, y0: f64, x1: f64, y1: f64, sx:
     m.lay(ox, oy, x1, y1, stroke)
 }
 
+/// Does a small thing in that box go with the ones before it, in the same color, as samples? Those that touch have to be joined:
+/// painted one after the other, the pixels at their borders would let the paper through. Answers the length of the run with it,
+/// or 0 when its exact coverage is better.
+fn Scan.joins(mut m: Scan, x0: f64, y0: f64, x1: f64, y1: f64, edge: bool) -> u64 {
+    let near = m.run_len > 0 && x0 <= m.last[2] && x1 >= m.last[0] && y0 <= m.last[3] && y1 >= m.last[1]
+    m.last = [x0, y0, x1, y1]
+    if near || (m.dots_on && m.run_len > 1) { return 2 }
+    // The first of a stretch may go with what is before it.
+    if m.run_len == 0 && edge { 1 } else { 0 }
+}
+
 /// Gets ready to add samples in that color.
 @inline
 fn Scan.want_dots(mut m: Scan, tint: u8, rgb: [f32; 3], edge: bool) {
@@ -840,7 +853,6 @@ fn Scan.want_dots(mut m: Scan, tint: u8, rgb: [f32; 3], edge: bool) {
     m.end_run(false)
     m.dots = Dotted { all: Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()), round: Stamp.none(), long: false, tint: tint, rgb: rgb }
     m.dots_on = true
-    m.run_len = 2
     m.dots_edge = edge
 }
 
@@ -893,7 +905,8 @@ fn Scan.dot(mut m: Scan) -> bool {
     let y = (m.pts[1] + m.pts[3]) * 0.5
     if x + r <= 0.0 || y + r <= 0.0 || x - r >= m.plan.w || y - r >= m.plan.h { return true }
     let edge = (m.s.set & S_LINE) == 0
-    if !(m.run_len > 0 || edge || !knows) {
+    let run = m.joins(x - r, y - r, x + r, y + r, edge)
+    if run == 0 && knows {
         // On its own: a polygon with the area of the disc.
         let k = r * 1.0065
         let sx = 0.0
@@ -910,7 +923,6 @@ fn Scan.dot(mut m: Scan) -> bool {
         m.run_len = 1
         return true
     }
-    m.run_len += 1
     let tint: u8 = if m.s.line_ok { 0 } else { 2 }
     if tint == 2 && m.plan.start.fill_ok && m.plan.start.line_ok && m.plan.start.fill == m.plan.start.line {
         // Fills and strokes of one color are one run.
@@ -918,6 +930,7 @@ fn Scan.dot(mut m: Scan) -> bool {
         m.need |= S_SAME
     }
     m.want_dots(tint, m.s.line, edge || !knows)
+    m.run_len = if run == 0 { 1 } else { run }
     if knows { m.dots.all.disc(x, y, r, m.plan.w, m.plan.h); return true }
     if m.dots.round.index.is_empty() { m.dots.round = Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()) }
     m.dots.round.disc(x, y, r, m.plan.w, m.plan.h)
