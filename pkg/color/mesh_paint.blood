@@ -1,0 +1,409 @@
+/// Painting of meshes: vertices snapped to 1/256 of a pixel, exact tests at pixel centers (edges included, so neighbours leave
+/// no gaps) and, before that, boxes of small groups of triangles, so that a band only looks at the ones that may touch it.
+namespace color
+
+/// Rows of cells that are decoded together, and columns or free triangles per group.
+const STRIP_ROWS: u64 = 8
+const GROUP: u64 = 64
+/// Farthest vertex from the origin, in 1/256 of a pixel. Farther ones are moved here.
+const FAR_FIXED: f64 = 1073741824.0
+
+/// A mesh in device space, ready to be painted by bands.
+pub struct Binned {
+    /// Device position of each vertex in 1/256 of a pixel; empty for meshes left as they are in the file.
+    priv at: Vec<i32>
+    /// x = ax X + cx Y + ex, y = ... from the coordinates in the file (raw meshes) or in shading space, in 1/256 of a pixel.
+    priv m: geo.Mat
+    /// `per` values per vertex: 3 for sRGB, 1 for the parameter of a function. Empty when they are read from the file.
+    priv colors: Vec<f32>, priv per: u32
+    priv lo: [f32; 3], priv step: [f32; 3]
+    /// Pixels each group may touch, by strips.
+    priv groups: Vec<geo.IRect>, priv strips: Vec<geo.IRect>
+}
+
+@inline priv fn cells(m: Mesh) -> u64 { if m.cols >= 2 { m.cols.to_u64() - 1 } else { 0 } }
+@inline priv fn groups_per_strip(m: Mesh) -> u64 { if m.cols == 0 { 1 } else { (cells(m) + GROUP - 1) / GROUP } }
+@inline priv fn strip_count(m: Mesh) -> u64 {
+    if m.cols == 0 { return (m.triangles() + GROUP - 1) / GROUP }
+    let rows = m.rows()
+    if rows < 2 || m.cols < 2 { 0 } else { (rows - 1 + STRIP_ROWS - 1) / STRIP_ROWS }
+}
+/// Do the colors have to be computed for each vertex before painting?
+priv fn needs_colors(m: Mesh, s: Space, f: Func) -> bool { !(m.stride > 0 && f is .Identity && s is .Rgb && m.comps == 3) }
+
+priv fn start_bins(m: Mesh, fwd: geo.Mat) -> Binned {
+    let k = fwd
+    if m.stride > 0 {
+        let x0 = at_or(m.decode, 0, 0.0)
+        let y0 = at_or(m.decode, 2, 0.0)
+        k = geo.Mat { a: (at_or(m.decode, 1, 1.0) - x0) / 65535.0, d: (at_or(m.decode, 3, 1.0) - y0) / 65535.0, e: x0, f: y0 }.then(fwd)
+    }
+    let b = Binned { at: [], m: k.then(geo.Mat.scale(256.0, 256.0)), colors: [], per: 3, lo: [0.0; 3], step: [0.0; 3], groups: [], strips: [] }
+    for i in 0..3u64 {
+        let lo = at_or(m.decode, 4 + 2 * i, 0.0)
+        b.lo[i] = lo.to_f32()
+        b.step[i] = ((at_or(m.decode, 5 + 2 * i, 1.0) - lo) / 255.0).to_f32()
+    }
+    b
+}
+@inline priv fn fixed(v: f64) -> i32 { if v > 0.0 - FAR_FIXED { if v < FAR_FIXED { std.f64.floor(v + 0.5).to_i32() } else { FAR_FIXED.to_i32() } } else { (0.0 - FAR_FIXED).to_i32() } }
+
+/// Device positions of vertices from..to.
+priv fn place_vertices(m: Mesh, k: geo.Mat, from: u64, to: u64) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(2 * (to - from))
+    for i in from..to {
+        let (x, y) = k.apply(m.xy[2 * i].to_f64(), m.xy[2 * i + 1].to_f64())
+        out.push(fixed(x))
+        out.push(fixed(y))
+    }
+    out
+}
+/// Colors (or parameters) of vertices from..to.
+priv fn vertex_colors(m: Mesh, space: Space, func: Func, from: u64, to: u64) -> Vec<f32> {
+    let n = to - from
+    let comps = m.comps.to_u64()
+    let planar = Vec.with_capacity<f32>(n * comps)
+    for k in 0..comps {
+        if m.stride > 0 {
+            let s = m.stride.to_u64()
+            let lo = at_or(m.decode, 4 + 2 * k, 0.0)
+            let step = (at_or(m.decode, 5 + 2 * k, 1.0) - lo) / 255.0
+            for i in from..to { planar.push((lo + m.raw[i * s + 4 + k].to_f64() * step).to_f32()) }
+        } else {
+            for i in from..to { planar.push(m.c[i * comps + k]) }
+        }
+    }
+    if !(func is .Identity) {
+        planar.truncate(n)
+        return planar
+    }
+    let rgb: Vec<f32> = []
+    space.rgb_many(planar, n, mut rgb)
+    let out = Vec.with_capacity<f32>(3 * n)
+    for i in 0..n { for k in 0..3u64 { out.push(rgb[k * n + i]) } }
+    out
+}
+
+/// Device positions of the raw vertices in `d`, of `s` bytes each.
+@overflow(wrap) priv fn read_raw(d: [u8], s: u64, k: geo.Mat, mut xs: [i32], mut ys: [i32]) {
+    let n = xs.len()
+    if d.len() < n * s || s < 4 || ys.len() < n { return }
+    let a = k.a.to_f32()
+    let c = k.c.to_f32()
+    let e = k.e.to_f32() + 0.5
+    let b = k.b.to_f32()
+    let g = k.d.to_f32()
+    let f = k.f.to_f32() + 0.5
+    for i in 0..n {
+        let p = i * s
+        let u = ((d[p].to_u32() << 8) | d[p + 1].to_u32()).to_f32()
+        let v = ((d[p + 2].to_u32() << 8) | d[p + 3].to_u32()).to_f32()
+        xs[i] = (a * u + c * v + e).to_i32()
+        ys[i] = (b * u + g * v + f).to_i32()
+    }
+}
+/// Puts the vertices of columns from..to of rows r0..=r1 at (row - r0) * cols + column.
+priv fn read_strip(m: Mesh, b: Binned, r0: u64, r1: u64, from: u64, to: u64, mut x: Vec<i32>, mut y: Vec<i32>) {
+    let cols = m.cols.to_u64()
+    for r in r0..r1 + 1 {
+        let at = (r - r0) * cols + from
+        if m.stride > 0 {
+            let k = m.stride.to_u64()
+            let first = (r * cols + from) * k
+            let n = to - from
+            read_raw(m.raw.view_of()[first..first + n * k], k, b.m, mut x[at..at + n], mut y[at..at + n])
+        } else {
+            for c in from..to {
+                x[(r - r0) * cols + c] = b.at[2 * (r * cols + c)]
+                y[(r - r0) * cols + c] = b.at[2 * (r * cols + c) + 1]
+            }
+        }
+    }
+}
+/// Pixels whose centers lie in a box given in 1/256 of a pixel.
+@inline priv fn centers(x0: i32, y0: i32, x1: i32, y1: i32) -> geo.IRect { geo.IRect { x0: (x0 + 127) >> 8, y0: (y0 + 127) >> 8, x1: ((x1 - 128) >> 8) + 1, y1: ((y1 - 128) >> 8) + 1 } }
+
+/// Boxes of the groups of a strip.
+priv fn bin_strip(m: Mesh, b: Binned, strip: u64, mut x: Vec<i32>, mut y: Vec<i32>, mut out: Vec<geo.IRect>) {
+    if m.cols == 0 {
+        let from = strip * GROUP * 3
+        let to = std.num.min(from + GROUP * 3, m.triangles() * 3)
+        let r = [std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN]
+        for i in from..to {
+            r[0] = std.num.min(r[0], b.at[2 * i])
+            r[1] = std.num.min(r[1], b.at[2 * i + 1])
+            r[2] = std.num.max(r[2], b.at[2 * i])
+            r[3] = std.num.max(r[3], b.at[2 * i + 1])
+        }
+        out.push(centers(r[0], r[1], r[2], r[3]))
+        return
+    }
+    let cols = m.cols.to_u64()
+    let r0 = strip * STRIP_ROWS
+    let r1 = std.num.min(r0 + STRIP_ROWS, m.rows() - 1)
+    room(mut x, (STRIP_ROWS + 1) * cols)
+    room(mut y, (STRIP_ROWS + 1) * cols)
+    read_strip(m, b, r0, r1, 0, cols, mut x, mut y)
+    for g in 0..groups_per_strip(m) {
+        let from = g * GROUP
+        let to = std.num.min(from + GROUP + 1, cols)
+        let r = [std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN]
+        for h in 0..r1 - r0 + 1 {
+            let xs = x.view_of()[h * cols + from..h * cols + to]
+            let ys = y.view_of()[h * cols + from..h * cols + to]
+            for i in 0..xs.len() {
+                if xs[i] < r[0] { r[0] = xs[i] }
+                if xs[i] > r[2] { r[2] = xs[i] }
+                if ys[i] < r[1] { r[1] = ys[i] }
+                if ys[i] > r[3] { r[3] = ys[i] }
+            }
+        }
+        out.push(centers(r[0], r[1], r[2], r[3]))
+    }
+}
+priv fn room(mut v: Vec<i32>, n: u64) { while v.len() < n { v.push(0) } }
+/// The box of each strip, from those of its groups.
+priv fn finish_bins(m: Mesh, mut b: Binned) {
+    let per = groups_per_strip(m)
+    if per == 0 { return }
+    for s in 0..b.groups.len() / per {
+        let r = b.groups[s * per]
+        for g in 1..per {
+            let q = b.groups[s * per + g]
+            if q.is_empty() { continue }
+            if r.is_empty() { r = q; continue }
+            r = geo.IRect { x0: std.num.min(r.x0, q.x0), y0: std.num.min(r.y0, q.y0), x1: std.num.max(r.x1, q.x1), y1: std.num.max(r.y1, q.y1) }
+        }
+        b.strips.push(r)
+    }
+}
+
+/// Vertices per job when a mesh is made ready in parallel.
+const VERTEX_JOB: u64 = 65536
+
+/// Makes a mesh ready on this thread.
+pub fn Binned.new(m: Mesh, space: Space, func: Func, fwd: geo.Mat) -> Binned {
+    let b = start_bins(m, fwd)
+    let n = m.vertices()
+    if m.stride == 0 { b.at = place_vertices(m, b.m, 0, n) }
+    if needs_colors(m, space, func) { b.colors = vertex_colors(m, space, func, 0, n) }
+    b.per = if func is .Identity { 3 } else { 1 }
+    let x: Vec<i32> = []
+    let y: Vec<i32> = []
+    let groups: Vec<geo.IRect> = []
+    for s in 0..strip_count(m) { bin_strip(m, b, s, mut x, mut y, mut groups) }
+    b.groups = move groups
+    finish_bins(m, mut b)
+    b
+}
+priv fn bin_job(m: Mesh, b: Binned, from: u64) -> Vec<geo.IRect> {
+    let out: Vec<geo.IRect> = []
+    let x: Vec<i32> = []
+    let y: Vec<i32> = []
+    for s in from..std.num.min(from + 16, strip_count(m)) { bin_strip(m, b, s, mut x, mut y, mut out) }
+    out
+}
+/// The same with every worker.
+pub fn Binned.new_par(m: Mesh, space: Space, func: Func, fwd: geo.Mat) -> Binned needs { std.tasks.Tasks } {
+    let n = m.vertices()
+    if n < 4 * VERTEX_JOB { return Binned.new(m, space, func, fwd) }
+    let b = start_bins(m, fwd)
+    b.per = if func is .Identity { 3 } else { 1 }
+    let jobs: Vec<u64> = []
+    let i: u64 = 0
+    while i < n { jobs.push(i); i += VERTEX_JOB }
+    if m.stride == 0 {
+        let k = b.m
+        for v in std.tasks.par_map_dynamic(jobs, 1, { j => place_vertices(m, k, j, std.num.min(j + VERTEX_JOB, n)) }) { b.at.append_copy(v) }
+    }
+    if needs_colors(m, space, func) {
+        for v in std.tasks.par_map_dynamic(jobs, 1, { j => vertex_colors(m, space, func, j, std.num.min(j + VERTEX_JOB, n)) }) { b.colors.append_copy(v) }
+    }
+    jobs.clear()
+    i = 0
+    while i < strip_count(m) { jobs.push(i); i += 16 }
+    let parts = std.tasks.par_map_dynamic(jobs, 1, { j => bin_job(m, b, j) })
+    for v in parts { b.groups.append_copy(v) }
+    finish_bins(m, mut b)
+    b
+}
+
+/// What painting needs to know about colors: a table for functions, or nothing.
+priv struct Paint { ramp: Option<Ramp> }
+
+/// Paints the triangles that touch `box` over `out` (4 floats per pixel).
+priv fn paint_mesh(m: Mesh, b: Binned, func: Func, space: Space, ramp: Option<Ramp>, box: geo.IRect, mut out: [f32]) {
+    let x: Vec<i32> = []
+    let y: Vec<i32> = []
+    let per = groups_per_strip(m)
+    let live: Vec<u64> = []
+    for s in 0..b.strips.len() {
+        if b.strips[s].meet(box).is_empty() { continue }
+        if m.cols == 0 {
+            let from = s * GROUP
+            for t in from..std.num.min(from + GROUP, m.triangles()) {
+                let i = 3 * t
+                paint_cell(m, b, func, space, ramp, box, [i, i + 1, i + 2, NO_VERTEX], [b.at[2 * i], b.at[2 * i + 2], b.at[2 * i + 4], b.at[2 * i]], [b.at[2 * i + 1], b.at[2 * i + 3], b.at[2 * i + 5], b.at[2 * i + 1]], mut out)
+            }
+            continue
+        }
+        let cols = m.cols.to_u64()
+        let r0 = s * STRIP_ROWS
+        let r1 = std.num.min(r0 + STRIP_ROWS, m.rows() - 1)
+        if x.is_empty() {
+            room(mut x, (STRIP_ROWS + 1) * cols)
+            room(mut y, (STRIP_ROWS + 1) * cols)
+        }
+        live.clear()
+        for g in 0..per {
+            if b.groups[s * per + g].meet(box).is_empty() { continue }
+            live.push(g)
+            read_strip(m, b, r0, r1, g * GROUP, std.num.min(g * GROUP + GROUP + 1, cols), mut x, mut y)
+        }
+        for r in r0..r1 {
+            if m.gap > 0 && (r + 1) % m.gap.to_u64() == 0 { continue }
+            for g in live {
+                let from = g * GROUP
+                let to = std.num.min(from + GROUP, cols - 1)
+                paint_row(m, b, func, space, ramp, box, r, r - r0, from, to, x, y, mut out)
+            }
+        }
+    }
+}
+const NO_VERTEX: u64 = 0xffff_ffff_ffff_ffff
+
+/// Cells from..to of a row: four at a time, only those with the center of a pixel of `box` in their box go on.
+@overflow(wrap) priv fn paint_row(m: Mesh, b: Binned, func: Func, space: Space, ramp: Option<Ramp>, box: geo.IRect, row: u64, h: u64, from: u64, to: u64, x: [i32], y: [i32], mut out: [f32]) {
+    let cols = m.cols.to_u64()
+    let n = to - from
+    let x0 = x[h * cols + from..h * cols + to + 1]
+    let y0 = y[h * cols + from..h * cols + to + 1]
+    let x1 = x[(h + 1) * cols + from..(h + 1) * cols + to + 1]
+    let y1 = y[(h + 1) * cols + from..(h + 1) * cols + to + 1]
+    let up = std.simd.i32x4.splat(127)
+    let down = std.simd.i32x4.splat(128)
+    let eight = std.simd.i32x4.splat(8)
+    let bx0 = std.simd.i32x4.splat(box.x0)
+    let bx1 = std.simd.i32x4.splat(box.x1 - 1)
+    let by0 = std.simd.i32x4.splat(box.y0)
+    let by1 = std.simd.i32x4.splat(box.y1 - 1)
+    let i: u64 = 0
+    while i < n {
+        let bits: u32 = 15
+        if i + 5 <= n + 1 {
+            let a = std.simd.i32x4.load_slice(x0, i)
+            let c = std.simd.i32x4.load_slice(x0, i + 1)
+            let d = std.simd.i32x4.load_slice(x1, i)
+            let e = std.simd.i32x4.load_slice(x1, i + 1)
+            let lo = (std.simd.i32x4.min(std.simd.i32x4.min(a, c), std.simd.i32x4.min(d, e)) + up) >> eight
+            let hi = (std.simd.i32x4.max(std.simd.i32x4.max(a, c), std.simd.i32x4.max(d, e)) - down) >> eight
+            let p = std.simd.i32x4.load_slice(y0, i)
+            let q = std.simd.i32x4.load_slice(y0, i + 1)
+            let r = std.simd.i32x4.load_slice(y1, i)
+            let s = std.simd.i32x4.load_slice(y1, i + 1)
+            let top = (std.simd.i32x4.min(std.simd.i32x4.min(p, q), std.simd.i32x4.min(r, s)) + up) >> eight
+            let low = (std.simd.i32x4.max(std.simd.i32x4.max(p, q), std.simd.i32x4.max(r, s)) - down) >> eight
+            let any = (lo <= hi) & (top <= low) & (hi >= bx0) & (lo <= bx1) & (low >= by0) & (top <= by1)
+            bits = any.bitmask()
+        } else {
+            bits = (1u32 << (n - i).to_u32()) - 1
+        }
+        while bits != 0 {
+            let j = i + bits.trailing_zeros().to_u64()
+            bits &= bits - 1
+            let v = row * cols + from + j
+            paint_cell(m, b, func, space, ramp, box, [v, v + 1, v + cols, v + cols + 1], [x0[j], x0[j + 1], x1[j], x1[j + 1]], [y0[j], y0[j + 1], y1[j], y1[j + 1]], mut out)
+        }
+        i += 4
+    }
+}
+/// Twice the area of p, q and the point (x, y).
+@inline @overflow(wrap) priv fn cross(px: i64, py: i64, qx: i64, qy: i64, x: i64, y: i64) -> i64 { (qx - px) * (y - py) - (qy - py) * (x - px) }
+
+/// Triangles (0, 1, 2) and then (1, 2, 3), or only the first when vertex 3 is NO_VERTEX.
+@overflow(wrap) priv fn paint_cell(m: Mesh, b: Binned, func: Func, space: Space, ramp: Option<Ramp>, box: geo.IRect, v: [u64; 4], x: [i32; 4], y: [i32; 4], mut out: [f32]) {
+    let r = centers(
+        std.num.min(std.num.min(x[0], x[1]), std.num.min(x[2], x[3])), std.num.min(std.num.min(y[0], y[1]), std.num.min(y[2], y[3])),
+        std.num.max(std.num.max(x[0], x[1]), std.num.max(x[2], x[3])), std.num.max(std.num.max(y[0], y[1]), std.num.max(y[2], y[3])),
+    ).meet(box)
+    if r.is_empty() { return }
+    let width = box.w().to_i64()
+    let two = v[3] != NO_VERTEX
+    let ax = x[0].to_i64()
+    let ay = y[0].to_i64()
+    let bx = x[1].to_i64()
+    let by = y[1].to_i64()
+    let cx = x[2].to_i64()
+    let cy = y[2].to_i64()
+    let dx = x[3].to_i64()
+    let dy = y[3].to_i64()
+    let first = cross(ax, ay, bx, by, cx, cy)
+    let second = if two { cross(bx, by, cx, cy, dx, dy) } else { 0 }
+    let k: [[f32; 3]; 4] = [[0.0; 3]; 4]
+    let ready = false
+    for py in r.y0..r.y1 {
+        let qy = py.to_i64() * 256 + 128
+        for px in r.x0..r.x1 {
+            let qx = px.to_i64() * 256 + 128
+            let wa: i64 = 0
+            let wb: i64 = 0
+            let wc: i64 = 0
+            let area: i64 = 0
+            let which: u64 = 0
+            // The later triangle is on top.
+            if second != 0 {
+                let e2 = cross(bx, by, cx, cy, qx, qy)
+                let e0 = cross(cx, cy, dx, dy, qx, qy)
+                let e1 = cross(dx, dy, bx, by, qx, qy)
+                if (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0) {
+                    wa = e0
+                    wb = e1
+                    wc = e2
+                    area = second
+                    which = 1
+                }
+            }
+            if area == 0 {
+                if first == 0 { continue }
+                let e2 = cross(ax, ay, bx, by, qx, qy)
+                let e0 = cross(bx, by, cx, cy, qx, qy)
+                let e1 = cross(cx, cy, ax, ay, qx, qy)
+                if !((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0)) { continue }
+                wa = e0
+                wb = e1
+                wc = e2
+                area = first
+            }
+            if !ready {
+                ready = true
+                for i in 0..4u64 { if v[i] != NO_VERTEX { k[i] = vertex_color(m, b, v[i]) } }
+            }
+            let inv = 1.0 / area.to_f32()
+            let p = wa.to_f32() * inv
+            let q = wb.to_f32() * inv
+            let s = wc.to_f32() * inv
+            let at = (((py - box.y0).to_i64() * width + (px - box.x0).to_i64()) * 4).to_u64()
+            let c: [f32; 3] = [
+                p * k[which][0] + q * k[which + 1][0] + s * k[which + 2][0], p * k[which][1] + q * k[which + 1][1] + s * k[which + 2][1],
+                p * k[which][2] + q * k[which + 1][2] + s * k[which + 2][2],
+            ]
+            if ramp is .Some(t) { c = t.color(func, space, c[0].to_f64()) }
+            out[at] = c[0]
+            out[at + 1] = c[1]
+            out[at + 2] = c[2]
+            out[at + 3] = 1.0
+        }
+    }
+}
+@inline priv fn vertex_color(m: Mesh, b: Binned, v: u64) -> [f32; 3] {
+    if b.colors.is_empty() {
+        let i = v * m.stride.to_u64() + 4
+        let d = m.raw.view_of()[i..i + 3]
+        return [b.lo[0] + d[0].to_f32() * b.step[0], b.lo[1] + d[1].to_f32() * b.step[1], b.lo[2] + d[2].to_f32() * b.step[2]]
+    }
+    if b.per == 1 {
+        let t = b.colors[v]
+        return [t, t, t]
+    }
+    [b.colors[3 * v], b.colors[3 * v + 1], b.colors[3 * v + 2]]
+}

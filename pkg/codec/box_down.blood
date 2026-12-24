@@ -1,0 +1,183 @@
+/// Box downsampling of 8-bit rows as they are decoded, for pictures far larger than the page.
+namespace codec
+
+/// Averages `width` x `height` pixels of `colors` 8-bit components into `out_w` x `out_h`. Output pixel `x` covers
+/// the source columns from `x * width / out_w` up to the next one's, and rows work the same way, so every source pixel
+/// counts exactly once. Only shrinks: `out_w <= width` and `out_h <= height`.
+pub struct BoxDown {
+    width: u64
+    height: u64
+    colors: u64
+    out_w: u64
+    out_h: u64
+    /// Output row of `sums[0]`.
+    top: u64 = 0
+    sums: Vec<u32>
+    /// Output row that source row `y` belongs to, found on the way.
+    at: u64 = 0
+    until: u64 = 0
+}
+
+pub fn BoxDown.new(width: u64, height: u64, colors: u64, out_w: u64, out_h: u64) -> Option<BoxDown> {
+    if width == 0 || height == 0 || width > (1u64 << 31) || height > (1u64 << 31) || colors == 0 || colors > 32 { return .None }
+    if out_w == 0 || out_h == 0 || out_w > width || out_h > height || out_w * out_h > (1u64 << 32) { return .None }
+    // A sum of 255s must fit 32 bits.
+    if (width / out_w + 1) * (height / out_h + 1) > 16_000_000 { return .None }
+    .Some(BoxDown { width, height, colors, out_w, out_h, sums: [] })
+}
+
+impl RowFold for BoxDown {
+    fn fresh(proto: Self) -> Self { BoxDown { width: proto.width, height: proto.height, colors: proto.colors, out_w: proto.out_w, out_h: proto.out_h, sums: [] } }
+    @overflow(wrap)
+    fn row(mut s: Self, y: u64, data: [u8]) {
+        if y >= s.height || data.len() < s.width * s.colors { return }
+        if s.sums.len() == 0 || y >= s.until {
+            // The output row whose first source row is at most `y`.
+            let o = (y * s.out_h) / s.height
+            while o + 1 < s.out_h && (o + 1) * s.height / s.out_h <= y { o += 1 }
+            if s.sums.len() == 0 { s.top = o }
+            s.at = o
+            s.until = (o + 1) * s.height / s.out_h
+            for _ in s.sums.len()..(o + 1 - s.top) * s.out_w * s.colors { s.sums.push(0) }
+        }
+        let from = (s.at - s.top) * s.out_w * s.colors
+        let to = from + s.out_w * s.colors
+        if s.colors == 3 {
+            box_row_rgb(data, s.width, s.out_w, mut s.sums.slice_mut(from, to))
+        } else {
+            box_row(data, s.width, s.out_w, s.colors, mut s.sums.slice_mut(from, to))
+        }
+    }
+    @overflow(wrap)
+    fn join(mut s: Self, move next: Self) {
+        if next.sums.len() == 0 { return }
+        if s.sums.len() == 0 {
+            s = move next
+            return
+        }
+        if next.top < s.top { return }
+        let skip = (next.top - s.top) * s.out_w * s.colors
+        for i in 0..next.sums.len() {
+            let k = skip + i
+            if k < s.sums.len() {
+                s.sums[k] = s.sums[k] + next.sums[i]
+            } else {
+                while s.sums.len() < k { s.sums.push(0) }
+                s.sums.push(next.sums[i])
+            }
+        }
+        s.until = 0
+    }
+}
+
+/// The averages, `out_w * out_h * colors` bytes. Rows never seen stay 0.
+@overflow(wrap)
+pub fn BoxDown.finish(s: BoxDown) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(s.out_w * s.out_h * s.colors)
+    for o in 0..s.out_h {
+        let base = o * s.out_w * s.colors
+        let rows = (o + 1) * s.height / s.out_h - o * s.height / s.out_h
+        for x in 0..s.out_w {
+            let n = rows * ((x + 1) * s.width / s.out_w - x * s.width / s.out_w)
+            for c in 0..s.colors {
+                let i = base + x * s.colors + c
+                let k = i - s.top * s.out_w * s.colors
+                if o >= s.top && k < s.sums.len() { out[i] = ((s.sums[k].to_u64() + n / 2) / n).to_u8() }
+            }
+        }
+    }
+    out
+}
+
+/// Runs of `width / out_w` or one more, spread as evenly as `x * width / out_w` does.
+@overflow(wrap)
+priv fn box_row(d: [u8], width: u64, out_w: u64, colors: u64, mut sums: [u32]) {
+    let whole = width / out_w
+    let rest = width % out_w
+    let err: u64 = 0
+    let at: u64 = 0
+    for x in 0..out_w {
+        let n = whole
+        err += rest
+        if err >= out_w {
+            err -= out_w
+            n += 1
+        }
+        for c in 0..colors {
+            let sum: u32 = 0
+            for i in 0..n { sum += d[at + i * colors + c].to_u32() }
+            sums[x * colors + c] = sums[x * colors + c] + sum
+        }
+        at += n * colors
+    }
+}
+
+priv fn build_ones() -> [u8; 96] {
+    let t = [0u8; 96]
+    for i in 0..48u64 { t[i] = 1 }
+    t
+}
+/// 48 ones, then zeros: read from `48 - n` on, it keeps the first `n` bytes.
+priv const ONES: [u8; 96] = build_ones()
+
+@overflow(wrap)
+priv fn box_row_rgb(d: [u8], width: u64, out_w: u64, mut sums: [u32]) {
+    let len = d.len()
+    if len < 48 || len > (1u64 << 60) {
+        box_row(d, width, out_w, 3, mut sums)
+        return
+    }
+    let whole = width / out_w
+    let rest = width % out_w
+    let err: u64 = 0
+    let at: u64 = 0
+    let r0 = std.simd.u8x16.from_array([1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1])
+    let r1 = std.simd.u8x16.from_array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0])
+    let r2 = std.simd.u8x16.from_array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0])
+    let safe = len - 48
+    for x in 0..out_w {
+        let n = whole
+        err += rest
+        if err >= out_w {
+            err -= out_w
+            n += 1
+        }
+        let left = n * 3
+        let r = std.simd.u32x4.splat(0)
+        let g = std.simd.u32x4.splat(0)
+        let b = std.simd.u32x4.splat(0)
+        while left > 0 && at <= safe {
+            let v0 = std.simd.u8x16.load(d, at)
+            let v1 = std.simd.u8x16.load(d, at + 16)
+            let v2 = std.simd.u8x16.load(d, at + 32)
+            let take: u64 = 48
+            if left < 48 {
+                take = left
+                let k = 48 - left
+                let zero = std.simd.u8x16.splat(0)
+                v0 = v0 & (zero - std.simd.u8x16.load(ONES, k))
+                v1 = v1 & (zero - std.simd.u8x16.load(ONES, k + 16))
+                v2 = v2 & (zero - std.simd.u8x16.load(ONES, k + 32))
+            }
+            r = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(r, v0, r0), v1, r1), v2, r2)
+            g = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(g, v0, r2), v1, r0), v2, r1)
+            b = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(b, v0, r1), v1, r2), v2, r0)
+            left -= take
+            at += take
+        }
+        let sr = std.simd.u32x4.reduce_add(r)
+        let sg = std.simd.u32x4.reduce_add(g)
+        let sb = std.simd.u32x4.reduce_add(b)
+        while left > 0 && at + 2 < len {
+            sr += d[at].to_u32()
+            sg += d[at + 1].to_u32()
+            sb += d[at + 2].to_u32()
+            at += 3
+            left -= 3
+        }
+        let i = x * 3
+        sums[i] = sums[i] + sr
+        sums[i + 1] = sums[i + 1] + sg
+        sums[i + 2] = sums[i + 2] + sb
+    }
+}

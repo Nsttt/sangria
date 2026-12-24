@@ -1,0 +1,77 @@
+/// Finds where a DEFLATE block may start, with nothing but the bits to go by.
+namespace codec
+
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Kraft weight, in 128ths, of four 3-bit code lengths packed together.
+priv fn build_weights() -> [u16; 4096] {
+    let t = [0u16; 4096]
+    for i in 0..4096u64 {
+        let sum: u16 = 0
+        for k in 0..4u64 {
+            let len = (i >> (k * 3)) & 7
+            if len != 0 { sum += 128u16 >> len.to_u16() }
+        }
+        t[i] = sum
+    }
+    t
+}
+priv const WEIGHTS: [u16; 4096] = build_weights()
+
+/// The first bit in `from..to` where a non-final dynamic block can start, or `NOWHERE`. Checks the
+/// whole header down to complete codes, so a false hit is rare; the caller still has to prove a
+/// hit by decoding up to it.
+@overflow(wrap)
+priv fn find_block(input: [u8], from: u64, to: u64, mut t: Tables) -> u64 {
+    let n = input.len()
+    if n < 32 || n > (1u64 << 60) { return NOWHERE }
+    let last = (n - 32) * 8
+    let end = if to < last { to } else { last }
+    let base = from
+    while base < end {
+        let w = std.bytes.load_u64_le(input, base >> 3) >> (base & 7)
+        // One bit per position: BFINAL 0, BTYPE 10, HLIT and HDIST below 30. Good for 44 positions.
+        let hits = ~w & ~(w >> 1) & (w >> 2)
+        hits &= ~((w >> 4) & (w >> 5) & (w >> 6) & (w >> 7))
+        hits &= ~((w >> 9) & (w >> 10) & (w >> 11) & (w >> 12))
+        hits &= 0xfff_ffff_ffff
+        while hits != 0 {
+            let bit = base + hits.trailing_zeros()
+            hits &= hits - 1
+            if bit >= end { return NOWHERE }
+            if maybe_header(input, bit) {
+                let b = bits_at(input, bit + 3)
+                let h = read_lengths(input, mut b, mut t.lens)
+                if h != 0 {
+                    let hlit = h & 0xffff
+                    let total = h >> 16
+                    if canon_build(t.lens[0..hlit], false, mut t.lit_code) != 0 && canon_build(t.lens[hlit..total], true, mut t.dist_code) != 0 { return bit }
+                }
+            }
+        }
+        base += 44
+    }
+    NOWHERE
+}
+
+/// Whether the code-length code of the header at `bit` is complete.
+@inline
+@overflow(wrap)
+priv fn maybe_header(input: [u8], bit: u64) -> bool {
+    let at = bit + 13
+    let i = at >> 3
+    if input.len() < 16 || i > input.len() - 16 { return false }
+    let n = ((std.bytes.load_u32_le(input, i) >> (at & 7).to_u32()) & 15).to_u64() + 4
+    let k = at + 4
+    let lens = (std.bytes.load_u64_le(input, k >> 3) >> (k & 7)) & ((1u64 << (n * 3)) - 1)
+    let sum = WEIGHTS[lens & 4095] + WEIGHTS[(lens >> 12) & 4095] + WEIGHTS[(lens >> 24) & 4095] + WEIGHTS[(lens >> 36) & 4095] + WEIGHTS[(lens >> 48) & 4095]
+    sum == 128
+}
+
+/// Whether the header at the decoder's position is one `find_block` could have found.
+@overflow(wrap)
+priv fn findable(input: [u8], b: Bits) -> bool {
+    let c = b
+    refill(input, mut c)
+    c.count >= 3 && (c.buffer & 7) == 4
+}

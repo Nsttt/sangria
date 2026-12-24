@@ -1,0 +1,90 @@
+namespace codec
+
+@derive(Copy)
+priv struct Lcg { s: u64 }
+@overflow(wrap)
+priv fn roll(mut r: Lcg) -> u64 {
+    r.s = r.s * 6364136223846793005 + 1442695040888963407
+    r.s >> 33
+}
+
+/// The definition in the PNG specification, byte by byte.
+@overflow(wrap)
+priv fn plain_unfilter(mut d: [u8], rows: u64, row: u64, bpp: u64) {
+    for r in 0..rows {
+        let y = r * (row + 1)
+        for i in 0..row {
+            let a = if i >= bpp { d[y + 1 + i - bpp].to_i32() } else { 0i32 }
+            let b = if r > 0 { d[y + i - row].to_i32() } else { 0i32 }
+            let c = if r > 0 && i >= bpp { d[y + i - row - bpp].to_i32() } else { 0i32 }
+            let p = a + b - c
+            let pa = if p > a { p - a } else { a - p }
+            let pb = if p > b { p - b } else { b - p }
+            let pc = if p > c { p - c } else { c - p }
+            let near = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+            let f = d[y]
+            let add = if f == 1 { a } else if f == 2 { b } else if f == 3 { (a + b) >> 1 } else if f == 4 { near } else { 0i32 }
+            d[y + 1 + i] = d[y + 1 + i] + add.to_u8()
+        }
+    }
+}
+
+/// Random rows; `calm` rows are mostly zeros, as flat pictures are.
+priv fn check_unfilter(seed: u64, rows: u64, row: u64, bpp: u64, only: u8) -> bool {
+    check_calm(seed, rows, row, bpp, only, 9) && check_calm(seed + 1, rows, row, bpp, only, 0) && check_calm(seed + 2, rows, row, bpp, only, 1)
+}
+
+priv fn check_calm(seed: u64, rows: u64, row: u64, bpp: u64, only: u8, kind: u64) -> bool {
+    let r = Lcg { s: seed }
+    let d: Vec<u8> = []
+    for _ in 0..rows {
+        d.push(if only < 5 { only } else { (roll(mut r) % 6).to_u8() })
+        let calm = if kind < 9 { kind } else { roll(mut r) % 3 }
+        for _ in 0..row { d.push(if calm == 0 || (calm == 1 && roll(mut r) % 90 != 0) { 0u8 } else { roll(mut r).to_u8() }) }
+    }
+    let want = d.clone()
+    plain_unfilter(mut want.slice_mut(0, want.len()), rows, row, bpp)
+    unfilter_rows(mut d.slice_mut(0, d.len()), 0, rows, row, bpp, false)
+    want == d
+}
+
+test "row filters match the specification for every pixel size" {
+    for bpp in 1..9u64 {
+        for w in [1u64, 2, 5, 7, 16, 17, 23, 40, 65, 201] {
+            assert check_unfilter(bpp * 1000 + w, 14, w * bpp, bpp, 9)
+        }
+        for f in 0..5u8 { assert check_unfilter(bpp * 77 + f.to_u64(), 13, 61 * bpp, bpp, f) }
+    }
+    // A row that is not a whole number of pixels.
+    assert check_unfilter(5, 9, 100, 3, 9) && check_unfilter(6, 9, 2, 3, 9) && check_unfilter(7, 9, 101, 3, 4)
+}
+
+test "rows continue from the row above them" {
+    let r = Lcg { s: 99 }
+    let d: Vec<u8> = []
+    for _ in 0..10u64 {
+        d.push((roll(mut r) % 5).to_u8())
+        for _ in 0..90u64 { d.push(roll(mut r).to_u8()) }
+    }
+    let want = d.clone()
+    unfilter_rows(mut want.slice_mut(0, want.len()), 0, 10, 90, 3, false)
+    unfilter_rows(mut d.slice_mut(0, d.len()), 0, 3, 90, 3, false)
+    unfilter_rows(mut d.slice_mut(0, d.len()), 91 * 3, 7, 90, 3, true)
+    assert d == want
+}
+
+test "Paeth bands choose what the definition chooses" {
+    // Every up and up-left, each against sixteen spread-out left neighbours; the offsets cover all 256 over the run.
+    let ok = true
+    for b in 0..256u64 {
+        for c in 0..256u64 {
+            let l = [0u8; 16]
+            for k in 0..16u64 { l[k] = (k * 16 + (b * 7 + c) % 16).to_u8() }
+            let up = std.simd.u8x16.splat(b.to_u8())
+            let t = bands(up, std.simd.u8x16.splat(c.to_u8()), std.simd.u8x16.splat(0))
+            let got = band_pixel(std.simd.u8x16.from_array(l), t).to_array()
+            for k in 0..16u64 { ok = ok && got[k].to_i64() == paeth_byte(l[k].to_i64(), b.to_i64(), c.to_i64(), 0) }
+        }
+    }
+    assert ok
+}

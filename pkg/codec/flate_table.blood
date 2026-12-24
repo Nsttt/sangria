@@ -1,0 +1,540 @@
+/// DEFLATE bit reader, block headers and decoding tables.
+///
+/// The main table is a pair of arrays. `take[i]` is the number of bits to drop, code and extra bits
+/// together. Its bit 7 says that the entry needs more work: SPLIT, a length whose distance code
+/// comes from the distance table, or SLOW, an end of block, an unused code or one wider than the table.
+/// `plan[i]` holds up to two literals and then a match:
+///   bits  0..=5   where the extra bits of the distance start (of the length, in a SPLIT entry)
+///   bits  6..=11  match length (0 when the entry holds only literals)
+///   bits 12..=13  literal count
+///   bits 14..=28  base of the distance (of the length, in a SPLIT entry)
+///   bits 29..=44  the literals, first one lowest
+///   bits 51..=63  mask of the extra bits
+/// A distance entry uses the same `plan` layout, with the bits to drop in 6..=11 and SLOW in 12.
+namespace codec
+
+priv const SPLIT: u64 = 0x80
+priv const SLOW: u64 = 0xC0
+priv const DIST_SLOW: u64 = 0x1000
+priv const LITS_AT: u64 = 29
+/// Widest main table: 12 bits. Short streams get narrower ones, which cost less to set up.
+priv const MAIN_BITS: u64 = 12
+priv const MAIN_SIZE: u64 = 1u64 << MAIN_BITS
+priv const DIST_BITS: u64 = 10
+priv const WINDOW: u64 = 32_768
+/// Literal-only entries still copy one lane, from this far back: always decoded, never close
+/// enough to wait for a store that has not retired.
+priv const IDLE_DIST: u64 = 128
+
+priv const LEN_BASE: [u16; 32] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0, 0]
+priv const LEN_EXTRA: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]
+priv const DIST_BASE: [u16; 32] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0]
+priv const DIST_EXTRA: [u8; 32] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]
+priv const CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// `count` low bits of `buffer` are owned. Higher bits are either zero or already hold the
+/// stream's next bits, so loading them again changes nothing.
+@derive(Copy)
+priv struct Bits { at: u64 = 0, buffer: u64 = 0, count: u64 = 0, junk: u64 = 0 }
+
+/// Refills to at least 56 owned bits, or to all that is left.
+@inline
+@overflow(wrap)
+priv fn refill(input: [u8], mut b: Bits) {
+    let n = input.len()
+    if n >= 8 && b.at <= n - 8 {
+        b.buffer |= std.bytes.load_u64_le(input, b.at) << (b.count & 63)
+        b.at += (63 ^ (b.count & 63)) >> 3
+        b.count |= 56
+    } else {
+        refill_tail(input, mut b)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn refill_tail(input: [u8], mut b: Bits) {
+    if b.count > 63 { return }
+    // Drop what a wide load left above the owned bits: near the end nothing re-reads it.
+    b.buffer &= (1u64 << b.count) - 1
+    while b.count < 56 && b.at < input.len() {
+        b.buffer |= input[b.at].to_u64() << b.count
+        b.at += 1
+        b.count += 8
+    }
+}
+
+/// Absolute position of the next unread bit.
+@overflow(wrap)
+priv fn bit_pos(b: Bits) -> u64 { b.at * 8 - b.count }
+
+@overflow(wrap)
+priv fn bits_at(input: [u8], pos: u64) -> Bits {
+    let b = Bits { at: pos >> 3 }
+    if b.at > input.len() { b.at = input.len() }
+    refill(input, mut b)
+    let skip = pos & 7
+    if b.count >= skip {
+        b.buffer >>= skip
+        b.count -= skip
+    }
+    b
+}
+
+/// A canonical Huffman code, for the codes that do not fit in the fast tables.
+priv struct Canon {
+    /// First unused left-justified 15-bit code after each length.
+    limit: [u32; 16]
+    /// Index in `sorted` of the first symbol of each length.
+    first: [u16; 17]
+    sorted: [u16; 320]
+}
+
+priv fn canon_empty() -> Canon { Canon { limit: [0u32; 16], first: [0u16; 17], sorted: [0u16; 320] } }
+
+/// Everything one decoder needs between blocks. Reused from stream to stream.
+priv struct Tables {
+    take: Vec<u8>
+    plan: Vec<u64>
+    dist: Vec<u64>
+    lit_code: Canon
+    dist_code: Canon
+    atoms: Atoms
+    lens: [u8; 352]
+    /// Widest main table that fits.
+    bits: u64
+    main_mask: u64
+    dist_mask: u64
+}
+
+/// Tables for main codes of up to `bits` bits (9..=12).
+priv fn tables_new(bits: u64) -> Tables {
+    let half = 1u64 << (bits - 1)
+    Tables {
+        take: Vec.zeroed_u8(1u64 << bits), plan: Vec.filled<u64>(1u64 << bits, 0), dist: Vec.filled<u64>(half / 2, DIST_SLOW),
+        lit_code: canon_empty(), dist_code: canon_empty(),
+        atoms: Atoms { code: Vec.filled<u16>(half, 0), take: Vec.zeroed_u8(half), plan: Vec.filled<u64>(half, 0), first: [0u16; 16] },
+        lens: [0u8; 352], bits, main_mask: 0, dist_mask: 0,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn reversed(code: u32, len: u64) -> u64 { (code << (32 - len).to_u32()).reverse_bits().to_u64() }
+
+/// Counts, checks and sorts the code lengths. As in zlib, a code must be complete, or one single
+/// 1-bit code; only distances may be empty.
+@overflow(wrap)
+priv fn canon_build(lens: [u8], empty_ok: bool, mut c: Canon) -> u64 {
+    let n = lens.len()
+    if n > 288 { return 0 }
+    let counts = [0u32; 16]
+    for i in 0..n { counts[lens[i].to_u64() & 15] += 1 }
+    counts[0] = 0
+    let used: u32 = 0
+    let sum: u32 = 0
+    let longest: u64 = 0
+    let next = [0u32; 16]
+    c.limit[0] = 0
+    c.first[0] = 0
+    c.first[1] = 0
+    for len in 1..16u64 {
+        let k = counts[len]
+        if k != 0 { longest = len }
+        next[len] = sum
+        used += k << (15 - len).to_u32()
+        sum += k
+        if used > 32_768 { return 0 }
+        c.limit[len] = used
+        c.first[len + 1] = sum.to_u16()
+    }
+    if used != 32_768 && !(used == 16_384 && counts[1] == 1) && !(used == 0 && empty_ok) { return 0 }
+    // Unused symbols land past the live ones, so the loop has no branch.
+    next[0] = 319
+    for i in 0..n {
+        let w = lens[i].to_u64() & 15
+        let at = next[w]
+        c.sorted[at.to_u64() & 511] = i.to_u16()
+        next[w] = at + (if w != 0 { 1u32 } else { 0u32 })
+    }
+    if longest == 0 { 1 } else { longest }
+}
+
+/// Decodes one code of any length from the next 15 bits: `symbol << 8 | length`, or 0.
+@cold
+@overflow(wrap)
+priv fn canon_find(c: Canon, word: u64) -> u64 {
+    let code = word.to_u32().reverse_bits() >> 17
+    for len in 1..16u64 {
+        if code < c.limit[len] {
+            let rank = (code - c.limit[len - 1]) >> (15 - len).to_u32()
+            let at = c.first[len].to_u64() + rank.to_u64()
+            if at >= 320 { return 0 }
+            return (c.sorted[at].to_u64() << 8) | len
+        }
+    }
+    0
+}
+
+/// Entries first seen at each code length, for longer entries to build on.
+priv struct Atoms {
+    code: Vec<u16>
+    take: Vec<u8>
+    plan: Vec<u64>
+    first: [u16; 16]
+}
+
+/// Fills the main table one code length at a time. Each pass doubles the table, so an entry only
+/// has to be written once, and then places every single code of that length and every combination
+/// whose code bits add up to it: a literal and an older entry, or a short match and its distance.
+@overflow(wrap)
+priv fn fill_main(c: Canon, dc: Canon, bits: u64, mut a: Atoms, mut take: [u8], mut plan: [u64]) -> bool {
+    if bits > MAIN_BITS || take.len() < (1u64 << bits) || plan.len() < (1u64 << bits) { return false }
+    let room = a.plan.len()
+    if a.code.len() < room || a.take.len() < room { return false }
+    let shortest: u64 = 16
+    for len in 1..16u64 {
+        if c.first[len + 1] > c.first[len] && c.sorted[c.first[len].to_u64()] < 256 {
+            shortest = len
+            break
+        }
+    }
+    // Only entries this short can still follow a literal.
+    let keep = if shortest < bits { bits - shortest } else { 0u64 }
+    take[0] = SLOW.to_u8()
+    let size: u64 = 1
+    let code: u32 = 0
+    let n: u64 = 0
+    let lits_end = [0u16; 16]
+    let match_code = [0u16; 24]
+    let match_used = [0u8; 24]
+    let match_sym = [0u8; 24]
+    let matches: u64 = 0
+    for len in 1..(bits + 1) {
+        take.copy_within(size, 0, size)
+        plan.copy_within(size, 0, size)
+        size <<= 1
+        code <<= 1
+        a.first[len] = n.to_u16()
+        let k = c.first[len].to_u64()
+        let to = c.first[len + 1].to_u64()
+        while k < to {
+            let sym = c.sorted[k].to_u64()
+            if sym >= 256 { break }
+            let at = reversed(code, len)
+            let p = literal_plan(sym)
+            take[at] = len.to_u8()
+            plan[at] = p
+            if n < room {
+                a.code[n] = at.to_u16()
+                a.take[n] = len.to_u8()
+                a.plan[n] = p
+                n += 1
+            }
+            code += 1
+            k += 1
+        }
+        lits_end[len] = n.to_u16()
+        while k < to {
+            let sym = c.sorted[k].to_u64()
+            let at = reversed(code, len)
+            code += 1
+            k += 1
+            if sym == 256 || sym > 285 {
+                take[at] = SLOW.to_u8()
+                continue
+            }
+            let ex = LEN_EXTRA[sym - 257].to_u64()
+            let base = LEN_BASE[sym - 257].to_u64()
+            let p = length_plan(sym - 257, len)
+            let tk = (len + ex) | SPLIT
+            take[at] = tk.to_u8()
+            plan[at] = p
+            if len <= keep && n < room {
+                a.code[n] = at.to_u16()
+                a.take[n] = tk.to_u8()
+                a.plan[n] = p
+                n += 1
+            }
+            if base <= 32 && len + ex < bits && matches < 24 {
+                match_code[matches] = at.to_u16()
+                match_used[matches] = (len + ex).to_u8()
+                match_sym[matches] = (sym - 257).to_u8()
+                matches += 1
+            }
+        }
+        // A short match whose distance code ends here.
+        for m in 0..matches {
+            let used = match_used[m].to_u64()
+            if used >= len { continue }
+            let dlen = len - used
+            let ex = LEN_EXTRA[match_sym[m].to_u64()].to_u64()
+            let base = LEN_BASE[match_sym[m].to_u64()].to_u64()
+            for x in 0..(1u64 << ex) {
+                let run = base + x
+                if run > 32 { break }
+                let head = match_code[m].to_u64() | (x << (used - ex))
+                let dcode = dc.limit[dlen - 1] >> (15 - dlen).to_u32()
+                for q in dc.first[dlen].to_u64()..dc.first[dlen + 1].to_u64() {
+                    let ds = dc.sorted[q].to_u64()
+                    let r = reversed(dcode, dlen)
+                    dcode += 1
+                    if ds > 29 { continue }
+                    let dbase = DIST_BASE[ds].to_u64()
+                    if dbase < run { continue }
+                    let dex = DIST_EXTRA[ds].to_u64()
+                    let at = head | (r << used)
+                    let p = len | (run << 6) | (dbase << 14) | (((1u64 << dex) - 1) << 51)
+                    take[at] = (len + dex).to_u8()
+                    plan[at] = p
+                    if len <= keep && n < room {
+                        a.code[n] = at.to_u16()
+                        a.take[n] = (len + dex).to_u8()
+                        a.plan[n] = p
+                        n += 1
+                    }
+                }
+            }
+        }
+        // A literal in front of an entry of the remaining length.
+        for w in shortest..len {
+            let rest = len - w
+            let l0 = a.first[w].to_u64()
+            let l1 = lits_end[w].to_u64()
+            let b0 = a.first[rest].to_u64()
+            let b1 = a.first[rest + 1].to_u64()
+            if l0 >= l1 || b0 >= b1 { continue }
+            for q in b0..b1 {
+                let f = a.plan[q]
+                if (f & 0x2000) != 0 { continue }
+                let tail = a.code[q].to_u64() << w
+                let tk = (a.take[q].to_u64() + w).to_u8()
+                let lit = (f >> LITS_AT) & 0xff
+                let g = ((f & ~(0xffffu64 << LITS_AT)) | (lit << (LITS_AT + 8))) + (1u64 << 12) + (if (f & 0xfc0) != 0 || (tk & 0x80) != 0 { w } else { 0u64 })
+                for l in l0..l1 {
+                    let at = a.code[l].to_u64() | tail
+                    let p = g | (a.plan[l] & (0xffu64 << LITS_AT))
+                    take[at] = tk
+                    plan[at] = p
+                    if len <= keep && n < room {
+                        a.code[n] = at.to_u16()
+                        a.take[n] = tk
+                        a.plan[n] = p
+                        n += 1
+                    }
+                }
+            }
+        }
+        if len < 15 { a.first[len + 1] = n.to_u16() }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn fill_dist(c: Canon, bits: u64, mut t: [u64]) {
+    if bits > DIST_BITS || t.len() < (1u64 << bits) { return }
+    t[0] = DIST_SLOW
+    let size: u64 = 1
+    let code: u32 = 0
+    for len in 1..(bits + 1) {
+        t.copy_within(size, 0, size)
+        size <<= 1
+        code <<= 1
+        for k in c.first[len].to_u64()..c.first[len + 1].to_u64() {
+            let sym = c.sorted[k].to_u64()
+            let at = reversed(code, len)
+            code += 1
+            if sym > 29 {
+                t[at] = DIST_SLOW
+                continue
+            }
+            t[at] = dist_plan(sym, len)
+        }
+    }
+}
+
+/// Builds the tables for `lens[0..hlit]` and `lens[hlit..total]`. The end-of-block code is about as
+/// long as log2 of the block's symbols, so it says how large a table pays off.
+@overflow(wrap)
+priv fn build_tables(mut t: Tables, hlit: u64, total: u64) -> bool {
+    if hlit > 288 || total > 320 || hlit > total || hlit <= 256 { return false }
+    let eob = t.lens[256].to_u64()
+    if eob == 0 { return false }
+    let longest = canon_build(t.lens[0..hlit], false, mut t.lit_code)
+    if longest == 0 { return false }
+    let dist_longest = canon_build(t.lens[hlit..total], true, mut t.dist_code)
+    if dist_longest == 0 { return false }
+    let want = if eob < 8 { 9 } else { eob + 1 }
+    let bits = if want > t.bits { t.bits } else { want }
+    let cap = if bits > t.bits - 2 { t.bits - 2 } else { bits - 1 }
+    let dist_bits = if dist_longest < cap { dist_longest } else { cap }
+    fill_dist(t.dist_code, dist_bits, mut t.dist)
+    t.dist_mask = (1u64 << dist_bits) - 1
+    t.main_mask = (1u64 << bits) - 1
+    fill_main(t.lit_code, t.dist_code, bits, mut t.atoms, mut t.take, mut t.plan)
+}
+
+priv fn fixed_lengths() -> [u8; 288] {
+    let t = [8u8; 288]
+    for i in 144..256u64 { t[i] = 9 }
+    for i in 256..280u64 { t[i] = 7 }
+    t
+}
+
+/// The code of fixed blocks. Two of its codes never fit in nine bits, so its entries hold one symbol each.
+priv const FIXED_LITS: Canon = build_canon(fixed_lengths())
+priv const FIXED_DISTS: Canon = build_canon([5u8; 32])
+priv const FIXED_MASK: u64 = 511
+priv const FIXED_DIST_MASK: u64 = 31
+
+priv fn build_canon(lens: [u8]) -> Canon {
+    let c = canon_empty()
+    let _ = canon_build(lens, false, mut c)
+    c
+}
+
+@overflow(wrap)
+priv fn build_fixed_take() -> [u8; 512] {
+    let t = [0u8; 512]
+    for i in 0..512u64 {
+        let hit = canon_find(FIXED_LITS, i)
+        let sym = hit >> 8
+        t[i] = (if sym < 256 { hit & 15 } else if sym == 256 || sym > 285 { SLOW } else { SPLIT | ((hit & 15) + LEN_EXTRA[sym - 257].to_u64()) }).to_u8()
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn build_fixed_plan() -> [u64; 512] {
+    let t = [0u64; 512]
+    for i in 0..512u64 {
+        let hit = canon_find(FIXED_LITS, i)
+        let sym = hit >> 8
+        if sym < 256 { t[i] = literal_plan(sym) } else if sym > 256 && sym < 286 { t[i] = length_plan(sym - 257, hit & 15) }
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn build_fixed_dist() -> [u64; 32] {
+    let t = [DIST_SLOW; 32]
+    for i in 0..32u64 {
+        let sym = canon_find(FIXED_DISTS, i) >> 8
+        if sym < 30 { t[i] = dist_plan(sym, 5) }
+    }
+    t
+}
+priv const FIXED_TAKE: [u8; 512] = build_fixed_take()
+priv const FIXED_PLAN: [u64; 512] = build_fixed_plan()
+priv const FIXED_DIST: [u64; 32] = build_fixed_dist()
+
+@inline(always)
+@overflow(wrap)
+priv fn literal_plan(sym: u64) -> u64 { (1u64 << 12) | (IDLE_DIST << 14) | (sym << LITS_AT) }
+
+@inline(always)
+@overflow(wrap)
+priv fn length_plan(i: u64, used: u64) -> u64 { used | (LEN_BASE[i].to_u64() << 14) | (((1u64 << LEN_EXTRA[i].to_u64()) - 1) << 51) }
+
+@inline(always)
+@overflow(wrap)
+priv fn dist_plan(sym: u64, used: u64) -> u64 {
+    let ex = DIST_EXTRA[sym].to_u64()
+    used | ((used + ex) << 6) | (DIST_BASE[sym].to_u64() << 14) | (((1u64 << ex) - 1) << 51)
+}
+
+/// Reads the code lengths of a dynamic block (after its three header bits) into `lens`.
+/// Returns `hlit | total << 16`, or 0 when the header is not valid.
+@overflow(wrap)
+priv fn read_lengths(input: [u8], mut b: Bits, mut lens: [u8]) -> u64 {
+    if lens.len() < 352 { return 0 }
+    refill(input, mut b)
+    if b.count < 17 { return 0 }
+    let hlit = (b.buffer & 31) + 257
+    let hdist = ((b.buffer >> 5) & 31) + 1
+    let hclen = ((b.buffer >> 10) & 15) + 4
+    if hlit > 286 || hdist > 30 { return 0 }
+    b.buffer >>= 14
+    b.count -= 14
+    let cl = [0u8; 32]
+    for i in 0..hclen {
+        if b.count < 3 {
+            refill(input, mut b)
+            if b.count < 3 { return 0 }
+        }
+        cl[CL_ORDER[i].to_u64() & 31] = (b.buffer & 7).to_u8()
+        b.buffer >>= 3
+        b.count -= 3
+    }
+    let table = [0u8; 128]
+    if !cl_table(cl, mut table) { return 0 }
+    let total = hlit + hdist
+    let n: u64 = 0
+    let last: u64 = 0
+    while n < total {
+        if b.count < 14 { refill(input, mut b) }
+        let e = table[b.buffer & 127].to_u64()
+        let w = e & 7
+        let sym = e >> 3
+        let drop = w
+        let run: u64 = 1
+        let fill = sym
+        if sym >= 16 {
+            let more = b.buffer >> w
+            if sym == 16 {
+                if n == 0 { return 0 }
+                run = 3 + (more & 3)
+                fill = last
+                drop += 2
+            } else if sym == 17 {
+                run = 3 + (more & 7)
+                fill = 0
+                drop += 3
+            } else {
+                run = 11 + (more & 127)
+                fill = 0
+                drop += 7
+            }
+        }
+        if drop > b.count || run > total - n { return 0 }
+        b.buffer >>= drop
+        b.count -= drop
+        last = fill
+        if run == 1 {
+            lens[n] = fill.to_u8()
+        } else {
+            for k in n..n + run { lens[k] = fill.to_u8() }
+        }
+        n += run
+    }
+    if lens[256] == 0 { return 0 }
+    hlit | (total << 16)
+}
+
+/// The 7-bit table of the code-length code, `symbol << 3 | length`. The code must be complete.
+@overflow(wrap)
+priv fn cl_table(cl: [u8; 32], mut table: [u8; 128]) -> bool {
+    let counts = [0u32; 8]
+    for i in 0..19u64 { counts[cl[i].to_u64() & 7] += 1 }
+    counts[0] = 0
+    let next = [0u32; 8]
+    let code: u32 = 0
+    let used: u32 = 0
+    for len in 1..8u64 {
+        code = (code + counts[len - 1]) << 1
+        next[len] = code
+        used += counts[len] << (7 - len).to_u32()
+    }
+    if used != 128 { return false }
+    for sym in 0..19u64 {
+        let w = cl[sym].to_u64() & 7
+        if w == 0 { continue }
+        let at = reversed(next[w], w)
+        next[w] += 1
+        while at < 128 {
+            table[at] = ((sym << 3) | w).to_u8()
+            at += 1u64 << w
+        }
+    }
+    true
+}

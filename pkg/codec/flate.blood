@@ -1,0 +1,243 @@
+/// The serial DEFLATE decoder: one resumable state, driven a block or a stretch of output at a time.
+namespace codec
+
+@derive(Copy, Eq)
+priv enum Mode { Header, Stored, Codes, End, Bad }
+
+/// A decoder between two symbols. It can stop anywhere and go on later, or on another thread.
+priv struct Flate {
+    bits: Bits
+    mode: Mode
+    last: bool
+    left: u64
+    /// The current block uses the fixed code.
+    fixed: bool
+    /// Tables of dynamic blocks, made for the first one: most tiny streams have none.
+    t: Vec<Tables>
+    bits_wide: u64
+}
+
+priv fn flate_new(bits: u64) -> Flate { Flate { bits: Bits {}, mode: .Header, last: false, left: 0, fixed: false, t: [], bits_wide: bits } }
+
+/// Points the decoder at a block header.
+priv fn flate_start(mut z: Flate, input: [u8], bit: u64) {
+    z.bits = bits_at(input, bit)
+    z.mode = .Header
+    z.last = false
+    z.left = 0
+}
+
+priv fn need_tables(mut z: Flate) { if z.t.len() == 0 { z.t.push(tables_new(z.bits_wide)) } }
+
+/// Reads one block header. A dynamic one builds its tables.
+@overflow(wrap)
+priv fn read_header(input: [u8], mut z: Flate) {
+    let b = z.bits
+    refill(input, mut b)
+    if b.count < 3 {
+        z.mode = .Bad
+        return
+    }
+    let kind = (b.buffer >> 1) & 3
+    let last = (b.buffer & 1) != 0
+    b.buffer >>= 3
+    b.count -= 3
+    if kind == 0 {
+        let at = b.at - (b.count >> 3)
+        if input.len() - at < 4 {
+            z.mode = .Bad
+            return
+        }
+        let w = std.bytes.load_u32_le(input, at)
+        if (w & 0xffff) != ((w >> 16) ^ 0xffff) {
+            z.mode = .Bad
+            return
+        }
+        z.left = (w & 0xffff).to_u64()
+        z.bits = Bits { at: at + 4 }
+        z.last = last
+        z.mode = .Stored
+        return
+    }
+    let ok = if kind == 1 {
+        z.fixed = true
+        true
+    } else if kind == 2 {
+        need_tables(mut z)
+        z.fixed = false
+        let h = read_lengths(input, mut b, mut z.t[0].lens)
+        h != 0 && build_tables(mut z.t[0], h & 0xffff, h >> 16)
+    } else {
+        false
+    }
+    if !ok {
+        z.mode = .Bad
+        return
+    }
+    z.bits = b
+    z.last = last
+    z.mode = .Codes
+}
+
+/// Makes room for at least `SLACK` bytes past `pos`, guessing the final size from the input used.
+@overflow(wrap)
+priv fn make_room(mut out: Vec<u8>, pos: u64, base: u64, used: u64, total: u64, stop: u64) {
+    let made = pos - base
+    let guess = if used == 0 { total * 4 } else { ((made.to_f64() / used.to_f64()) * total.to_f64() * 1.03).to_u64() }
+    let least = made + made / 4 + 4096
+    let most = made * 4 + (if made == 0 { total * 8 } else { 0u64 }) + 65_536
+    let want = if guess < least { least } else if guess > most { most } else { guess }
+    let cap = if stop > base { stop - base } else { 0u64 }
+    if want > cap { want = cap }
+    if want < made { want = made }
+    let size = base + want + SLACK * 2
+    if pos == 0 && out.cap() < size {
+        // Fresh pages come zeroed; filling them by hand would touch everything twice.
+        out = Vec.zeroed_u8(size)
+    } else {
+        out.resize_u8(size, 0)
+    }
+}
+
+/// Decodes from `pos` on until the stream ends or breaks, `pos` reaches `stop` (which it may pass
+/// by less than `SLACK`), or a block that `find_block` could find starts at bit `until` or later.
+/// Matches may reach back to `lo`. `out` holds scratch bytes past `pos`.
+@overflow(wrap)
+priv fn run_bytes(input: [u8], mut z: Flate, mut out: Vec<u8>, mut pos: u64, lo: u64, base: u64, stop: u64, until: u64) {
+    let start = z.bits.at
+    while pos < stop {
+        if z.mode is .End | .Bad { return }
+        if pos + SLACK > out.len() {
+            make_room(mut out, pos, base, z.bits.at - start, input.len() - start, stop)
+        }
+        if z.mode is .Header {
+            if bit_pos(z.bits) >= until && findable(input, z.bits) { return }
+            read_header(input, mut z)
+            continue
+        }
+        if z.mode is .Stored {
+            let n = stored_len(input, z, stop - pos)
+            if n > out.len() - pos { n = out.len() - pos }
+            let _ = std.slice.copy_bytes(mut out.slice_mut(pos, pos + n), input[z.bits.at..z.bits.at + n])
+            pos += n
+            stored_done(input, mut z, n)
+            continue
+        }
+        let room = out.len() - SLACK
+        if stop < room { room = stop }
+        let dst = out.slice_mut(lo, room + SLACK)
+        let at = pos - lo
+        let end = room - lo
+        while at + lo < stop && at <= end && z.mode is .Codes {
+            if z.fixed {
+                fast_bytes(input, mut z.bits, FIXED_TAKE, FIXED_PLAN, FIXED_DIST, FIXED_MASK, FIXED_DIST_MASK, mut dst, mut at)
+            } else {
+                fast_bytes(input, mut z.bits, z.t[0].take, z.t[0].plan, z.t[0].dist, z.t[0].main_mask, z.t[0].dist_mask, mut dst, mut at)
+            }
+            if at + lo >= stop || at > end { break }
+            slow(input, mut z, mut dst, mut at, false)
+        }
+        pos = at + lo
+    }
+}
+
+/// `run_bytes` over 16-bit cells: `out` holds two bytes per cell, `pos` and `stop` count cells.
+@overflow(wrap)
+priv fn run_cells(input: [u8], mut z: Flate, mut out: Vec<u8>, mut pos: u64, stop: u64, until: u64) {
+    while pos < stop {
+        if z.mode is .End | .Bad { return }
+        if pos * 2 + SLACK > out.len() { out.resize_u8(pos * 4 + SLACK * 2, 0) }
+        if z.mode is .Header {
+            if bit_pos(z.bits) >= until && findable(input, z.bits) { return }
+            read_header(input, mut z)
+            continue
+        }
+        let dst = out.slice_mut(0, out.len())
+        if z.mode is .Stored {
+            let n = stored_len(input, z, stop - pos)
+            let fit = (dst.len() - SLACK / 2) / 2 - pos
+            if n > fit { n = fit }
+            for i in 0..n { std.bytes.store_u16_le_slice(mut dst, (pos + i) * 2, input[z.bits.at + i].to_u16()) }
+            pos += n
+            stored_done(input, mut z, n)
+            continue
+        }
+        let end = (dst.len() - SLACK) / 2
+        while pos < stop && pos <= end && z.mode is .Codes {
+            if z.fixed {
+                fast_cells(input, mut z.bits, FIXED_TAKE, FIXED_PLAN, FIXED_DIST, FIXED_MASK, FIXED_DIST_MASK, mut dst, mut pos)
+            } else {
+                fast_cells(input, mut z.bits, z.t[0].take, z.t[0].plan, z.t[0].dist, z.t[0].main_mask, z.t[0].dist_mask, mut dst, mut pos)
+            }
+            if pos >= stop || pos > end { break }
+            slow(input, mut z, mut dst, mut pos, true)
+        }
+    }
+}
+
+/// One careful step, and what it does to the mode.
+priv fn slow(input: [u8], mut z: Flate, mut dst: [u8], mut at: u64, wide: bool) {
+    let s = if z.fixed {
+        step_slow(input, mut z.bits, FIXED_TAKE, FIXED_PLAN, FIXED_MASK, FIXED_LITS, FIXED_DISTS, mut dst, mut at, wide)
+    } else {
+        step_slow(input, mut z.bits, z.t[0].take, z.t[0].plan, z.t[0].main_mask, z.t[0].lit_code, z.t[0].dist_code, mut dst, mut at, wide)
+    }
+    if s is .Bad {
+        z.mode = .Bad
+    } else if s is .BlockEnd {
+        z.mode = if z.last { .End } else { .Header }
+    }
+}
+
+/// How much of a stored block is there to copy, at most `most`.
+@overflow(wrap)
+priv fn stored_len(input: [u8], z: Flate, most: u64) -> u64 {
+    let have = input.len() - z.bits.at
+    let n = if z.left < have { z.left } else { have }
+    if n < most { n } else { most }
+}
+
+@overflow(wrap)
+priv fn stored_done(input: [u8], mut z: Flate, n: u64) {
+    z.bits.at += n
+    z.left -= n
+    if z.left == 0 {
+        z.mode = if z.last { .End } else { .Header }
+    } else if z.bits.at >= input.len() {
+        z.mode = .Bad
+    }
+}
+
+/// Bytes of zlib header to skip: 2, or 6 with a preset dictionary; 0 for raw DEFLATE.
+@overflow(wrap)
+priv fn zlib_skip(input: [u8]) -> u64 {
+    if input.len() < 2 { return 0 }
+    let a = input[0].to_u64()
+    let b = input[1].to_u64()
+    if (a & 15) != 8 { return 0 }
+    if (a * 256 + b) % 31 == 0 && a <= 0x7f {
+        return if (b & 0x20) != 0 && input.len() >= 6 { 6 } else { 2 }
+    }
+    // A damaged header, unless this really is a raw stored block (whose length must check out).
+    if (a & 7) == 0 && input.len() >= 5 && (input[1] ^ input[3]) == 255 && (input[2] ^ input[4]) == 255 { 0 } else { 2 }
+}
+
+/// zlib or raw DEFLATE (a bad zlib header falls back to raw). Appends to `out`, never past `max_out` new bytes.
+/// The Adler-32 trailer is not checked. `false` means damaged, truncated or cut at `max_out`.
+pub fn inflate(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool {
+    let n = input.len()
+    let z = flate_new(if n < 800 { 9 } else if n < 2_000 { 10 } else if n < 6_000 { 11 } else { MAIN_BITS })
+    inflate_with(mut z, input, max_out, mut out)
+}
+
+@overflow(wrap)
+priv fn inflate_with(mut z: Flate, input: [u8], max_out: u64, mut out: Vec<u8>) -> bool {
+    let base = out.len()
+    flate_start(mut z, input, zlib_skip(input) * 8)
+    let pos = base
+    let stop = if max_out > (1u64 << 60) { 1u64 << 61 } else { base + max_out }
+    run_bytes(input, mut z, mut out, mut pos, base, base, stop + 1, NOWHERE)
+    let ok = z.mode is .End && pos <= stop
+    out.truncate(if pos > stop { stop } else { pos })
+    ok
+}

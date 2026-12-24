@@ -1,0 +1,518 @@
+/// Undoing PNG row filters in place, many bytes at a time.
+///
+/// Rows sit in one buffer, each one a filter byte and `row_bytes` of data. A left neighbour is a whole
+/// pixel (`bpp` bytes) away, so Sub sums inside a vector, Up is plain addition, and Average and Paeth
+/// go pixel by pixel, except that four Paeth or Average rows in a stretch run together on a diagonal.
+namespace codec
+
+/// Undoes `rows` rows starting with the filter byte at `at`. With `above`, the row before them
+/// is in the buffer already undone; without, it counts as zeros. Filters above 4 count as 0.
+@overflow(wrap)
+priv fn unfilter_rows(mut d: [u8], at: u64, rows: u64, row_bytes: u64, bpp: u64, above: bool) {
+    let stride = row_bytes + 1
+    if bpp == 0 || row_bytes == 0 || row_bytes > (1u64 << 40) || rows == 0 || at > d.len() || rows > (d.len() - at) / stride { return }
+    if above && at < stride { return }
+    let r: u64 = 0
+    while r < rows {
+        let y = at + r * stride
+        let f = d[y]
+        let first = r == 0 && !above
+        if first {
+            // Against a row of zeros Up is nothing, Paeth is Sub, and Average halves the left pixel.
+            if f == 1 || f == 4 {
+                row_sub(mut d[y + 1..y + stride], bpp)
+            } else if f == 3 {
+                for i in bpp..row_bytes { d[y + 1 + i] = d[y + 1 + i] + (d[y + 1 + i - bpp] >> 1) }
+            }
+            r += 1
+            continue
+        }
+        if (f == 3 || f == 4) && (bpp == 3 || bpp == 4) && rows - r >= 4 && row_bytes >= 48 && row_bytes % bpp == 0 && d[y + stride] == f && d[y + stride * 2] == f && d[y + stride * 3] == f {
+            wave4(mut d[y - stride + 1..y + stride * 4], stride, row_bytes, bpp, f == 4)
+            r += 4
+            continue
+        }
+        // Each kernel gets the row above (0..row_bytes) and this row (stride..stride + row_bytes).
+        let from = y - stride + 1
+        let to = y + stride
+        if f == 1 {
+            row_sub(mut d[y + 1..to], bpp)
+        } else if f == 2 {
+            row_up(mut d[from..to], stride, row_bytes)
+        } else if f == 3 {
+            row_average(mut d[from..to], stride, row_bytes, bpp)
+        } else if f == 4 {
+            row_paeth(mut d[from..to], stride, row_bytes, bpp)
+        }
+        r += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_bytewise(mut d: [u8], from: u64, bpp: u64) {
+    let n = d.len()
+    let i = from
+    while i >= bpp && i < n {
+        d[i] = d[i] + d[i - bpp]
+        i += 1
+    }
+}
+
+/// Sub: every byte adds the one a pixel to its left.
+@overflow(wrap)
+priv fn row_sub(mut d: [u8], bpp: u64) {
+    let n = d.len()
+    if n < 48 || n > (1u64 << 60) || !(bpp == 1 || bpp == 2 || bpp == 3 || bpp == 4 || bpp == 6 || bpp == 8) {
+        sum_bytewise(mut d, bpp, bpp)
+        return
+    }
+    if bpp == 3 || bpp == 6 {
+        row_sub_rgb(mut d, bpp == 6)
+        return
+    }
+    let zero = std.simd.u8x16.splat(0)
+    let left = zero
+    let last = std.simd.u8x16.from_array(if bpp == 1 {
+        [15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]
+    } else if bpp == 2 {
+        [14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15]
+    } else if bpp == 4 {
+        [12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15]
+    } else {
+        [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15]
+    })
+    let i: u64 = 0
+    while i <= n - 16 {
+        let v = std.simd.u8x16.load(d, i)
+        if bpp == 1 { v = v + std.simd.u8x16.alignr(zero, v, 15) }
+        if bpp <= 2 { v = v + std.simd.u8x16.alignr(zero, v, 14) }
+        if bpp <= 4 { v = v + std.simd.u8x16.alignr(zero, v, 12) }
+        v = v + std.simd.u8x16.alignr(zero, v, 8)
+        v = v + left
+        left = std.simd.u8x16.swizzle(v, last)
+        std.simd.u8x16.store(v, mut d, i)
+        i += 16
+    }
+    sum_bytewise(mut d, i, bpp)
+}
+
+/// Sub for 3- or 6-byte pixels: 15 or 12 bytes a step. A store spills over the next bytes, so they are loaded first.
+@overflow(wrap)
+priv fn row_sub_rgb(mut d: [u8], wide: bool) {
+    let n = d.len()
+    if n < 48 || n > (1u64 << 60) { return }
+    let zero = std.simd.u8x16.splat(0)
+    let left = zero
+    let next = std.simd.u8x16.load(d, 0)
+    let i: u64 = 0
+    if wide {
+        let last = std.simd.u8x16.from_array([6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, 6, 7, 8, 9])
+        while i <= n - 32 {
+            let v = next
+            next = std.simd.u8x16.load(d, i + 12)
+            v = v + std.simd.u8x16.alignr(zero, v, 10) + left
+            left = std.simd.u8x16.swizzle(v, last)
+            std.simd.u8x16.store(v, mut d, i)
+            i += 12
+        }
+    } else {
+        let last = std.simd.u8x16.from_array([12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12])
+        while i <= n - 32 {
+            let v = next
+            next = std.simd.u8x16.load(d, i + 15)
+            v = v + std.simd.u8x16.alignr(zero, v, 13)
+            v = v + std.simd.u8x16.alignr(zero, v, 10)
+            v = v + std.simd.u8x16.alignr(zero, v, 4) + left
+            left = std.simd.u8x16.swizzle(v, last)
+            std.simd.u8x16.store(v, mut d, i)
+            i += 15
+        }
+    }
+    if i <= n - 16 { std.simd.u8x16.store(next, mut d, i) }
+    sum_bytewise(mut d, i, if wide { 6 } else { 3 })
+}
+
+/// Up: every byte adds the one above.
+@overflow(wrap)
+priv fn row_up(mut d: [u8], stride: u64, row: u64) {
+    let n = d.len()
+    let i: u64 = 0
+    let j = stride
+    while n >= 32 && row >= 32 && i <= row - 32 && i <= n - 32 && j <= n - 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(d, j) + std.simd.u8x32.load(d, i), mut d, j)
+        i += 32
+        j += 32
+    }
+    while i < row && i < n && j < n {
+        d[j] = d[j] + d[i]
+        i += 1
+        j += 1
+    }
+}
+
+/// Average: every byte adds half the sum of its left and upper neighbours.
+@overflow(wrap)
+priv fn row_average(mut d: [u8], stride: u64, row: u64, bpp: u64) {
+    let n = d.len()
+    if n < stride + row { return }
+    let i: u64 = 0
+    let j = stride
+    if bpp == 3 {
+        i = average_rgb(mut d, stride, row)
+    } else if bpp == 4 {
+        i = average_rgba(mut d, stride, row)
+    } else if bpp == 1 {
+        i = average_1(mut d, stride, row)
+    } else if bpp == 2 {
+        i = average_2(mut d, stride, row)
+    } else if bpp == 6 {
+        i = average_6(mut d, stride, row)
+    } else if bpp == 8 {
+        i = average_8(mut d, stride, row)
+    }
+    j = stride + i
+    while i < bpp && i < row && j < n {
+        d[j] = d[j] + (d[i] >> 1)
+        i += 1
+        j += 1
+    }
+    while i < row && j < n && j >= bpp {
+        d[j] = d[j] + ((d[i].to_u32() + d[j - bpp].to_u32()) >> 1).to_u8()
+        i += 1
+        j += 1
+    }
+}
+
+/// Whole pixels from the first one on. Returns where it stopped.
+@inline(always)
+@overflow(wrap)
+priv fn average_body(mut d: [u8], stride: u64, row: u64, bpp: u64) -> u64 {
+    let n = d.len()
+    let i: u64 = 0
+    let j = stride
+    if row < 16 || n < 16 || n > (1u64 << 60) { return 0 }
+    // Four bytes spread over 16-bit lanes of one register: a whole pixel in three instructions. A carry
+    // from the lane above lands in bit 15, where the mask drops it.
+    let left: u64 = 0
+    let keep: u64 = if bpp == 3 { 0xff_00ff_00ff } else { 0xff_00ff_00ff_00ff }
+    while i <= row - 4 && i <= n - 4 && j <= n - 4 {
+        let x = std.bytes.load_u32_le(d, j).to_u64()
+        left = (lanes(x) + ((left + lanes(std.bytes.load_u32_le(d, i).to_u64())) >> 1)) & keep
+        let w = left | (left >> 8)
+        let out = (w & 0xffff) | ((w >> 16) & 0xffff_0000)
+        put_pixel(mut d, j, out, bpp)
+        i += bpp
+        j += bpp
+    }
+    i
+}
+
+/// The same for the other pixel sizes, a vector at a time.
+@inline(always)
+@overflow(wrap)
+priv fn average_wide(mut d: [u8], stride: u64, row: u64, bpp: u64) -> u64 {
+    let n = d.len()
+    let i: u64 = 0
+    let j = stride
+    if row < 32 || n < 32 || n > (1u64 << 60) { return 0 }
+    let z = std.simd.u8x16.splat(0)
+    let one = std.simd.u8x16.splat(1)
+    let left = z
+    while i <= row - 24 && i <= n - 24 && j <= n - 24 {
+        let x = std.simd.u8x16.load(d, j)
+        let up = std.simd.u8x16.load(d, i)
+        for q in 0..16 / bpp {
+            left = (left & up) + ((left ^ up) >> one) + x
+            put_first(mut d[0..n], j + q * bpp, left, bpp)
+            x = std.simd.u8x16.alignr(x, z, bpp.to_u32())
+            up = std.simd.u8x16.alignr(up, z, bpp.to_u32())
+        }
+        i += 16 / bpp * bpp
+        j += 16 / bpp * bpp
+    }
+    i
+}
+
+@inline(never)
+priv fn average_1(mut d: [u8], stride: u64, row: u64) -> u64 { average_wide(mut d, stride, row, 1) }
+@inline(never)
+priv fn average_2(mut d: [u8], stride: u64, row: u64) -> u64 { average_wide(mut d, stride, row, 2) }
+@inline(never)
+priv fn average_6(mut d: [u8], stride: u64, row: u64) -> u64 { average_wide(mut d, stride, row, 6) }
+@inline(never)
+priv fn average_8(mut d: [u8], stride: u64, row: u64) -> u64 { average_wide(mut d, stride, row, 8) }
+
+@inline(never)
+priv fn average_rgb(mut d: [u8], stride: u64, row: u64) -> u64 { average_body(mut d, stride, row, 3) }
+
+@inline(never)
+priv fn average_rgba(mut d: [u8], stride: u64, row: u64) -> u64 { average_body(mut d, stride, row, 4) }
+
+/// Exactly three bytes for a 3-byte pixel: a wider store would touch the next load and make it wait.
+@inline(always)
+@overflow(wrap)
+priv fn put_pixel(mut d: [u8], j: u64, v: u64, bpp: u64) {
+    if d.len() < 4 || j > d.len() - 4 { return }
+    if bpp == 3 {
+        std.bytes.store_u16_le_slice(mut d, j, v.to_u16())
+        d[j + 2] = (v >> 16).to_u8()
+    } else {
+        std.bytes.store_u32_le_slice(mut d, j, v.to_u32())
+    }
+}
+
+/// Spreads the four bytes of a word over 16-bit lanes.
+@inline(always)
+@overflow(wrap)
+priv fn lanes(x: u64) -> u64 {
+    let y = (x | (x << 16)) & 0xffff_0000_ffff
+    (y | (y << 8)) & 0xff_00ff_00ff_00ff
+}
+
+/// One Paeth byte, all selects and no branches.
+@inline(always)
+@overflow(wrap)
+priv fn paeth_byte(a: i64, b: i64, c: i64, x: i64) -> i64 {
+    let db = a - c
+    let dc = db + (b - c)
+    let ap = if b >= c { b - c } else { c - b }
+    let bp = if db >= 0 { db } else { 0 - db }
+    let cp = if dc >= 0 { dc } else { 0 - dc }
+    let far = if bp <= cp { b } else { c }
+    let low = if bp <= cp { bp } else { cp }
+    ((if ap <= low { a } else { far }) + x) & 255
+}
+
+/// Paeth: every byte adds whichever neighbour (left, up, up-left) is nearest `left + up - upleft`.
+@overflow(wrap)
+priv fn row_paeth(mut d: [u8], stride: u64, row: u64, bpp: u64) {
+    let n = d.len()
+    if n < stride + row || n > (1u64 << 60) { return }
+    // The first pixel has no left neighbours, so it is Up.
+    for k in 0..(if bpp < row { bpp } else { row }) { d[stride + k] = d[stride + k] + d[k] }
+    let i = if bpp == 1 { paeth_1(mut d, stride, row) }
+        else if bpp == 2 { paeth_2(mut d, stride, row) }
+        else if bpp == 3 { paeth_3(mut d, stride, row) }
+        else if bpp == 4 { paeth_4(mut d, stride, row) }
+        else if bpp == 6 { paeth_6(mut d, stride, row) }
+        else if bpp == 8 { paeth_8(mut d, stride, row) }
+        else { bpp }
+    let j = stride + i
+    while i < row && i >= bpp && j < n && j >= bpp && i < n {
+        d[j] = paeth_byte(d[j - bpp].to_i64(), d[i].to_i64(), d[i - bpp].to_i64(), d[j].to_i64()).to_u8()
+        i += 1
+        j += 1
+    }
+}
+
+/// Everything about one stretch of Paeth that does not depend on the left neighbour `a`.
+///
+/// With b (up) and c (up-left) known, Paeth's choice only depends on where `a` lies: far from both on either side, or
+/// on the other side of b from c, it is `a`; then there is a band next to c where it is c, and b for the rest.
+/// The band edges are plain bytes, so a pixel costs four compares and two selects.
+@derive(Copy)
+priv struct Bands { below: simd<u8, 16>, over: simd<u8, 16>, c_below: simd<u8, 16>, c_over: simd<u8, 16>, x: simd<u8, 16>, bx: simd<u8, 16>, cx: simd<u8, 16> }
+
+@inline(always)
+@overflow(wrap)
+priv fn bands(b: simd<u8, 16>, c: simd<u8, 16>, x: simd<u8, 16>) -> Bands {
+    let one = std.simd.u8x16.splat(1)
+    let none = std.simd.u8x16.splat(0)
+    let full = std.simd.u8x16.splat(255)
+    let down = b < c
+    let gap = apart(b, c)
+    let twice = std.simd.u8x16.sat_add(gap, gap)
+    let half = gap >> one
+    Bands {
+        below: std.simd.u8x16.select(down, b + one, std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(c, one), twice)),
+        over: std.simd.u8x16.select(down, std.simd.u8x16.sat_add(c - one, twice), std.simd.u8x16.sat_sub(b, one)),
+        c_below: std.simd.u8x16.select(down, none, std.simd.u8x16.sat_sub(c, half)),
+        c_over: std.simd.u8x16.select(down, std.simd.u8x16.sat_add(c, half), full),
+        x, bx: b + x, cx: c + x,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn band_pixel(a: simd<u8, 16>, t: Bands) -> simd<u8, 16> {
+    let far = std.simd.u8x16.select((a < t.c_below) | (a > t.c_over), t.cx, t.bx)
+    std.simd.u8x16.select((a < t.below) | (a > t.over), a + t.x, far)
+}
+
+/// Drops the first pixel of every vector.
+@inline(always)
+priv fn next_pixel(t: Bands, bpp: u32) -> Bands {
+    let z = std.simd.u8x16.splat(0)
+    Bands {
+        below: std.simd.u8x16.alignr(t.below, z, bpp), over: std.simd.u8x16.alignr(t.over, z, bpp),
+        c_below: std.simd.u8x16.alignr(t.c_below, z, bpp), c_over: std.simd.u8x16.alignr(t.c_over, z, bpp),
+        x: std.simd.u8x16.alignr(t.x, z, bpp), bx: std.simd.u8x16.alignr(t.bx, z, bpp), cx: std.simd.u8x16.alignr(t.cx, z, bpp),
+    }
+}
+
+/// Stores exactly the first pixel.
+@inline(always)
+@overflow(wrap)
+priv fn put_first(mut d: [u8], j: u64, v: simd<u8, 16>, bpp: u64) {
+    if d.len() < 8 || j > d.len() - 8 { return }
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    if bpp == 1 {
+        d[j] = t[0]
+    } else if bpp == 2 {
+        std.bytes.store_u16_le_slice(mut d, j, std.bytes.load_u16_le(t, 0))
+    } else if bpp == 3 {
+        std.bytes.store_u16_le_slice(mut d, j, std.bytes.load_u16_le(t, 0))
+        d[j + 2] = t[2]
+    } else if bpp == 4 {
+        std.bytes.store_u32_le_slice(mut d, j, std.bytes.load_u32_le(t, 0))
+    } else if bpp == 6 {
+        std.bytes.store_u32_le_slice(mut d, j, std.bytes.load_u32_le(t, 0))
+        std.bytes.store_u16_le_slice(mut d, j + 4, std.bytes.load_u16_le(t, 4))
+    } else {
+        std.bytes.store_u64_le_slice(mut d, j, std.bytes.load_u64_le(t, 0))
+    }
+}
+
+/// Whole pixels from the second one on. Returns where it stopped.
+@inline(always)
+@overflow(wrap)
+priv fn paeth_body(mut d: [u8], stride: u64, row: u64, bpp: u64) -> u64 {
+    let n = d.len()
+    let i = bpp
+    let j = stride + bpp
+    if row < 64 || n < 64 || n > (1u64 << 60) { return i }
+    let k = bpp.to_u32()
+    let a = std.simd.u8x16.load(d, stride)
+    while i <= row - 52 && i <= n - 52 && j <= n - 52 && i >= bpp && j >= bpp {
+        if (bpp == 3 || bpp == 4) && std.bytes.load_u64_le(d, j) == 0 && flat48(d, i, j, bpp) {
+            // Nothing added, and left, up and up-left all one colour: a copy of the row above.
+            std.simd.u8x32.store(std.simd.u8x32.load(d, i), mut d, j)
+            std.simd.u8x16.store(std.simd.u8x16.load(d, i + 32), mut d, j + 32)
+            i += 48
+            j += 48
+            a = std.simd.u8x16.alignr(std.simd.u8x16.load(d, j - 16), std.simd.u8x16.splat(0), 16 - k)
+            continue
+        }
+        let t = bands(std.simd.u8x16.load(d, i), std.simd.u8x16.load(d, i - bpp), std.simd.u8x16.load(d, j))
+        for q in 0..16 / bpp {
+            a = band_pixel(a, t)
+            put_first(mut d[0..n], j + q * bpp, a, bpp)
+            t = next_pixel(t, k)
+        }
+        i += 16 / bpp * bpp
+        j += 16 / bpp * bpp
+    }
+    i
+}
+
+@inline(never)
+priv fn paeth_1(mut d: [u8], stride: u64, row: u64) -> u64 { paeth_body(mut d, stride, row, 1) }
+@inline(never)
+priv fn paeth_2(mut d: [u8], stride: u64, row: u64) -> u64 { paeth_body(mut d, stride, row, 2) }
+@inline(never)
+priv fn paeth_3(mut d: [u8], stride: u64, row: u64) -> u64 { paeth_body(mut d, stride, row, 3) }
+@inline(never)
+priv fn paeth_4(mut d: [u8], stride: u64, row: u64) -> u64 { paeth_body(mut d, stride, row, 4) }
+@inline(never)
+priv fn paeth_6(mut d: [u8], stride: u64, row: u64) -> u64 { paeth_body(mut d, stride, row, 6) }
+@inline(never)
+priv fn paeth_8(mut d: [u8], stride: u64, row: u64) -> u64 { paeth_body(mut d, stride, row, 8) }
+
+/// Whether 48 bytes at `j` are zero and the pixels they need are all one colour.
+@inline(always)
+@overflow(wrap)
+priv fn flat48(d: [u8], i: u64, j: u64, bpp: u64) -> bool {
+    let n = d.len()
+    if n < 52 || i < 4 || j < 4 || i > n - 52 || j > n - 52 || bpp < 3 || bpp > 4 { return false }
+    let raw = std.bytes.load_u64_le(d, j) | std.bytes.load_u64_le(d, j + 8) | std.bytes.load_u64_le(d, j + 16) | std.bytes.load_u64_le(d, j + 24) | std.bytes.load_u64_le(d, j + 32) | std.bytes.load_u64_le(d, j + 40)
+    if raw != 0 { return false }
+    let mask: u32 = if bpp == 3 { 0xff_ffff } else { 0xffff_ffff }
+    if ((std.bytes.load_u32_le(d, j - bpp) ^ std.bytes.load_u32_le(d, i - bpp)) & mask) != 0 { return false }
+    let odd: u64 = 0
+    let k: u64 = 0
+    while k <= 40 {
+        odd |= std.bytes.load_u64_le(d, i + k) ^ std.bytes.load_u64_le(d, i + k - bpp)
+        k += 8
+    }
+    odd == 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apart(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b) }
+
+/// Paeth in bytes: the corner can only win when left and up lie on both sides of it, and then its distance is
+/// the difference of the other two.
+@inline(always)
+@overflow(wrap)
+priv fn paeth16(left: simd<u8, 16>, up: simd<u8, 16>, corner: simd<u8, 16>) -> simd<u8, 16> {
+    let a = apart(up, corner)
+    let b = apart(left, corner)
+    let astride = (up < corner) ^ (left < corner)
+    let nearer = apart(a, b) < std.simd.u8x16.min(a, b)
+    std.simd.u8x16.select(astride & nearer, corner, std.simd.u8x16.select(a <= b, left, up))
+}
+
+/// Four pixels from four places, straight into lanes.
+@inline(always)
+@overflow(wrap)
+priv fn px4(d: [u8], a: u64, b: u64, c: u64, e: u64) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.bytes.load_u32_le(d, a), std.bytes.load_u32_le(d, b), std.bytes.load_u32_le(d, c), std.bytes.load_u32_le(d, e)]), mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Four rows with the same filter at once: row `k` runs `k` pixels behind the first, so everything a
+/// pixel needs is ready. `d` starts with the row above; row `k` is at `(k + 1) * stride`.
+@overflow(wrap)
+priv fn wave4(mut d: [u8], stride: u64, row: u64, bpp: u64, paeth: bool) {
+    let n = d.len()
+    if n < stride * 4 + row || bpp < 3 || bpp > 4 || row < bpp * 8 || n > (1u64 << 60) { return }
+    for k in 0..4u64 { wave_span(mut d, (k + 1) * stride, stride, 0, (3 - k) * bpp, bpp, paeth) }
+    let r0 = stride + bpp * 3
+    let r1 = stride * 2 + bpp * 2
+    let r2 = stride * 3 + bpp
+    let r3 = stride * 4
+    let above = bpp * 3
+    let left = px4(d, r0 - bpp, r1 - bpp, r2 - bpp, 0) & std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0])
+    let corner = px4(d, above - bpp, r1 - bpp - stride, r2 - bpp - stride, 0) & std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0])
+    let one = std.simd.u8x16.splat(1)
+    let end = row - bpp
+    while above <= end && above <= n - 4 && r0 <= n - 4 && r1 <= n - 4 && r2 <= n - 4 && r3 <= n - 4 {
+        let x = px4(d, r0, r1, r2, r3)
+        let top = px4(d, above, above, above, above)
+        let up = std.simd.u8x16.alignr(top, left, 12)
+        let guess = if paeth { paeth16(left, up, corner) } else { (left & up) + ((left ^ up) >> one) }
+        let v = guess + x
+        corner = up
+        left = v
+        let t = [0u8; 16]
+        std.simd.u8x16.store(v, mut t, 0)
+        let w = std.simd.u32x4.load(t, 0)
+        put_pixel(mut d[0..n], r0, std.simd.u32x4.lane(w, 0).to_u64(), bpp)
+        put_pixel(mut d[0..n], r1, std.simd.u32x4.lane(w, 1).to_u64(), bpp)
+        put_pixel(mut d[0..n], r2, std.simd.u32x4.lane(w, 2).to_u64(), bpp)
+        put_pixel(mut d[0..n], r3, std.simd.u32x4.lane(w, 3).to_u64(), bpp)
+        above += bpp
+        r0 += bpp
+        r1 += bpp
+        r2 += bpp
+        r3 += bpp
+    }
+    for k in 0..4u64 { wave_span(mut d, (k + 1) * stride, stride, above - k * bpp, row, bpp, paeth) }
+}
+
+/// Bytes `from..to` of the row at `at`, one by one.
+@overflow(wrap)
+priv fn wave_span(mut d: [u8], at: u64, stride: u64, from: u64, to: u64, bpp: u64, paeth: bool) {
+    for i in from..to {
+        let j = at + i
+        let b = d[j - stride].to_i64()
+        let a = if i >= bpp { d[j - bpp].to_i64() } else { 0i64 }
+        let c = if i >= bpp { d[j - stride - bpp].to_i64() } else { 0i64 }
+        let x = d[j].to_i64()
+        d[j] = (if paeth { paeth_byte(a, b, c, x) } else { (x + ((a + b) >> 1)) & 255 }).to_u8()
+    }
+}

@@ -1,0 +1,504 @@
+/// ARM64 code for calculator fragments. Kernels are chained: each one reads its parameters from a stream of words, runs over
+/// all the lanes and jumps to the next address in the stream, so a whole program is one call.
+///
+/// Registers: x0 the memory of the lanes, x1 stream, x2 bytes of f64 lanes, x4 bytes of 16-bit lanes, x5 position in the
+/// lanes, x3, x16 and x17 scratch, x6 to x15 and x19 to x28 pointers. x18 belongs to the system.
+namespace color
+
+/// Runs the native code of calculator functions. `jit.Arm`, in the package of that name, does it; [[Jit.Off]] never does,
+/// and then programs are interpreted.
+pub shareable service Jit default Jit.Off {
+    fn on() -> bool;
+    /// Puts code in executable memory and returns its address, or 0 when the system does not allow it. The memory is never
+    /// given back: it lasts as long as the process.
+    fn install(code: [u32]) -> u64;
+    /// Runs installed code. `mem` and `stream` must be what the code was made for.
+    fn enter(code: u64, mut mem: [f64], stream: [u32]);
+}
+pub layer Jit.Off: Jit {
+    fn on() -> bool { false }
+    fn install(code: [u32]) -> u64 { 0 }
+    fn enter(code: u64, mut mem: [f64], stream: [u32]) {}
+}
+
+// Words at the start of the memory of the lanes.
+const HEAD: u64 = 64
+const HEAD_BYTES: u64 = 0
+const HEAD_NARROW_BYTES: u64 = 1
+const HEAD_STEPS: u64 = 2
+const HEAD_CHUNKS: u64 = 3
+
+/// Machine code under construction. `free` has a bit for each vector register not in use.
+pub struct Asm { w: Vec<u32>, free: u32, pool: Vec<(u64, u64)>, fixes: Vec<(u64, u64)>, failed: bool }
+pub fn Asm.new() -> Asm { Asm { w: [], free: 0xffff_ffff, pool: [], fixes: [], failed: false } }
+@inline pub fn Asm.put(mut a: Asm, x: u32) { a.w.push(x) }
+/// Three registers: destination, first and second operand.
+@inline pub fn Asm.rrr(mut a: Asm, op: u32, d: u32, n: u32, m: u32) { a.w.push(op | (m << 16) | (n << 5) | d) }
+@inline pub fn Asm.rr(mut a: Asm, op: u32, d: u32, n: u32) { a.w.push(op | (n << 5) | d) }
+pub fn Asm.take(mut a: Asm) -> u32 {
+    if a.free == 0 {
+        a.failed = true
+        return 31
+    }
+    let r = a.free.trailing_zeros()
+    a.free &= a.free - 1
+    r
+}
+@inline pub fn Asm.give(mut a: Asm, r: u32) { a.free |= 1u32 << r }
+@inline priv fn pointer(i: u32) -> u32 { if i < 10 { 6 + i } else { 9 + i } }
+const POINTERS: u32 = 20
+
+const V_ADD: u32 = 0x4e60_d400
+const V_SUB: u32 = 0x4ee0_d400
+const V_MUL: u32 = 0x6e60_dc00
+const V_DIV: u32 = 0x6e60_fc00
+const V_FMLA: u32 = 0x4e60_cc00
+const V_NEG: u32 = 0x6ee0_f800
+const V_ABS: u32 = 0x4ee0_f800
+const V_SQRT: u32 = 0x6ee1_f800
+const V_FLOOR: u32 = 0x4e61_9800
+const V_CEIL: u32 = 0x4ee1_8800
+const V_TRUNC: u32 = 0x4ee1_9800
+const V_FCMGT: u32 = 0x6ee0_e400
+const V_FCMEQ: u32 = 0x4e60_e400
+const V_FCMEQ0: u32 = 0x4ee0_d800
+const V_CMEQ: u32 = 0x6ee0_8c00
+const V_CMEQ0: u32 = 0x4ee0_9800
+const V_ISUB: u32 = 0x6ee0_8400
+const V_AND: u32 = 0x4e20_1c00
+const V_BIC: u32 = 0x4e60_1c00
+const V_ORR: u32 = 0x4ea0_1c00
+const V_ORN: u32 = 0x4ee0_1c00
+const V_EOR: u32 = 0x6e20_1c00
+const V_BSL: u32 = 0x6e60_1c00
+const V_BIT: u32 = 0x6ea0_1c00
+const V_BIF: u32 = 0x6ee0_1c00
+const V_MVN: u32 = 0x6e20_5800
+const V_FCVTZS: u32 = 0x4ee1_b800
+const V_SCVTF: u32 = 0x4e61_d800
+const V_SHL63: u32 = 0x4f7f_5400
+const V_SQXTN: u32 = 0x0ea1_4800
+const V_SSHLL: u32 = 0x0f20_a400
+const V_ONES: u32 = 0x6f07_e7e0
+const V_ZERO: u32 = 0x6f00_e400
+/// 1.0 in both lanes.
+const V_ONE: u32 = 0x6f03_f600
+const V_UMAXP: u32 = 0x6ea0_a400
+const LDR_Q_X: u32 = 0x3ce0_6800
+const STR_Q_X: u32 = 0x3ca0_6800
+const LDR_Q: u32 = 0x3dc0_0000
+const STR_Q: u32 = 0x3d80_0000
+const HD: u32 = 0x4e60_8400
+const HD_SUB: u32 = 0x6e60_8400
+const HD_MUL: u32 = 0x4e60_9c00
+const HD_MLA: u32 = 0x4e60_9400
+const HD_MLS: u32 = 0x6e60_9400
+const HD_HIGH: u32 = 0x6e60_b400
+const HD_MULE: u32 = 0x4f40_8000
+const HD_MLAE: u32 = 0x6f40_0000
+const HD_MLSE: u32 = 0x6f40_4000
+const HD_HIGHE: u32 = 0x4f40_d000
+
+@inline pub fn Asm.mov(mut a: Asm, d: u32, n: u32) { if d != n { a.rrr(V_ORR, d, n, n) } }
+/// Pointer `i` = the lanes at the next offset of the stream.
+pub fn Asm.pointer_from_stream(mut a: Asm, i: u32) {
+    if i >= POINTERS { a.failed = true; return }
+    // ldr w16, [x1], #4 and add
+    a.put(0xb840_4430)
+    a.put(0x8b10_0000 | pointer(i))
+}
+/// Loads 16 bytes that are placed after the code.
+pub fn Asm.literal(mut a: Asm, d: u32, lo: u64, hi: u64) {
+    let i: u64 = 0
+    while i < a.pool.len() && (a.pool[i].0 != lo || a.pool[i].1 != hi) { i += 1 }
+    if i == a.pool.len() { a.pool.push((lo, hi)) }
+    a.fixes.push((a.w.len(), i))
+    a.put(0x9c00_0000 | d)
+}
+/// Jumps to the next kernel and places the literals.
+pub fn Asm.finish(mut a: Asm) {
+    // ldr x16, [x1], #8; br x16
+    a.put(0xf840_8430)
+    a.put(0xd61f_0200)
+    while a.w.len() % 4 != 0 { a.put(0xd503_201f) }
+    let base = a.w.len()
+    for p in a.pool {
+        a.w.push(p.0.to_u32())
+        a.w.push((p.0 >> 32).to_u32())
+        a.w.push(p.1.to_u32())
+        a.w.push((p.1 >> 32).to_u32())
+    }
+    for f in a.fixes {
+        let off = base + f.1 * 4 - f.0
+        if off >= 0x3_ffff { a.failed = true }
+        a.w[f.0] = a.w[f.0] | ((off.to_u32() & 0x7_ffff) << 5)
+    }
+    a.pool.clear()
+    a.fixes.clear()
+    a.free = 0xffff_ffff
+}
+/// Conditional branch at `at` to `to`; `op` is b.cond, cbz or cbnz.
+@overflow(wrap) pub fn Asm.branch_to(mut a: Asm, op: u32, to: u64) {
+    let off = (to.to_i64() - a.w.len().to_i64()).to_u32() & 0x7_ffff
+    a.put(op | (off << 5))
+}
+@overflow(wrap) pub fn Asm.patch(mut a: Asm, at: u64) { a.w[at] = a.w[at] | (((a.w.len() - at).to_u32() & 0x7_ffff) << 5) }
+const B_NE: u32 = 0x5400_0001
+const B_LO: u32 = 0x5400_0003
+const CBZ_X: u32 = 0xb400_0000
+
+/// The way in: saves what must be saved, loads the sizes and starts the chain.
+pub fn Asm.entry(mut a: Asm) {
+    a.put(0xd103_03ff)
+    for i in 0..5u32 { a.put(0xa900_0000 | ((2 * i) << 15) | ((20 + 2 * i) << 10) | (31 << 5) | (19 + 2 * i)) }
+    a.put(0xa905_7bfd)
+    for i in 0..4u32 { a.put(0x6d00_0000 | ((12 + 2 * i) << 15) | ((9 + 2 * i) << 10) | (31 << 5) | (8 + 2 * i)) }
+    a.put(0xf940_0002)
+    a.put(0xf940_0404)
+    a.put(0xf840_8430)
+    a.put(0xd61f_0200)
+}
+/// The way out, last in every chain. Returns 0.
+pub fn Asm.exit(mut a: Asm) {
+    for i in 0..5u32 { a.put(0xa940_0000 | ((2 * i) << 15) | ((20 + 2 * i) << 10) | (31 << 5) | (19 + 2 * i)) }
+    a.put(0xa945_7bfd)
+    for i in 0..4u32 { a.put(0x6d40_0000 | ((12 + 2 * i) << 15) | ((9 + 2 * i) << 10) | (31 << 5) | (8 + 2 * i)) }
+    a.put(0x9103_03ff)
+    a.put(0xd280_0000)
+    a.put(0xd65f_03c0)
+}
+
+/// Where the values of a kernel are while its code is written. `reg` is NONE for a value without a register.
+pub struct Alloc { reg: Vec<u32>, last: Vec<u32>, fixed: Vec<bool>, at: u32 }
+
+/// The register of step `x`, loading a constant that has none into a new one (given back by `done`).
+pub fn Asm.use_value(mut a: Asm, k: Kernel, mut r: Alloc, x: u32) -> u32 {
+    let i = x.to_u64()
+    if r.reg[i] == NONE {
+        let d = a.take()
+        a.load_constant(k.code[i], d)
+        r.reg[i] = d
+    }
+    r.reg[i]
+}
+pub fn Asm.load_constant(mut a: Asm, c: Ins, d: u32) {
+    if c.flag { a.put((if c.k != 0.0 { V_ONES } else { V_ZERO }) | d) } else if c.k == 0.0 { a.put(V_ZERO | d) } else { a.literal(d, c.k.to_bits(), c.k.to_bits()) }
+}
+/// Frees `x` if this was its last use, or if it is a constant without a register of its own.
+pub fn Asm.done(mut a: Asm, k: Kernel, mut r: Alloc, x: u32) {
+    let i = x.to_u64()
+    if r.fixed[i] || r.reg[i] == NONE { return }
+    if r.last[i] <= r.at || k.code[i].op == M_K {
+        a.give(r.reg[i])
+        r.reg[i] = NONE
+    }
+}
+/// Writes one step (not an input nor a constant).
+pub fn Asm.step(mut a: Asm, k: Kernel, mut r: Alloc, i: u64) {
+    let c = k.code[i]
+    r.at = i.to_u32()
+    let u = uses(c.op)
+    let x = a.use_value(k, mut r, c.a)
+    let y = if u >= 2 { a.use_value(k, mut r, c.b) } else { x }
+    let z = if u >= 3 { a.use_value(k, mut r, c.c) } else { x }
+    let d: u32 = 0
+    if c.op == M_FMA || c.op == M_SEL {
+        // The accumulator or the mask is overwritten: use it in place if it dies here.
+        let own = if c.op == M_FMA { c.c } else { c.a }
+        let from = if c.op == M_FMA { z } else { x }
+        let o = own.to_u64()
+        let dies = !r.fixed[o] && (r.last[o] == r.at || k.code[o].op == M_K) && (if c.op == M_FMA { own != c.a && own != c.b } else { own != c.b && own != c.c })
+        if dies {
+            d = from
+            r.reg[o] = NONE
+        } else {
+            d = a.take()
+            a.mov(d, from)
+        }
+        if c.op == M_FMA { a.rrr(V_FMLA, d, x, y) } else { a.rrr(V_BSL, d, y, z) }
+        a.done(k, mut r, c.a)
+        a.done(k, mut r, c.b)
+        a.done(k, mut r, c.c)
+        r.reg[i] = d
+        return
+    }
+    let t: u32 = 0
+    if c.op == M_FLIP {
+        t = a.take()
+        a.rr(V_FCVTZS, t, y)
+        a.rr(V_SHL63, t, t)
+    }
+    a.done(k, mut r, c.a)
+    if u >= 2 { a.done(k, mut r, c.b) }
+    d = a.take()
+    match c.op {
+        M_ADD => a.rrr(V_ADD, d, x, y)
+        M_SUB => a.rrr(V_SUB, d, x, y)
+        M_MUL => a.rrr(V_MUL, d, x, y)
+        M_DIV => a.rrr(V_DIV, d, x, y)
+        M_NEG => a.rr(V_NEG, d, x)
+        M_ABS => a.rr(V_ABS, d, x)
+        M_SQRT => a.rr(V_SQRT, d, x)
+        M_FLOOR => a.rr(V_FLOOR, d, x)
+        M_CEIL => a.rr(V_CEIL, d, x)
+        M_TRUNC => a.rr(V_TRUNC, d, x)
+        M_FLIP => a.rrr(V_EOR, d, x, t)
+        M_LT => a.rrr(V_FCMGT, d, y, x)
+        M_EQ => a.rrr(V_FCMEQ, d, x, y)
+        M_NOT => a.rr(V_MVN, d, x)
+        M_AND => a.rrr(V_AND, d, x, y)
+        M_OR => a.rrr(V_ORR, d, x, y)
+        M_XOR => a.rrr(V_EOR, d, x, y)
+        M_BITS => {
+            a.rr(V_FCVTZS, d, x)
+            a.rr(V_SQXTN, d, d)
+            a.rr(V_SSHLL, d, d)
+        }
+        M_WHOLE => a.rr(V_SCVTF, d, x)
+        _ => { a.failed = true }
+    }
+    if c.op == M_FLIP { a.give(t) }
+    r.reg[i] = d
+    if r.last[i] == r.at { a.done(k, mut r, r.at) }
+}
+/// Loads an input whose lanes are at [xp, x5]; a stored boolean becomes a mask.
+pub fn Asm.fetch(mut a: Asm, c: Ins, p: u32) -> u32 {
+    let d = a.take()
+    a.rrr(LDR_Q_X, d, p, 5)
+    if c.flag { a.mask_of(d) }
+    d
+}
+pub fn Asm.mask_of(mut a: Asm, d: u32) {
+    a.rr(V_FCMEQ0, d, d)
+    a.rr(V_MVN, d, d)
+}
+
+/// Constants that get a register for the whole kernel, the most used first. Steps in `skip` do not count.
+pub fn Asm.keep_constants(mut a: Asm, k: Kernel, skip: [bool], mut r: Alloc, room: u64) {
+    let picks: Vec<(u32, u32)> = []
+    for i in 0..k.code.len() { if k.code[i].op == M_K { picks.push((0, i.to_u32())) } }
+    for i in 0..k.code.len() {
+        if i < skip.len() && skip[i] { continue }
+        let c = k.code[i]
+        let u = uses(c.op)
+        let ops: [u32; 3] = [c.a, c.b, c.c]
+        for j in 0..u.to_u64() { for q in 0..picks.len() { if picks[q].1 == ops[j] { picks[q].0 += 1 } } }
+    }
+    picks.retain { x => x.0 > 0 }
+    picks.sort_by { x, y => y.0.cmp(x.0) }
+    for q in 0..std.num.min(room, picks.len()) {
+        let i = picks[q].1.to_u64()
+        let d = a.take()
+        a.load_constant(k.code[i], d)
+        r.reg[i] = d
+        r.fixed[i] = true
+    }
+}
+pub fn Alloc.of(k: Kernel) -> Alloc {
+    let r = Alloc { reg: [], last: k.last.clone(), fixed: [], at: 0 }
+    for _ in 0..k.code.len() {
+        r.reg.push(NONE)
+        r.fixed.push(false)
+    }
+    r
+}
+
+/// A kernel that runs once over the lanes. The stream has the offset of each input step, in order, and of each result.
+pub fn Asm.straight(mut a: Asm, k: Kernel) -> bool {
+    if !k.native { return false }
+    let start = a.w.len()
+    let room: u64 = 14
+    loop {
+        if a.try_straight(k, room) { return true }
+        a.w.truncate(start)
+        a.pool.clear()
+        a.fixes.clear()
+        a.free = 0xffff_ffff
+        a.failed = false
+        if room == 0 { return false }
+        room = if room > 4 { room - 5 } else { 0 }
+    }
+}
+pub fn Asm.try_straight(mut a: Asm, k: Kernel, room: u64) -> bool {
+    let r = Alloc.of(k)
+    let ptr: u32 = 0
+    for c in k.code { if c.op == M_IN { a.pointer_from_stream(ptr); ptr += 1 } }
+    let results = ptr
+    for _ in k.outs { a.pointer_from_stream(ptr); ptr += 1 }
+    if a.failed { return false }
+    a.keep_constants(k, [], mut r, room)
+    // mov x5, #0
+    a.put(0xd280_0005)
+    let top = a.w.len()
+    ptr = 0
+    for i in 0..k.code.len() {
+        let c = k.code[i]
+        if c.op == M_IN {
+            let d = a.fetch(c, pointer(ptr))
+            ptr += 1
+            r.at = i.to_u32()
+            r.reg[i] = d
+        } else if c.op != M_K {
+            a.step(k, mut r, i)
+        }
+        if a.failed { return false }
+    }
+    for j in 0..k.outs.len() {
+        let i = k.outs[j].to_u64()
+        let x = r.reg[i]
+        if x == NONE { a.failed = true; return false }
+        if k.code[i].flag {
+            let t = a.take()
+            a.put(V_ONE | t)
+            a.rrr(V_AND, t, t, x)
+            a.rrr(STR_Q_X, t, pointer(results + j.to_u32()), 5)
+            a.give(t)
+        } else {
+            a.rrr(STR_Q_X, x, pointer(results + j.to_u32()), 5)
+        }
+    }
+    // add x5, x5, #16; cmp x5, x2; b.lo
+    a.put(0x9100_40a5)
+    a.put(0xeb02_00bf)
+    a.branch_to(B_LO, top)
+    a.finish()
+    !a.failed
+}
+
+/// A 16-bit kernel. The stream has the offsets of the inputs and results, the element constants in groups of eight and the
+/// vector constants, padded to whole words.
+pub fn Asm.narrow(mut a: Asm, s: Shape) -> bool {
+    let start = a.w.len()
+    let ok = a.try_narrow(s) && !a.failed
+    if !ok {
+        a.w.truncate(start)
+        a.failed = false
+        a.free = 0xffff_ffff
+    }
+    ok
+}
+pub fn Asm.try_narrow(mut a: Asm, s: Shape) -> bool {
+    let n = s.code.len()
+    let last: Vec<u32> = []
+    let reg: Vec<u32> = []
+    for i in 0..n {
+        last.push(i.to_u32())
+        reg.push(NONE)
+        let u = lane_uses((s.code[i] & 255).to_u8())
+        for j in 0..u { last[(s.code[i] >> (8 + 8 * j)) & 255] = i.to_u32() }
+    }
+    for o in s.outs { last[o.to_u64()] = n.to_u32() }
+    let ptr: u32 = 0
+    for w in s.code { if w & 255 == H_IN.to_u64() { a.pointer_from_stream(ptr); ptr += 1 } }
+    let results = ptr
+    for _ in s.outs { a.pointer_from_stream(ptr); ptr += 1 }
+    let groups = (s.elems + 7) / 8
+    // ldr q, [x1], #16
+    for g in 0..groups { a.put(0x3cc1_0420 | g) }
+    a.free = 0xffff_ffff & ~((1u32 << groups) - 1)
+    // ld1r {v.8h}, [x1], #2
+    let fulls: Vec<u32> = []
+    for _ in 0..s.fulls {
+        // From the top, which leaves the low registers for the elements.
+        let r = 31 - a.free.leading_zeros()
+        a.free &= ~(1u32 << r)
+        a.put(0x4ddf_c420 | r)
+        fulls.push(r)
+    }
+    // add x1, x1, #2
+    if s.fulls % 2 == 1 { a.put(0x9100_0821) }
+    a.put(0xd280_0005)
+    let top = a.w.len()
+    ptr = 0
+    for i in 0..n {
+        let w = s.code[i]
+        let op = (w & 255).to_u8()
+        let imm = ((w >> 32) & 0xffff).to_u32()
+        if op == H_IN {
+            let d = a.take()
+            a.rrr(LDR_Q_X, d, pointer(ptr), 5)
+            ptr += 1
+            reg[i] = d
+            continue
+        }
+        if op == H_FULL {
+            reg[i] = fulls[imm.to_u64()]
+            continue
+        }
+        let xa = ((w >> 8) & 255)
+        let xb = ((w >> 16) & 255)
+        let xc = ((w >> 24) & 255)
+        let u = lane_uses(op)
+        let ra = reg[xa]
+        let rb = if u >= 2 { reg[xb] } else { ra }
+        let rc = if u >= 3 { reg[xc] } else { ra }
+        let fixed_a = s.code[xa] & 255 == H_FULL.to_u64()
+        let e = ((imm & 7) & 4) << 9 | ((imm & 3) << 20) | ((imm >> 3) << 16)
+        let adds = op == H_MLA || op == H_MLS || op == H_MLAE || op == H_MLSE || op == H_SHRADD
+        let d: u32 = 0
+        if adds {
+            // The first operand is overwritten: use it in place if it dies here.
+            if last[xa] == i.to_u32() && !fixed_a && (u < 2 || xb != xa) && (u < 3 || xc != xa) {
+                d = ra
+                reg[xa] = NONE
+            } else {
+                d = a.take()
+                a.mov(d, ra)
+            }
+        }
+        for j in 0..u {
+            let x = (w >> (8 + 8 * j)) & 255
+            if last[x] == i.to_u32() && s.code[x] & 255 != H_FULL.to_u64() && reg[x] != NONE {
+                a.give(reg[x])
+                reg[x] = NONE
+            }
+        }
+        if !adds { d = a.take() }
+        match op {
+            H_ADD => a.rrr(HD, d, ra, rb)
+            H_SUB => a.rrr(HD_SUB, d, ra, rb)
+            H_MUL => a.rrr(HD_MUL, d, ra, rb)
+            H_MLA => a.rrr(HD_MLA, d, rb, rc)
+            H_MLS => a.rrr(HD_MLS, d, rb, rc)
+            H_MULE => a.rr(HD_MULE | e, d, ra)
+            H_MLAE => a.rr(HD_MLAE | e, d, rb)
+            H_MLSE => a.rr(HD_MLSE | e, d, rb)
+            H_HIGH => a.rrr(HD_HIGH, d, ra, rb)
+            H_HIGHE => a.rr(HD_HIGHE | e, d, ra)
+            H_SHL => a.rr(0x4f00_5400 | ((16 + imm) << 16), d, ra)
+            H_SHRADD => a.rr(0x4f00_3400 | ((32 - imm) << 16), d, rb)
+            H_SIGN => a.rr(0x4f11_0400, d, ra)
+            H_AND => a.rrr(V_AND, d, ra, rb)
+            H_OR => a.rrr(V_ORR, d, ra, rb)
+            _ => a.rrr(V_EOR, d, ra, rb)
+        }
+        reg[i] = d
+        if last[i] == i.to_u32() { a.give(d) }
+        if a.failed { return false }
+    }
+    for j in 0..s.outs.len() { a.rrr(STR_Q_X, reg[s.outs[j].to_u64()], pointer(results + j.to_u32()), 5) }
+    // add x5, x5, #16; cmp x5, x4; b.lo
+    a.put(0x9100_40a5)
+    a.put(0xeb04_00bf)
+    a.branch_to(B_LO, top)
+    a.finish()
+    true
+}
+/// Words of the stream for the constants of a shape.
+priv fn narrow_constants(s: Shape, consts: [i16], mut out: Vec<u32>) {
+    let elems = s.elems.to_u64()
+    let padded = (elems + 7) / 8 * 8
+    let i: u64 = 0
+    while i < padded {
+        let lo = if i < elems { consts[i].to_u16().to_u32() } else { 0 }
+        let hi = if i + 1 < elems { consts[i + 1].to_u16().to_u32() } else { 0 }
+        out.push(lo | (hi << 16))
+        i += 2
+    }
+    i = 0
+    while i < s.fulls.to_u64() {
+        let hi = if i + 1 < s.fulls.to_u64() { consts[elems + i + 1].to_u16().to_u32() } else { 0 }
+        out.push(consts[elems + i].to_u16().to_u32() | (hi << 16))
+        i += 2
+    }
+}

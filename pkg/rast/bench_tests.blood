@@ -1,0 +1,152 @@
+namespace rast
+
+/// An "S"-like outline with a hole, about as complex as a letter: 14 curves and 6 lines.
+fn letter(x: f64, y: f64, k: f64) -> geo.Path {
+    let p = geo.Path.new()
+    let q: [f64; 26] = [0.0, 5.0, 0.0, 2.0, 2.0, 0.0, 5.0, 0.0, 8.0, 0.0, 10.0, 2.0, 10.0, 5.0, 10.0, 8.0, 8.0, 10.0, 5.0, 10.0, 2.0, 10.0, 0.0, 8.0, 0.0, 5.0]
+    p.move_to(x + q[0] * k, y + q[1] * k)
+    for i in 0..4 {
+        let o = 2 + i * 6
+        p.cubic_to(x + q[o] * k, y + q[o + 1] * k, x + q[o + 2] * k, y + q[o + 3] * k, x + q[o + 4] * k, y + q[o + 5] * k)
+    }
+    p.close()
+    p.move_to(x + 1.5 * k, y + 5.0 * k)
+    p.cubic_to(x + 1.5 * k, y + 7.0 * k, x + 3.0 * k, y + 8.6 * k, x + 5.0 * k, y + 8.6 * k)
+    p.cubic_to(x + 7.0 * k, y + 8.6 * k, x + 8.5 * k, y + 7.0 * k, x + 8.5 * k, y + 5.0 * k)
+    p.cubic_to(x + 8.5 * k, y + 3.0 * k, x + 7.0 * k, y + 1.4 * k, x + 5.0 * k, y + 1.4 * k)
+    p.cubic_to(x + 3.0 * k, y + 1.4 * k, x + 1.5 * k, y + 3.0 * k, x + 1.5 * k, y + 5.0 * k)
+    p.close()
+    p.move_to(x + 9.0 * k, y); p.line_to(x + 10.5 * k, y); p.line_to(x + 10.5 * k, y + 14.0 * k); p.line_to(x + 9.0 * k, y + 14.0 * k); p.close()
+    p
+}
+
+priv const PAGE: geo.IRect = geo.IRect { x0: 0, y0: 0, x1: 1000, y1: 1000 }
+
+/// 1000 letters of 10 pixels, flattening included.
+fn bench_glyphs_flatten_fill(mut b: std.perf.Bencher) -> u64 {
+    let ps: Vec<geo.Path> = []
+    for i in 0..1000 { ps.push(letter((i % 40).to_f64() * 24.3 + 0.37, (i / 40).to_f64() * 38.7 + 0.61, 1.0)) }
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        for p in ps {
+            fill(flatten(p, geo.Mat.identity(), 0.02), .NonZero, PAGE, true, mut s, mut m)
+            sum += m.data[m.data.len() / 2].to_u64()
+        }
+    }
+    sum
+}
+
+fn bench_glyphs_fill(mut b: std.perf.Bencher) -> u64 {
+    let ps: Vec<Edges> = []
+    for i in 0..1000 { ps.push(flatten(letter((i % 40).to_f64() * 24.3 + 0.37, (i / 40).to_f64() * 38.7 + 0.61, 1.0), geo.Mat.identity(), 0.02)) }
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        for p in ps {
+            fill(p, .NonZero, PAGE, true, mut s, mut m)
+            sum += m.data[m.data.len() / 2].to_u64()
+        }
+    }
+    sum
+}
+
+fn page_star() -> Edges {
+    let p = geo.Path.new()
+    for i in 0..7 {
+        let a = i.to_f64() * 2.0 * 3.0 * std.f64.PI / 7.0
+        let (sn, cs) = a.sin_cos()
+        if i == 0 { p.move_to(500.0 + 490.0 * cs, 500.0 + 490.0 * sn) } else { p.line_to(500.0 + 490.0 * cs, 500.0 + 490.0 * sn) }
+    }
+    p.close()
+    flatten(p, geo.Mat.identity(), 0.02)
+}
+
+fn bench_page_polygon_mask(mut b: std.perf.Bencher) -> u64 {
+    let e = page_star()
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        fill(e, .NonZero, PAGE, true, mut s, mut m)
+        sum += m.data[m.data.len() / 2].to_u64()
+    }
+    sum
+}
+
+fn bench_page_polygon_spans(mut b: std.perf.Bencher) -> u64 {
+    let e = page_star()
+    let s = Scratch.new()
+    let m = Spans.new()
+    let sum: u64 = 0
+    while b.step() {
+        fill_spans(e, .NonZero, PAGE, true, mut s, mut m)
+        sum += m.runs.len()
+    }
+    sum
+}
+
+fn dots(n: u64) -> geo.Path {
+    let p = geo.Path.new()
+    let s: u64 = 9
+    for _ in 0..n {
+        let x = rnd(mut s) * 990.0 + 2.0
+        let y = rnd(mut s) * 990.0 + 2.0
+        let r = 0.3
+        let k = r * 0.5522847
+        p.move_to(x + r, y)
+        p.cubic_to(x + r, y + k, x + k, y + r, x, y + r)
+        p.cubic_to(x - k, y + r, x - r, y + k, x - r, y)
+        p.cubic_to(x - r, y - k, x - k, y - r, x, y - r)
+        p.cubic_to(x + k, y - r, x + r, y - k, x + r, y)
+        p.close()
+    }
+    p
+}
+
+fn bench_million_dots_flatten(mut b: std.perf.Bencher) -> u64 {
+    let p = dots(1_000_000)
+    let sum: u64 = 0
+    while b.step() { sum += flatten(p, geo.Mat.identity(), 0.02).lines.len() }
+    sum
+}
+
+fn bench_million_dots_fill(mut b: std.perf.Bencher) -> u64 {
+    let e = flatten(dots(1_000_000), geo.Mat.identity(), 0.02)
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        fill(e, .NonZero, PAGE, true, mut s, mut m)
+        sum += m.data[m.data.len() / 2].to_u64()
+    }
+    sum
+}
+
+/// 333,334 triangles 0.004 pixels wide that cross a disc, as thin as the arena's.
+fn needles(n: u64) -> geo.Path {
+    let p = geo.Path.new()
+    for i in 0..n {
+        let t = (i.to_f64() + 0.5) * 2.0 * std.f64.PI / n.to_f64()
+        let (s0, c0) = t.sin_cos()
+        let (s1, c1) = (t * 7.0).sin_cos()
+        let ax = 500.0 + 480.0 * c0
+        let ay = 500.0 + 480.0 * s0
+        let bx = 500.0 + 480.0 * c1
+        let by = 500.0 + 480.0 * s1
+        let d = std.f64.max(((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt(), 1.0e-9)
+        let nx = (ay - by) / d * 0.0020833
+        let ny = (bx - ax) / d * 0.0020833
+        p.move_to(ax - nx, ay - ny); p.line_to(bx, by); p.line_to(ax + nx, ay + ny); p.close()
+    }
+    p
+}
+
+fn bench_needles_flatten(mut b: std.perf.Bencher) -> u64 {
+    let p = needles(333_334)
+    let sum: u64 = 0
+    while b.step() { sum += flatten(p, geo.Mat.identity(), 0.02).lines.len() }
+    sum
+}

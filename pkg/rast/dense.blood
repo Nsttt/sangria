@@ -1,0 +1,483 @@
+/// Tiles where hundreds of edges cross every pixel.
+///
+/// Solving such pixels one at a time would list millions of pieces. Instead every row is cut by 4 to 32
+/// lines (more when the first four disagree), each with 512 points per pixel: an edge adds its winding step at the point where it crosses, and a
+/// running sum tells which points are inside, whatever overlaps there. The cost is one addition per edge
+/// and line, however tangled the path is.
+///
+/// Tiles are 16 x 16 pixels of the device grid and are judged by how many edges cross them and for how long, so the same
+/// pixels are treated the same way whatever the band. The other tiles of the row still get exact areas:
+/// the lines give the winding number of their left border.
+namespace rast
+
+/// A row of tiles is only examined when this many edges may cross it.
+const CROWD: u64 = 2048
+/// A tile is dense from this many meetings of an edge and a pixel: 96 edges in every pixel.
+const DENSE: u32 = 24576
+const POINTS: u64 = 512
+/// Disagreement between lines, in points per pixel, below which four are enough.
+const CALM: f32 = 15.0
+
+struct Dense {
+    // Edges of the tile row that head down and up: x0, y0, slope, y1.
+    down: Vec<f32> = []
+    up: Vec<f32> = []
+    // The ones that cross the whole tile row inside the view: where, in points, and how much they move per row.
+    down_all: Vec<f32> = []
+    up_all: Vec<f32> = []
+    // How crowded each column of tiles is.
+    count: Vec<u32> = []
+    // Winding steps, 4 lines side by side.
+    grid: Vec<i16> = []
+    // Points inside, per pixel.
+    hits: Vec<u32> = []
+    // Finished bytes of the tile row.
+    out: Vec<u8> = []
+    // Edges and border windings of a stretch of sparse tiles.
+    lines: Vec<f32> = []
+    keys: Vec<u32> = []
+    base: Vec<i32> = []
+}
+
+/// Paints the rows of `sh` when they cross dense tiles, or answers false without touching anything.
+@overflow(wrap)
+fn paint_dense(
+    e: Edges, sh: Sheet, st: Style, mut s: Scratch, mut runs: Vec<Run>, mut rows: Vec<u32>, mut data: Vec<u8>, at: u64,
+) -> bool {
+    let ty = sh.y0 & -TILE
+    let by = ty + TILE
+    let crowd: u64 = 0
+    for b in e.bins {
+        if b.y1 > ty && b.y0 < by { crowd += (b.to - b.from).to_u64() }
+    }
+    if crowd < CROWD { return false }
+    let d = std.mem.replace(mut s.dense, Dense {})
+    let done = d.paint(e, sh, st, mut s, mut runs, mut rows, mut data, at)
+    s.dense = d
+    done
+}
+
+@overflow(wrap)
+priv fn Dense.paint(
+    mut d: Dense, e: Edges, sh: Sheet, st: Style, mut s: Scratch, mut runs: Vec<Run>, mut rows: Vec<u32>, mut data: Vec<u8>, at: u64,
+) -> bool {
+    let lines: [f32] = e.lines
+    let ty = sh.y0 & -TILE
+    let tx = sh.x0 >> 4
+    let cols = (((sh.x0 + sh.w.to_i32() - 1) >> 4) - tx + 1).to_u64()
+    d.count.clear()
+    for _ in 0..cols { d.count.push(0) }
+    d.down.clear()
+    d.up.clear()
+    d.down_all.clear()
+    d.up_all.clear()
+    for b in e.bins {
+        if b.y1 > ty && b.y0 < ty + TILE { d.collect(lines, b.from.to_u64(), b.to.to_u64(), ty, tx, cols, sh) }
+    }
+    let crowded: u64 = 0
+    for c in d.count {
+        if c >= DENSE { crowded += 1 }
+    }
+    if crowded == 0 { return false }
+    let n = sh.w * sh.h
+    if d.out.len() < n { d.out = Vec.filled(n, 0u8) }
+    d.base.clear()
+    grow(mut d.hits, sh.w, 0u32)
+    grow(mut d.grid, (sh.w * POINTS + 8) * 4, 0i16)
+    for r in 0..sh.h {
+        let row = (sh.y0 + r.to_i32()).to_f32()
+        // Four lines first. How much they disagree tells how many the row needs.
+        let spread = d.lines4(row, ty, sh, tx, st.rule, true, 0.125)
+        let noise = spread.to_f32() / (crowded * TILE.to_u64()).to_f32()
+        let passes: u64 = if noise < CALM { 1 } else if noise < CALM * 2.0 { 2 } else if noise < CALM * 5.0 { 4 } else { 8 }
+        if passes > 1 {
+            std.slice.fill(mut d.hits.slice_mut(0, sh.w), 0u32)
+            let gap = 0.25 / passes.to_f32()
+            for p in 0..passes {
+                let _ = d.lines4(row, ty, sh, tx, st.rule, false, (p.to_f32() + 0.5) * gap)
+            }
+        }
+        let scale = 1.0 / (POINTS * 4 * passes).to_f32()
+        for i in 0..sh.w {
+            d.out[r * sh.w + i] = to_byte(d.hits[i].to_f32() * scale, st)
+            d.hits[i] = 0
+        }
+    }
+    // Stretches of sparse tiles, exactly.
+    let c: u64 = 0
+    let nth: u64 = 0
+    while c < cols {
+        if d.count[c] >= DENSE {
+            c += 1
+            continue
+        }
+        let f = c
+        while f < cols && d.count[f] < DENSE { f += 1 }
+        d.stretch(e, Sheet { line: 0.125, ..sh }, st, c, f, nth, mut s)
+        nth += 1
+        c = f
+    }
+    for r in 0..sh.h {
+        let src = d.out.view_of()[r * sh.w..(r + 1) * sh.w]
+        if st.spans {
+            emit_bytes(src, sh.x0, mut runs, mut data)
+            rows.push(runs.len().to_u32())
+        } else {
+            let _ = std.slice.copy_bytes(mut data.slice_mut(at + r * sh.w, at + (r + 1) * sh.w), src)
+        }
+    }
+    true
+}
+
+/// Runs 4 lines through a row, a quarter apart from `depth`, and adds the points inside to `hits`. Answers
+/// how much the lines disagree, in points, over all the dense pixels.
+@overflow(wrap)
+priv fn Dense.lines4(mut d: Dense, row: f32, ty: i32, sh: Sheet, tx: i32, rule: Rule, note: bool, depth: f32) -> u64 {
+    let g = d.grid.slice_mut(0, (sh.w * POINTS + 8) * 4)
+    let first = row + depth
+    let left = sh.x0.to_f32()
+    cross_all(d.down_all, 1, first - ty.to_f32(), mut g)
+    cross_all(d.up_all, -1, first - ty.to_f32(), mut g)
+    cross(d.down, 1, row, first, left, sh.w, mut g)
+    cross(d.up, -1, row, first, left, sh.w, mut g)
+    measure(mut g, d.count, sh, tx, rule, note, mut d.hits, mut d.base)
+}
+
+/// Lists the edges that cross the tile row at `ty` and counts them in every column they touch there.
+@overflow(wrap)
+priv fn Dense.collect(mut d: Dense, lines: [f32], from: u64, to: u64, ty: i32, tx: i32, cols: u64, sh: Sheet) {
+    let top = ty.to_f32()
+    let bot = top + 16.0
+    let left = (tx * 16).to_f32()
+    let count = d.count.slice_mut(0, cols)
+    let i = from
+    while i < to {
+        let v = std.simd.f32x4.load_slice(lines, i * 4)
+        i += 1
+        let down = v.lane(1) < v.lane(3)
+        let (x0, y0, x1, y1) = if down { (v.lane(0), v.lane(1), v.lane(2), v.lane(3)) } else { (v.lane(2), v.lane(3), v.lane(0), v.lane(1)) }
+        if !(y1 > top) || !(y0 < bot) || y0 == y1 { continue }
+        let slope = (x1 - x0) / (y1 - y0)
+        let xa = if y0 >= top { x0 } else { x0 + (top - y0) * slope }
+        let xb = if y1 <= bot { x1 } else { x0 + (bot - y0) * slope }
+        let a = (if xa < xb { xa } else { xb }) - left
+        let b = (if xa < xb { xb } else { xa }) - left
+        if y0 <= top && y1 >= bot && within(xa, xb, sh.x0, sh.w) {
+            let (u, m) = across(x0, y0, slope, top, sh.x0.to_f32())
+            if down {
+                d.down_all.push(u); d.down_all.push(m)
+            } else {
+                d.up_all.push(u); d.up_all.push(m)
+            }
+        } else if down {
+            d.down.push(x0); d.down.push(y0); d.down.push(slope); d.down.push(y1)
+        } else {
+            d.up.push(x0); d.up.push(y0); d.up.push(slope); d.up.push(y1)
+        }
+        if b < 0.0 { continue }
+        let k = if a > 0.0 { a.to_i32().to_u64() >> 4 } else { 0u64 }
+        let m = b.to_i32().to_u64() >> 4
+        if m >= cols { m = cols - 1 }
+        // Pixels it meets in each column.
+        let rows = (if y1 < bot { y1 } else { bot }) - (if y0 > top { y0 } else { top })
+        let met = ((rows + b - a) / (m - k + 1).to_i32().to_f32()).to_i32().to_u32() + 1
+        while k <= m {
+            count[k] += met
+            k += 1
+        }
+    }
+}
+
+/// Where an edge that crosses the whole tile row is at its top, in points from `left`, and its slope.
+@inline(always)
+priv fn across(x0: f32, y0: f32, slope: f32, top: f32, left: f32) -> (f32, f32) {
+    ((x0 - left + (top - y0) * slope) * 512.0, slope * 512.0)
+}
+
+/// Does the edge stay in the view for the whole tile row? The margin keeps every rounded crossing on the grid.
+@inline(always)
+priv fn within(xa: f32, xb: f32, x0: i32, w: u64) -> bool {
+    let lo = x0.to_f32() + 0.01
+    let hi = (x0 + w.to_i32()).to_f32() - 0.01
+    xa > lo && xb > lo && xa < hi && xb < hi
+}
+
+/// `cross` for the edges that need no tests; `depth` is the first line's distance to the top of the tiles.
+@overflow(wrap)
+priv fn cross_all(list: [f32], w: i16, depth: f32, mut g: [i16]) {
+    let ys = std.simd.f32x4.from_array([depth, depth + 0.25, depth + 0.5, depth + 0.75])
+    let shift = std.simd.f32x4.from_array([1.0, 1.25, 1.5, 1.75])
+    let n = list.len & ~1
+    let i: u64 = 0
+    while i < n {
+        let u = std.simd.f32x4.splat(list[i]) + ys * std.simd.f32x4.splat(list[i + 1]) + shift
+        i += 2
+        g[u.lane(0).to_i32().to_u64() * 4] += w
+        g[u.lane(1).to_i32().to_u64() * 4 + 1] += w
+        g[u.lane(2).to_i32().to_u64() * 4 + 2] += w
+        g[u.lane(3).to_i32().to_u64() * 4 + 3] += w
+    }
+}
+
+/// Adds the winding step `w` of every edge at the first point past each crossing with 4 lines of `row`, a quarter of it
+/// apart from `first`.
+@overflow(wrap)
+priv fn cross(list: [f32], w: i16, row: f32, first: f32, left: f32, width: u64, mut g: [i16]) {
+    let ys = std.simd.f32x4.from_array([first, first + 0.25, first + 0.5, first + 0.75])
+    // Each line's points are a quarter of a step apart; the first line's fall on the pixel borders.
+    let shift = std.simd.f32x4.from_array([1.0, 1.25, 1.5, 1.75])
+    let scale = std.simd.f32x4.splat(512.0)
+    let lefts = std.simd.f32x4.splat(left)
+    let zero = std.simd.f32x4.splat(0.0)
+    let most = std.simd.f32x4.splat((width * POINTS).to_f32())
+    let end = row + 1.0
+    let n = list.len / 4
+    let i: u64 = 0
+    while i < n {
+        let v = std.simd.f32x4.load_slice(list, i * 4)
+        i += 1
+        let y0 = v.lane(1)
+        let y1 = v.lane(3)
+        if y1 <= row || y0 >= end { continue }
+        let x = std.simd.f32x4.splat(v.lane(0)) + (ys - std.simd.f32x4.splat(y0)) * std.simd.f32x4.splat(v.lane(2))
+        let u = (x - lefts) * scale + shift
+        let t = std.simd.f32x4.min(std.simd.f32x4.max(u, zero), most).to_i32()
+        if y0 <= first && y1 > first + 0.75 {
+            g[t.lane(0).to_u64() * 4] += w
+            g[t.lane(1).to_u64() * 4 + 1] += w
+            g[t.lane(2).to_u64() * 4 + 2] += w
+            g[t.lane(3).to_u64() * 4 + 3] += w
+        } else {
+            for k in 0..4 {
+                if y0 <= ys.lane(k) && ys.lane(k) < y1 { g[t.lane(k).to_u64() * 4 + k] += w }
+            }
+        }
+    }
+}
+
+/// Counts the points inside for the pixels of dense tiles, clears the steps, and notes the winding number
+/// where each stretch of sparse tiles begins.
+@overflow(wrap)
+priv fn measure(mut g: [i16], count: [u32], sh: Sheet, tx: i32, rule: Rule, note: bool, mut hits: [u32], mut base: Vec<i32>) -> u64 {
+    let w: [i32; 4] = [0, 0, 0, 0]
+    let sparse = false
+    let spread: u64 = 0
+    for i in 0..sh.w {
+        let col = (((sh.x0 + i.to_i32()) >> 4) - tx).to_u64()
+        let o = i * POINTS * 4
+        let was = sparse
+        sparse = count[col] < DENSE
+        if note && sparse && !was { base.push(w[0] + g[o].to_i32()) }
+        let (n, apart) = measure_pixel(mut g[o..o + POINTS * 4], rule, mut w)
+        hits[i] += n
+        if !sparse { spread += apart.to_u64() }
+    }
+    let size = g.len
+    std.slice.fill(mut g[sh.w * POINTS * 4..size], 0i16)
+    spread
+}
+
+const V: u64 = 8
+const QUARTER: u64 = 512
+
+@inline(always) priv fn high_twice(v: simd<i16, 8>) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([v.lane(4), v.lane(5), v.lane(6), v.lane(7), v.lane(4), v.lane(5), v.lane(6), v.lane(7)])
+}
+@inline(always) priv fn high_from_low(v: simd<i16, 8>) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([0, 0, 0, 0, v.lane(0), v.lane(1), v.lane(2), v.lane(3)])
+}
+@inline(always) priv fn both(v: simd<i16, 8>) -> simd<i16, 8> {
+    let (a, b, c, d) = (v.lane(0) + v.lane(4), v.lane(1) + v.lane(5), v.lane(2) + v.lane(6), v.lane(3) + v.lane(7))
+    std.simd.i16x8.from_array([a, b, c, d, a, b, c, d])
+}
+
+/// One pixel: `g` holds the steps of its 512 points in 4 lines, side by side, and `w` the winding numbers
+/// before it, which it moves past the pixel. A vector is two points of every line. The pixel is walked in
+/// four parts at once, whose starting values come from a first pass that only adds.
+///
+/// 16 bits are enough inside a pixel (fewer than 32768 edges cross it); numbers further from zero than that
+/// cannot come back to it.
+@overflow(wrap)
+priv fn measure_pixel(mut g: [i16], rule: Rule, mut w: [i32; 4]) -> (u32, u32) requires g.len == 2048 {
+    let zero = std.simd.i16x8.splat(0)
+    let one = std.simd.i16x8.splat(1)
+    let (q0, q1, q2, q3) = (zero, zero, zero, zero)
+    let some = zero
+    let i: u64 = 0
+    while i < QUARTER {
+        let a = std.simd.i16x8.load_slice(g, i)
+        let b = std.simd.i16x8.load_slice(g, QUARTER + i)
+        let c = std.simd.i16x8.load_slice(g, QUARTER * 2 + i)
+        let d = std.simd.i16x8.load_slice(g, QUARTER * 3 + i)
+        q0 = q0 + a
+        q1 = q1 + b
+        q2 = q2 + c
+        q3 = q3 + d
+        some = some | a | b | c | d
+        i += V
+    }
+    if !(some != zero).any() {
+        let n: u32 = 0
+        for k in w {
+            if inside(k, rule) { n += 512 }
+        }
+        return (n, 0)
+    }
+    let start = std.simd.i16x8.from_array([
+        w[0].to_i16(), w[1].to_i16(), w[2].to_i16(), w[3].to_i16(), w[0].to_i16(), w[1].to_i16(), w[2].to_i16(), w[3].to_i16(),
+    ])
+    let a = start
+    let b = a + both(q0)
+    let c = b + both(q1)
+    let d = c + both(q2)
+    let last = d + both(q3) - start
+    let n = zero
+    i = 0
+    let parity = rule == .EvenOdd
+    while i < QUARTER {
+        let p = std.simd.i16x8.load_slice(g, i)
+        let q = std.simd.i16x8.load_slice(g, QUARTER + i)
+        let r = std.simd.i16x8.load_slice(g, QUARTER * 2 + i)
+        let s = std.simd.i16x8.load_slice(g, QUARTER * 3 + i)
+        p = a + p + high_from_low(p)
+        q = b + q + high_from_low(q)
+        r = c + r + high_from_low(r)
+        s = d + s + high_from_low(s)
+        a = high_twice(p)
+        b = high_twice(q)
+        c = high_twice(r)
+        d = high_twice(s)
+        if parity {
+            n = n + (p & one) + (q & one) + (r & one) + (s & one)
+        } else {
+            n = n + std.simd.i16x8.select(p != zero, one, zero) + std.simd.i16x8.select(q != zero, one, zero)
+            n = n + std.simd.i16x8.select(r != zero, one, zero) + std.simd.i16x8.select(s != zero, one, zero)
+        }
+        i += V
+    }
+    std.slice.fill(mut g, 0i16)
+    let total: u32 = 0
+    let (low, high): (u32, u32) = (512, 0)
+    for k in 0..4 {
+        let far = w[k] > 32767 || w[k] < -32767
+        w[k] += last.lane(k).to_i32()
+        let h: u32 = if far && !parity { 512 } else { (n.lane(k) + n.lane(k + 4)).to_u32() }
+        total += h
+        if h < low { low = h }
+        if h > high { high = h }
+    }
+    (total, high - low)
+}
+
+/// Exact areas for tile columns `c..f`, whose left border's winding number is known in every row.
+@overflow(wrap)
+priv fn Dense.stretch(mut d: Dense, e: Edges, sh: Sheet, st: Style, c: u64, f: u64, nth: u64, mut s: Scratch) {
+    let tx = sh.x0 >> 4
+    let x0 = if c == 0 { sh.x0 } else { (tx + c.to_i32()) << 4 }
+    let right = sh.x0 + sh.w.to_i32()
+    let x1 = clamp_i32((tx + f.to_i32()) << 4, x0, right)
+    let w = (x1 - x0).to_u64()
+    let sub = Sheet { x0, y0: sh.y0, w, h: sh.h, stride: w + 2, words: if w <= 32 { 0 } else { ((w + 1) >> 9) + 1 }, seam: true, line: sh.line }
+    d.lines.clear()
+    d.keys.clear()
+    let src: [f32] = e.lines
+    let known = e.keys.len() == src.len / 4
+    let bot = sh.y0 + sh.h.to_i32()
+    for b in e.bins {
+        if b.y1 <= sh.y0 || b.y0 >= bot { continue }
+        for i in b.from.to_u64()..b.to.to_u64() {
+            if touches(src, i, sh.y0.to_f32(), bot.to_f32(), x0.to_f32(), x1.to_f32()) {
+                for k in 0..4 { d.lines.push(src[i * 4 + k]) }
+                d.keys.push(if known { e.keys[i] } else { i.to_u32() })
+            }
+        }
+    }
+    let per = stretches(d.count)
+    let base: Vec<f32> = []
+    for r in 0..sh.h { base.push(d.base[r * per + nth].to_f32()) }
+    d.settle(sub, sh, mut base)
+    solve_sheet(d.lines, d.keys, [], sub, st.rule, true, base, mut s)
+    let out = d.out.slice_mut(0, sh.w * sh.h)
+    write_sheet(sub, st, mut s, mut out, (x0 - sh.x0).to_u64(), sh.w)
+}
+
+/// The grid rounds crossings a little differently from the exact sums. An edge that both see on different
+/// sides of the border is moved to the side the sums will take.
+@overflow(wrap)
+priv fn Dense.settle(d: Dense, sub: Sheet, all: Sheet, mut base: [f32]) {
+    let left = all.x0
+    let ty = sub.y0 & -TILE
+    let top = ty.to_f32()
+    let border = sub.x0.to_f32()
+    let first = (sub.x0 - left).to_u64() * POINTS
+    let l: [f32] = d.lines
+    for i in 0..l.len / 4 {
+        let down = l[i * 4 + 1] < l[i * 4 + 3]
+        let (x0, y0, x1, y1) = if down { (l[i * 4], l[i * 4 + 1], l[i * 4 + 2], l[i * 4 + 3]) } else { (l[i * 4 + 2], l[i * 4 + 3], l[i * 4], l[i * 4 + 1]) }
+        if y0 > top || y1 < top + 16.0 { continue }
+        let slope = (x1 - x0) / (y1 - y0)
+        let xa = if y0 >= top { x0 } else { x0 + (top - y0) * slope }
+        let xb = if y1 <= top + 16.0 { x1 } else { x0 + (top + 16.0 - y0) * slope }
+        if !within(xa, xb, left, all.w) { continue }
+        let (u, m) = across(x0, y0, slope, top, left.to_f32())
+        for r in 0..base.len {
+            let y = (sub.y0 + r.to_i32()).to_f32() + sub.line
+            let grid = (u + (y - top) * m + 1.0).to_i32().to_u64() <= first
+            let sums = x0 + (y - y0) * slope < border
+            if grid != sums { base[r] += if grid == down { -1.0 } else { 1.0 } }
+        }
+    }
+}
+
+priv fn stretches(count: [u32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..count.len {
+        if count[i] < DENSE && (i == 0 || count[i - 1] >= DENSE) { n += 1 }
+    }
+    n
+}
+
+/// Does edge `i` cross the rectangle, or come close enough to matter?
+@inline
+priv fn touches(lines: [f32], i: u64, top: f32, bot: f32, left: f32, right: f32) -> bool {
+    let v = std.simd.f32x4.load_slice(lines, i * 4)
+    let down = v.lane(1) < v.lane(3)
+    let (x0, y0, x1, y1) = if down { (v.lane(0), v.lane(1), v.lane(2), v.lane(3)) } else { (v.lane(2), v.lane(3), v.lane(0), v.lane(1)) }
+    if y1 < top || y0 > bot { return false }
+    let slope = if y1 > y0 { (x1 - x0) / (y1 - y0) } else { 0.0 }
+    let xa = if y0 >= top { x0 } else { x0 + (top - y0) * slope }
+    let xb = if y1 <= bot { x1 } else { x0 + (bot - y0) * slope }
+    let a = if xa < xb { xa } else { xb }
+    let b = if xa < xb { xb } else { xa }
+    b >= left - 0.01 && a <= right + 0.01
+}
+
+/// Bytes to runs: 8 or more equal pixels, empty or solid, are worth a run of their own.
+@overflow(wrap)
+priv fn emit_bytes(src: [u8], x0: i32, mut runs: Vec<Run>, mut data: Vec<u8>) {
+    let n = src.len
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < n {
+        let c = src[i]
+        let j = i + 1
+        if c == 0 || c == 255 {
+            while j < n && src[j] == c { j += 1 }
+            if j - i >= 8 || (c == 0 && (i == from || j == n)) {
+                put_mixed(src, from, i, x0, mut runs, mut data)
+                if c == 255 { runs.push(Run { x: x0 + i.to_i32(), n: (j - i).to_u32(), at: 0, kind: .Solid, alpha: 255 }) }
+                from = j
+            }
+        }
+        i = j
+    }
+    put_mixed(src, from, n, x0, mut runs, mut data)
+}
+
+@overflow(wrap)
+priv fn put_mixed(src: [u8], a: u64, b: u64, x0: i32, mut runs: Vec<Run>, mut data: Vec<u8>) {
+    if b <= a { return }
+    let at = data.len()
+    data.push_bytes(src[a..b])
+    runs.push(Run { x: x0 + a.to_i32(), n: (b - a).to_u32(), at: at.to_u32(), kind: .Mixed, alpha: 0 })
+}

@@ -1,0 +1,162 @@
+/// Just enough of ICC.1 to spot Lab and gray profiles and to convert matrix/TRC profiles that are not close to sRGB.
+namespace color
+
+/// How the samples of an ICCBased space become sRGB.
+priv enum IccModel {
+    /// Treat them as the device space with the same number of components.
+    Device
+    /// Lab samples (L* 0..100, a* and b* -128..127) relative to D50.
+    Lab
+    Matrix(IccMatrix)
+    /// `curve` gives relative luminance.
+    Gray { curve: Vec<f32> }
+}
+/// `r`, `g` and `b` are the transfer curves on `CURVE` + 1 points; `m` takes linear values to linear sRGB, row by row.
+priv struct IccMatrix { r: Vec<f32>, g: Vec<f32>, b: Vec<f32>, m: [f64; 9] }
+
+const CURVE: u64 = 1024
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+const SIG_GRAY: u32 = 0x47524159
+const SIG_RGB: u32 = 0x52474220
+const SIG_LAB: u32 = 0x4c616220
+const SIG_XYZ: u32 = 0x58595a20
+
+priv fn be32(d: [u8], at: u64) -> u32 {
+    if at > d.len() || d.len() - at < 4 { return 0 }
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+priv fn be16(d: [u8], at: u64) -> u32 {
+    if at > d.len() || d.len() - at < 2 { return 0 }
+    (d[at].to_u32() << 8) | d[at + 1].to_u32()
+}
+priv fn s15f16(d: [u8], at: u64) -> f64 { be32(d, at).to_i32().to_f64() / 65536.0 }
+
+/// The bytes of a tag, empty when it is missing or out of the file.
+priv fn icc_tag(d: [u8], sig: u32) -> [u8] from { d } {
+    let n = be32(d, 128)
+    if n > 1024 { n = 1024 }
+    for i in 0..n {
+        let at = 132 + i.to_u64() * 12
+        if be32(d, at) == sig {
+            let off = be32(d, at + 4).to_u64()
+            let len = be32(d, at + 8).to_u64()
+            if off >= d.len() { return d[0..0] }
+            return d[off..std.num.min(d.len(), off + len)]
+        }
+    }
+    d[0..0]
+}
+
+/// A curveType or parametricCurveType sampled on `CURVE` + 1 points; `.None` when it is not one of them.
+priv fn icc_curve(t: [u8]) -> Option<Vec<f32>> {
+    let out = Vec.with_capacity<f32>(CURVE + 1)
+    let kind = be32(t, 0)
+    if kind == 0x63757276 {
+        let n = be32(t, 8).to_u64()
+        if n > 1 && (t.len() < 12 || (t.len() - 12) / 2 < n) { return .None }
+        let g = if n == 1 { be16(t, 12).to_f64() / 256.0 } else { 1.0 }
+        for i in 0..CURVE + 1 {
+            let x = i.to_f64() / CURVE.to_f64()
+            if n <= 1 {
+                out.push(std.f64.pow(x, g).to_f32())
+            } else {
+                let p = x * (n - 1).to_f64()
+                let k = std.num.min(p.to_u64(), n - 2)
+                let a = be16(t, 12 + 2 * k).to_f64()
+                let b = be16(t, 14 + 2 * k).to_f64()
+                out.push(((a + (b - a) * (p - k.to_f64())) / 65535.0).to_f32())
+            }
+        }
+        return .Some(out)
+    }
+    if kind != 0x70617261 { return .None }
+    let f = be16(t, 8)
+    let count: u64 = if f == 0 { 1 } else if f == 1 { 3 } else if f == 2 { 4 } else if f == 3 { 5 } else if f == 4 { 7 } else { 0 }
+    if count == 0 || t.len() < 12 + 4 * count { return .None }
+    let g = s15f16(t, 12)
+    let a = if count > 1 { s15f16(t, 16) } else { 1.0 }
+    let b = if count > 1 { s15f16(t, 20) } else { 0.0 }
+    let c = if count > 3 { s15f16(t, 24) } else { 0.0 }
+    let d = if count > 4 { s15f16(t, 28) } else { 0.0 }
+    let e = if count > 5 { s15f16(t, 32) } else { 0.0 }
+    let h = if count > 6 { s15f16(t, 36) } else { 0.0 }
+    for i in 0..CURVE + 1 {
+        let x = i.to_f64() / CURVE.to_f64()
+        let base = std.f64.max(a * x + b, 0.0)
+        let y = if f == 0 { std.f64.pow(x, g) } else if f == 1 {
+            if a * x + b >= 0.0 { std.f64.pow(base, g) } else { 0.0 }
+        } else if f == 2 {
+            if a * x + b >= 0.0 { std.f64.pow(base, g) + c } else { c }
+        } else if x >= d {
+            std.f64.pow(base, g) + e
+        } else {
+            c * x + h
+        }
+        out.push(unit(y).to_f32())
+    }
+    .Some(out)
+}
+priv fn curve_at(c: [f32], x: f64) -> f64 {
+    let p = unit(x) * CURVE.to_f64()
+    let k = std.num.min(p.to_u64(), CURVE - 1)
+    if k + 1 >= c.len() { return x }
+    let a = c[k].to_f64()
+    a + (c[k + 1].to_f64() - a) * (p - k.to_f64())
+}
+
+/// Largest difference (in levels of 255) that is still drawn as plain sRGB or gray.
+const ICC_NEAR: f64 = 5.0
+
+priv fn icc_model(d: [u8], n: u32) -> IccModel {
+    if d.len() < 132 || be32(d, 36) != 0x61637370 { return .Device }
+    let space = be32(d, 16)
+    let pcs = be32(d, 20)
+    if space == SIG_LAB && n == 3 { return .Lab }
+    if space == SIG_GRAY && n == 1 {
+        let .Some(curve) = icc_curve(icc_tag(d, 0x6b545243)) else { return .Device }
+        // With a Lab connection space the curve gives L*, not Y.
+        if pcs == SIG_LAB { for v in mut curve { v = lab_inverse((v.to_f64() * 100.0 + 16.0) / 116.0).to_f32() } }
+        let far = false
+        for i in 0..17 {
+            let x = i.to_f64() / 16.0
+            if std.f64.abs(srgb_encode(curve_at(curve, x)) - x) * 255.0 > ICC_NEAR { far = true }
+        }
+        return if far { .Gray { curve: curve } } else { .Device }
+    }
+    if space != SIG_RGB || n != 3 || pcs != SIG_XYZ { return .Device }
+    // A lookup table (A2B0) wins over the matrix; those profiles stay in device space.
+    if icc_tag(d, 0x41324230).len() > 0 { return .Device }
+    let xs = icc_tag(d, 0x7258595a)
+    let ys = icc_tag(d, 0x6758595a)
+    let zs = icc_tag(d, 0x6258595a)
+    if xs.len() < 20 || ys.len() < 20 || zs.len() < 20 { return .Device }
+    let .Some(r) = icc_curve(icc_tag(d, 0x72545243)) else { return .Device }
+    let .Some(g) = icc_curve(icc_tag(d, 0x67545243)) else { return .Device }
+    let .Some(b) = icc_curve(icc_tag(d, 0x62545243)) else { return .Device }
+    let m: [f64; 9] = [0.0; 9]
+    for i in 0..3 {
+        let t = if i == 0 { xs } else if i == 1 { ys } else { zs }
+        let (lr, lg, lb) = xyz_to_linear(s15f16(t, 8), s15f16(t, 12), s15f16(t, 16), D50)
+        m[i] = lr
+        m[3 + i] = lg
+        m[6 + i] = lb
+    }
+    let model = IccMatrix { r: r, g: g, b: b, m: m }
+    let far = 0.0
+    for i in 0..125u64 {
+        let c: [f64; 3] = [(i % 5).to_f64() / 4.0, (i / 5 % 5).to_f64() / 4.0, (i / 25).to_f64() / 4.0]
+        let o = matrix_rgb(model, c[0], c[1], c[2])
+        for k in 0..3u64 { far = std.f64.max(far, std.f64.abs(o[k].to_f64() - c[k])) }
+    }
+    if far * 255.0 > ICC_NEAR { .Matrix(model) } else { .Device }
+}
+priv fn matrix_rgb(p: IccMatrix, r: f64, g: f64, b: f64) -> [f32; 3] {
+    let x = curve_at(p.r, r)
+    let y = curve_at(p.g, g)
+    let z = curve_at(p.b, b)
+    let m = p.m
+    [
+        srgb_encode(m[0] * x + m[1] * y + m[2] * z).to_f32(), srgb_encode(m[3] * x + m[4] * y + m[5] * z).to_f32(),
+        srgb_encode(m[6] * x + m[7] * y + m[8] * z).to_f32(),
+    ]
+}

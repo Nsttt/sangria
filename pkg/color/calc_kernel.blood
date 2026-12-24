@@ -1,0 +1,407 @@
+/// Fragments as straight code of simple steps, and the interpreters that run them over many lanes at once. The native code
+/// in `calc_jit.blood` runs exactly these steps, so both give the same bits.
+namespace color
+
+const M_IN: u8 = 0
+const M_K: u8 = 1
+const M_ADD: u8 = 2
+const M_SUB: u8 = 3
+const M_MUL: u8 = 4
+const M_DIV: u8 = 5
+/// a b + c in one rounding.
+const M_FMA: u8 = 6
+const M_NEG: u8 = 7
+const M_ABS: u8 = 8
+const M_SQRT: u8 = 9
+const M_FLOOR: u8 = 10
+const M_CEIL: u8 = 11
+const M_TRUNC: u8 = 12
+/// -a where the whole number b is odd.
+const M_FLIP: u8 = 13
+/// Tests give 1.0 or 0.0 (all ones or zeros in native code); the bitwise operators work on both.
+const M_LT: u8 = 14
+const M_EQ: u8 = 15
+const M_NOT: u8 = 16
+const M_AND: u8 = 17
+const M_OR: u8 = 18
+const M_XOR: u8 = 19
+/// a ? b : c
+const M_SEL: u8 = 20
+/// To a 32-bit integer held in the bits of the lane, and back.
+const M_BITS: u8 = 21
+const M_WHOLE: u8 = 22
+// Only interpreted.
+const M_SHIFT: u8 = 23
+const M_ATAN: u8 = 24
+const M_POW: u8 = 25
+const M_LN: u8 = 26
+const M_LOG: u8 = 27
+
+/// One step. `flag` marks boolean results.
+@derive(Copy) pub struct Ins { op: u8, flag: bool, a: u32, b: u32, c: u32, k: f64 }
+/// `outs` are the steps whose results are kept, one per variable after the fragment. `last` is the last step that reads each
+/// result and `slots` its place among `regs` temporaries.
+pub struct Kernel { code: Vec<Ins>, ins: u32, outs: Vec<u32>, last: Vec<u32>, slots: Vec<u32>, regs: u32, native: bool }
+
+pub fn Kernel.push(mut k: Kernel, op: u8, a: u32, b: u32, c: u32) -> u32 {
+    k.code.push(Ins { op: op, flag: op == M_LT || op == M_EQ, a: a, b: b, c: c, k: 0.0 })
+    if op >= M_SHIFT { k.native = false }
+    (k.code.len() - 1).to_u32()
+}
+pub fn Kernel.constant(mut k: Kernel, v: f64) -> u32 {
+    for i in 0..k.code.len() { if k.code[i].op == M_K && !k.code[i].flag && k.code[i].k.to_bits() == v.to_bits() { return i.to_u32() } }
+    k.code.push(Ins { op: M_K, flag: false, a: 0, b: 0, c: 0, k: v })
+    (k.code.len() - 1).to_u32()
+}
+
+/// Lowers a fragment from its canonical text.
+pub fn Kernel.lower(code: [u64], nodes: u64, ins: u32, outs: Vec<u32>) -> Kernel {
+    let k = Kernel { code: [], ins: ins, outs: [], last: [], slots: [], regs: 0, native: true }
+    let at: Vec<u32> = []
+    for i in 0..nodes {
+        let w = code[2 * i]
+        let x = code[2 * i + 1]
+        let op = (w & 63).to_u8()
+        let flag = ((w >> 6) & 3) == BOOL.to_u64()
+        let ra = ((w >> 8) & 0xfff_ffff)
+        let rb = (w >> 36) & 0xfff_ffff
+        if op == G_IN {
+            k.code.push(Ins { op: M_IN, flag: flag, a: ra.to_u32(), b: 0, c: 0, k: 0.0 })
+            at.push((k.code.len() - 1).to_u32())
+            continue
+        }
+        if op == G_K {
+            k.code.push(Ins { op: M_K, flag: flag, a: 0, b: 0, c: 0, k: std.f64.from_bits(x) })
+            at.push((k.code.len() - 1).to_u32())
+            continue
+        }
+        let a = at[ra]
+        let b = at[rb]
+        let known = if code[2 * rb] & 63 == G_K.to_u64() { std.f64.from_bits(code[2 * rb + 1]) } else { 0.0 }
+        at.push(match op {
+            G_ADD => k.push(M_ADD, a, b, 0)
+            G_SUB => k.push(M_SUB, a, b, 0)
+            G_MUL => k.push(M_MUL, a, b, 0)
+            G_DIV => {
+                let z = k.constant(0.0)
+                let d = if known != 0.0 { b } else { k.push(M_ADD, b, z, 0) }
+                k.push(M_DIV, a, d, 0)
+            }
+            G_NEG => k.push(M_NEG, a, 0, 0)
+            G_ABS => k.push(M_ABS, a, 0, 0)
+            G_SQRT => k.push(M_SQRT, a, 0, 0)
+            G_FLOOR => k.push(M_FLOOR, a, 0, 0)
+            G_CEIL => k.push(M_CEIL, a, 0, 0)
+            G_TRUNC => k.push(M_TRUNC, a, 0, 0)
+            G_ROUND => {
+                let f = k.push(M_FLOOR, a, 0, 0)
+                let d = k.push(M_SUB, a, f, 0)
+                let h = k.constant(0.5)
+                let t = k.push(M_LT, d, h, 0)
+                let one = k.constant(1.0)
+                let u = k.push(M_ADD, f, one, 0)
+                // A NaN keeps its floor, NaN too.
+                k.push(M_SEL, t, f, u)
+            }
+            G_SIN => k.sine(a)
+            G_IDIV => k.divide(a, b, known, false)
+            G_MOD => k.divide(a, b, known, true)
+            G_IAND | G_IOR | G_IXOR => {
+                let p = k.push(M_BITS, a, 0, 0)
+                let q = k.push(M_BITS, b, 0, 0)
+                let r = k.push(if op == G_IAND { M_AND } else if op == G_IOR { M_OR } else { M_XOR }, p, q, 0)
+                k.push(M_WHOLE, r, 0, 0)
+            }
+            G_SHIFT => k.push(M_SHIFT, a, b, 0)
+            G_ATAN => k.push(M_ATAN, a, b, 0)
+            G_POW => k.push(M_POW, a, b, 0)
+            G_LN => k.push(M_LN, a, 0, 0)
+            G_LOG => k.push(M_LOG, a, 0, 0)
+            G_LT => k.push(M_LT, a, b, 0)
+            G_EQ => k.push(M_EQ, a, b, 0)
+            G_NOT => k.mark(M_NOT, a, 0)
+            G_AND => k.mark(M_AND, a, b)
+            G_OR => k.mark(M_OR, a, b)
+            G_XOR => k.mark(M_XOR, a, b)
+            _ => {
+                let s = k.push(M_SEL, a, b, at[x])
+                k.code[s.to_u64()].flag = flag
+                s
+            }
+        })
+    }
+    for o in outs { k.outs.push(at[o.to_u64()]) }
+    k.live()
+    k
+}
+pub fn Kernel.mark(mut k: Kernel, op: u8, a: u32, b: u32) -> u32 {
+    let i = k.push(op, a, b, 0)
+    k.code[i.to_u64()].flag = true
+    i
+}
+/// The steps of [[sin_deg]].
+pub fn Kernel.sine(mut k: Kernel, x: u32) -> u32 {
+    let inv = k.constant(INV_180)
+    let half = k.constant(0.5)
+    let t = k.push(M_FMA, x, inv, half)
+    let n = k.push(M_FLOOR, t, 0, 0)
+    let turn = k.constant(-180.0)
+    let r = k.push(M_FMA, n, turn, x)
+    let s = k.push(M_MUL, r, r, 0)
+    let p = k.constant(S7)
+    let coef: [f64; 7] = [S6, S5, S4, S3, S2, S1, S0]
+    for i in 0..7u64 {
+        let c = k.constant(coef[i])
+        p = k.push(M_FMA, p, s, c)
+    }
+    let y = k.push(M_MUL, p, r, 0)
+    k.push(M_FLIP, y, n, 0)
+}
+/// The steps of [[idiv]] and [[imod]].
+pub fn Kernel.divide(mut k: Kernel, x: u32, y: u32, known: f64, rest: bool) -> u32 {
+    let n = k.push(M_TRUNC, x, 0, 0)
+    let sure = std.f64.trunc(known) != 0.0
+    let d = if sure { k.constant(std.f64.trunc(known)) } else { k.push(M_TRUNC, y, 0, 0) }
+    let q = k.push(M_DIV, n, d, 0)
+    let t = k.push(M_TRUNC, q, 0, 0)
+    let r = if rest {
+        let m = k.push(M_MUL, t, d, 0)
+        k.push(M_SUB, n, m, 0)
+    } else {
+        t
+    }
+    if sure { return r }
+    let z = k.constant(0.0)
+    let e = k.push(M_EQ, d, z, 0)
+    k.push(M_SEL, e, z, r)
+}
+@inline priv fn uses(op: u8) -> u32 { if op <= M_K { 0 } else if op == M_FMA || op == M_SEL { 3 } else if (op >= M_NEG && op <= M_TRUNC) || op == M_NOT || op == M_BITS || op == M_WHOLE || op >= M_LN { 1 } else { 2 } }
+
+/// Finds the last use of each result and shares temporaries between results that do not live together.
+pub fn Kernel.live(mut k: Kernel) {
+    let n = k.code.len()
+    let end = n.to_u32()
+    k.last.clear()
+    for i in 0..n { k.last.push(i.to_u32()) }
+    for i in 0..n {
+        let c = k.code[i]
+        let u = uses(c.op)
+        if u >= 1 { k.last[c.a.to_u64()] = i.to_u32() }
+        if u >= 2 { k.last[c.b.to_u64()] = i.to_u32() }
+        if u >= 3 { k.last[c.c.to_u64()] = i.to_u32() }
+    }
+    for o in k.outs { k.last[o.to_u64()] = end }
+    // Results that die at each step, as chains.
+    let free: Vec<u32> = []
+    k.slots.clear()
+    k.regs = 0
+    for i in 0..n {
+        k.slots.push(0)
+        let c = k.code[i]
+        // The operands of a step may be its result's place, since a lane is read before it is written.
+        let u = uses(c.op)
+        let ops: [u32; 3] = [c.a, c.b, c.c]
+        for j in 0..u.to_u64() {
+            let seen = false
+            for h in 0..j { if ops[h] == ops[j] { seen = true } }
+            let x = ops[j].to_u64()
+            if !seen && k.last[x] == i.to_u32() && k.code[x].op > M_K { free.push(k.slots[x]) }
+        }
+        if c.op > M_K {
+            if (try free.pop()).ok() is .Some(s) {
+                k.slots[i] = s
+            } else {
+                k.slots[i] = k.regs
+                k.regs += 1
+            }
+            // A result nobody reads frees its place at once.
+            if k.last[i] == i.to_u32() { free.push(k.slots[i]) }
+        }
+    }
+}
+
+/// Lanes the interpreters take at a time, so that the temporaries stay in the nearest cache.
+const STRIP: u64 = 256
+
+/// Runs a kernel on lanes 0..n. `binds` has the offset in `mem` of each input and then of each result; `temp` is where the
+/// temporaries begin. Reads and writes whole strips.
+pub fn Kernel.interpret(k: Kernel, mut mem: [f64], binds: [u32], temp: u64, n: u64) {
+    let from: u64 = 0
+    while from < n {
+        for i in 0..k.code.len() {
+            let c = k.code[i]
+            if c.op <= M_K { continue }
+            let u = uses(c.op)
+            let d = temp + k.slots[i].to_u64() * STRIP
+            let a = k.place(c.a, mut mem, binds, temp, 0, from)
+            let b = if u >= 2 { k.place(c.b, mut mem, binds, temp, 1, from) } else { a }
+            let e = if u >= 3 { k.place(c.c, mut mem, binds, temp, 2, from) } else { a }
+            strip(c.op, mut mem, d, a, b, e)
+        }
+        // Inputs that go straight to another variable are set aside first, in case that variable is an input too.
+        let keep = temp + (k.regs.to_u64() + 3) * STRIP
+        for j in 0..k.outs.len() {
+            if k.code[k.outs[j].to_u64()].op == M_IN { mem.copy_within(keep + j * STRIP, k.place(k.outs[j], mut mem, binds, temp, 0, from), STRIP) }
+        }
+        for j in 0..k.outs.len() {
+            let to = binds[k.ins.to_u64() + j].to_u64() + from
+            if k.code[k.outs[j].to_u64()].op == M_IN { mem.copy_within(to, keep + j * STRIP, STRIP) } else { mem.copy_within(to, k.place(k.outs[j], mut mem, binds, temp, 0, from), STRIP) }
+        }
+        from += STRIP
+    }
+}
+/// Temporaries `interpret` needs, in lanes.
+@inline pub fn Kernel.room(k: Kernel) -> u64 { (k.regs.to_u64() + 3 + k.outs.len()) * STRIP }
+pub fn Kernel.place(k: Kernel, x: u32, mut mem: [f64], binds: [u32], temp: u64, which: u64, from: u64) -> u64 {
+    let c = k.code[x.to_u64()]
+    if c.op == M_IN { return binds[c.a.to_u64()].to_u64() + from }
+    if c.op == M_K {
+        let at = temp + (k.regs.to_u64() + which) * STRIP
+        for i in at..at + STRIP { mem[i] = c.k }
+        return at
+    }
+    temp + k.slots[x.to_u64()].to_u64() * STRIP
+}
+
+@inline(always) priv fn load(mem: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(mem, at) }
+@inline(always) priv fn map2(mut mem: [f64], d: u64, a: u64, b: u64, f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4>) {
+    let i: u64 = 0
+    while i < STRIP {
+        f(load(mem, a + i), load(mem, b + i)).store_slice(mut mem, d + i)
+        i += 4
+    }
+}
+@inline(always) priv fn map_each(mut mem: [f64], d: u64, a: u64, b: u64, f: (f64, f64) -> f64) {
+    for i in 0..STRIP { mem[d + i] = f(mem[a + i], mem[b + i]) }
+}
+@inline priv fn bits2(a: f64, b: f64, f: (u64, u64) -> u64) -> f64 { std.f64.from_bits(f(a.to_bits(), b.to_bits())) }
+/// One step over a strip. Every place is a whole strip inside `mem`.
+@overflow(wrap) priv fn strip(op: u8, mut mem: [f64], d: u64, a: u64, b: u64, e: u64) {
+    let one = std.simd.f64x4.splat(1.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    match op {
+        M_ADD => map2(mut mem, d, a, b, { x, y => x + y })
+        M_SUB => map2(mut mem, d, a, b, { x, y => x - y })
+        M_MUL => map2(mut mem, d, a, b, { x, y => x * y })
+        M_DIV => map2(mut mem, d, a, b, { x, y => x / y })
+        M_FMA => {
+            let i: u64 = 0
+            while i < STRIP {
+                std.simd.f64x4.fma(load(mem, a + i), load(mem, b + i), load(mem, e + i)).store_slice(mut mem, d + i)
+                i += 4
+            }
+        }
+        M_SEL => {
+            let i: u64 = 0
+            while i < STRIP {
+                std.simd.f64x4.select(load(mem, a + i) == zero, load(mem, e + i), load(mem, b + i)).store_slice(mut mem, d + i)
+                i += 4
+            }
+        }
+        M_NEG => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.neg(x) })
+        M_ABS => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.abs(x) })
+        M_SQRT => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.sqrt(x) })
+        M_LT => map2(mut mem, d, a, b, { x, y => std.simd.f64x4.select(x < y, one, zero) })
+        M_EQ => map2(mut mem, d, a, b, { x, y => std.simd.f64x4.select(x == y, one, zero) })
+        M_NOT => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.select(x == zero, one, zero) })
+        M_FLOOR => map_each(mut mem, d, a, b, { x, _ => std.f64.floor(x) })
+        M_CEIL => map_each(mut mem, d, a, b, { x, _ => std.f64.ceil(x) })
+        M_TRUNC => map_each(mut mem, d, a, b, { x, _ => std.f64.trunc(x) })
+        M_FLIP => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() ^ (y.to_i64().to_u64() << 63)) })
+        M_AND => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() & y.to_bits()) })
+        M_OR => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() | y.to_bits()) })
+        M_XOR => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() ^ y.to_bits()) })
+        M_BITS => map_each(mut mem, d, a, b, { x, _ => std.f64.from_bits(x.to_i32().to_i64().to_u64()) })
+        M_WHOLE => map_each(mut mem, d, a, b, { x, _ => x.to_bits().to_i64().to_f64() })
+        M_SHIFT => map_each(mut mem, d, a, b, { x, y => bitshift(x, y) })
+        M_ATAN => map_each(mut mem, d, a, b, { x, y => atan_deg(x, y) })
+        M_POW => map_each(mut mem, d, a, b, { x, y => std.f64.pow(x, y) })
+        M_LN => map_each(mut mem, d, a, b, { x, _ => std.f64.ln(x) })
+        _ => map_each(mut mem, d, a, b, { x, _ => std.f64.log10(x) })
+    }
+}
+
+/// Shares the temporaries of a 16-bit shape.
+pub fn Shape.live(mut s: Shape) {
+    let n = s.code.len()
+    let last: Vec<u32> = []
+    for i in 0..n { last.push(i.to_u32()) }
+    for i in 0..n {
+        let w = s.code[i]
+        let u = lane_uses((w & 255).to_u8())
+        for j in 0..u { last[(w >> (8 + 8 * j)) & 255] = i.to_u32() }
+    }
+    for o in s.outs { last[o.to_u64()] = n.to_u32() }
+    let free: Vec<u32> = []
+    s.slots.clear()
+    s.regs = 0
+    for i in 0..n {
+        let w = s.code[i]
+        let u = lane_uses((w & 255).to_u8())
+        for j in 0..u {
+            let x = (w >> (8 + 8 * j)) & 255
+            let seen = false
+            for h in 0..j { if (w >> (8 + 8 * h)) & 255 == x { seen = true } }
+            if !seen && last[x] == i.to_u32() { free.push(s.slots[x]) }
+        }
+        if (try free.pop()).ok() is .Some(r) { s.slots.push(r) } else {
+            s.slots.push(s.regs)
+            s.regs += 1
+        }
+        if last[i] == i.to_u32() { free.push(s.slots[i]) }
+    }
+}
+@inline priv fn lane_uses(op: u8) -> u64 { if op <= H_FULL { 0 } else if op == H_MLA || op == H_MLS { 3 } else if op == H_MULE || op == H_HIGHE || op == H_SHL || op == H_SIGN { 1 } else { 2 } }
+
+/// Runs a 16-bit shape on lanes 0..n. `lanes` holds the variables; `binds` their offsets, inputs first and then results.
+pub fn Shape.interpret(s: Shape, consts: [i16], mut lanes: [i16], binds: [u32], temp: u64, n: u64) {
+    let from: u64 = 0
+    let elems = s.elems.to_u64()
+    while from < n {
+        for i in 0..s.code.len() {
+            let w = s.code[i]
+            let op = (w & 255).to_u8()
+            let imm = (w >> 32) & 0xffff
+            let d = temp + s.slots[i].to_u64() * STRIP
+            if op == H_IN {
+                lanes.copy_within(d, binds[imm].to_u64() + from, STRIP)
+                continue
+            }
+            if op == H_FULL {
+                for j in d..d + STRIP { lanes[j] = consts[elems + imm] }
+                continue
+            }
+            let a = temp + s.slots[(w >> 8) & 255].to_u64() * STRIP
+            let b = temp + s.slots[(w >> 16) & 255].to_u64() * STRIP
+            let c = temp + s.slots[(w >> 24) & 255].to_u64() * STRIP
+            let k = if op == H_MULE || op == H_MLAE || op == H_MLSE || op == H_HIGHE { consts[imm] } else { imm.to_i16() }
+            narrow_strip(op, mut lanes, d, a, b, c, k)
+        }
+        for j in 0..s.outs.len() { lanes.copy_within(binds[s.ins.to_u64() + j].to_u64() + from, temp + s.slots[s.outs[j].to_u64()].to_u64() * STRIP, STRIP) }
+        from += STRIP
+    }
+}
+@inline priv fn high(a: i16, b: i16) -> i16 { ((2 * a.to_i32() * b.to_i32() + 32768) >> 16).to_i16() }
+@inline(always) priv fn narrow_each(mut v: [i16], d: u64, a: u64, b: u64, c: u64, f: (i16, i16, i16) -> i16) {
+    for i in 0..STRIP { v[d + i] = f(v[a + i], v[b + i], v[c + i]) }
+}
+@overflow(wrap) priv fn narrow_strip(op: u8, mut v: [i16], d: u64, a: u64, b: u64, c: u64, k: i16) {
+    match op {
+        H_ADD => narrow_each(mut v, d, a, b, c, { x, y, _ => x.wrapping_add(y) })
+        H_SUB => narrow_each(mut v, d, a, b, c, { x, y, _ => x.wrapping_sub(y) })
+        H_MUL => narrow_each(mut v, d, a, b, c, { x, y, _ => x.wrapping_mul(y) })
+        H_MLA => narrow_each(mut v, d, a, b, c, { x, y, z => x.wrapping_add(y.wrapping_mul(z)) })
+        H_MLS => narrow_each(mut v, d, a, b, c, { x, y, z => x.wrapping_sub(y.wrapping_mul(z)) })
+        H_MULE => narrow_each(mut v, d, a, b, c, { x, _, _ => x.wrapping_mul(k) })
+        H_MLAE => narrow_each(mut v, d, a, b, c, { x, y, _ => x.wrapping_add(y.wrapping_mul(k)) })
+        H_MLSE => narrow_each(mut v, d, a, b, c, { x, y, _ => x.wrapping_sub(y.wrapping_mul(k)) })
+        H_HIGH => narrow_each(mut v, d, a, b, c, { x, y, _ => high(x, y) })
+        H_HIGHE => narrow_each(mut v, d, a, b, c, { x, _, _ => high(x, k) })
+        H_SHL => narrow_each(mut v, d, a, b, c, { x, _, _ => (x.to_i32() << k.to_i32()).to_i16() })
+        H_SHRADD => narrow_each(mut v, d, a, b, c, { x, y, _ => x.wrapping_add(((y.to_i32() + (1i32 << (k.to_i32() - 1))) >> k.to_i32()).to_i16()) })
+        H_SIGN => narrow_each(mut v, d, a, b, c, { x, _, _ => x >> 15 })
+        H_AND => narrow_each(mut v, d, a, b, c, { x, y, _ => x & y })
+        H_OR => narrow_each(mut v, d, a, b, c, { x, y, _ => x | y })
+        _ => narrow_each(mut v, d, a, b, c, { x, y, _ => x ^ y })
+    }
+}

@@ -1,0 +1,197 @@
+/// Paths to edges: adaptive cubics, and clipping before precision is lost.
+namespace rast
+
+/// Flattens and implicitly closes `p` under `m`. `tol` is in pixels: no point of the outline moves more
+/// than that (0.02 keeps the mean coverage error under 1/255 on curved borders). Coordinates beyond
+/// `REACH` pixels are folded onto that frame; use `flatten_in` when the visible area is known.
+pub fn flatten(p: geo.Path, m: geo.Mat, tol: f64) -> Edges {
+    flatten_in(p, m, tol, geo.IRect { x0: -REACH, y0: -REACH, x1: REACH, y1: REACH })
+}
+
+/// `flatten` for the pixels of `view` only: contours outside it are dropped and the others are clipped
+/// in f64 before going to f32. Inside `view` the result is the same.
+pub fn flatten_in(p: geo.Path, m: geo.Mat, tol: f64, view: geo.IRect) -> Edges {
+    let s = Sink.new(view)
+    if view.is_empty() { return s.finish() }
+    let t = sane_tol(tol)
+    let pts: [f64] = p.pts
+    let np = pts.len
+    let i: u64 = 0
+    let (sx, sy): (f64, f64) = (0.0, 0.0)
+    let (cx, cy): (f64, f64) = (0.0, 0.0)
+    let open = false
+    let stack: Vec<f64> = []
+    let seen = [s.x0, s.y0, s.x1, s.y1]
+    for op in p.ops {
+        if op == geo.LINE && open {
+            if i + 2 > np { break }
+            let (x, y) = m.apply(pts[i], pts[i + 1])
+            i += 2
+            cx = tame(x, cx)
+            cy = tame(y, cy)
+            s.pt(cx, cy)
+        } else if op == geo.MOVE || op == geo.LINE {
+            if i + 2 > np { break }
+            s.end()
+            let (x, y) = m.apply(pts[i], pts[i + 1])
+            i += 2
+            cx = tame(x, cx)
+            cy = tame(y, cy)
+            sx = cx
+            sy = cy
+            s.pt(cx, cy)
+            open = true
+        } else if op == geo.CUBIC {
+            if i + 6 > np { break }
+            let (ax, ay) = m.apply(pts[i], pts[i + 1])
+            let (bx, by) = m.apply(pts[i + 2], pts[i + 3])
+            let (ex, ey) = m.apply(pts[i + 4], pts[i + 5])
+            i += 6
+            let x1 = tame(ax, cx)
+            let y1 = tame(ay, cy)
+            let x2 = tame(bx, x1)
+            let y2 = tame(by, y1)
+            let x3 = tame(ex, x2)
+            let y3 = tame(ey, y2)
+            if !open {
+                sx = x1
+                sy = y1
+                cx = x1
+                cy = y1
+                s.pt(cx, cy)
+                open = true
+            }
+            add_cubic(mut s.pts, mut stack, [cx, cy, x1, y1, x2, y2, x3, y3], t, seen)
+            cx = x3
+            cy = y3
+        } else if op == geo.CLOSE {
+            s.end()
+            if open {
+                cx = sx
+                cy = sy
+                s.pt(sx, sy)
+            }
+        }
+    }
+    s.end()
+    s.finish()
+}
+
+@inline fn sane_tol(tol: f64) -> f64 { if tol > 1.0e-4 && tol < 1.0e3 { tol } else { 0.02 } }
+
+/// Number of equal parameter steps that keep a cubic's chords within `tol` (Wang's bound).
+@inline fn cubic_steps(c: [f64; 8], tol: f64) -> f64 {
+    let ax = c[0] - 2.0 * c[2] + c[4]
+    let ay = c[1] - 2.0 * c[3] + c[5]
+    let bx = c[2] - 2.0 * c[4] + c[6]
+    let by = c[3] - 2.0 * c[5] + c[7]
+    let a = ax * ax + ay * ay
+    let b = bx * bx + by * by
+    let q = if a > b { a } else { b }
+    ((0.75 / tol) * q.sqrt()).sqrt()
+}
+
+/// Is the cubic its own chord, traced from end to end? Its control points must then lie on the chord.
+@inline fn cubic_is_line(c: [f64; 8], tol: f64) -> bool {
+    let dx = c[6] - c[0]
+    let dy = c[7] - c[1]
+    let q = dx * dx + dy * dy
+    if !(q > 0.0) { return false }
+    let ux = c[2] - c[0]
+    let uy = c[3] - c[1]
+    let vx = c[4] - c[0]
+    let vy = c[5] - c[1]
+    let a = ux * dy - uy * dx
+    let b = vx * dy - vy * dx
+    let lim = tol * tol * q
+    if a * a > lim || b * b > lim { return false }
+    let u = ux * dx + uy * dy
+    let v = vx * dx + vy * dy
+    u >= 0.0 && u <= q && v >= 0.0 && v <= q
+}
+
+const MAX_STEPS: f64 = 64.0
+
+/// Adds the points of the cubic `c` after its first one. Long curves are halved first, and halves out of
+/// `view` become chords, so the work depends on what is visible and not on the coordinates.
+fn add_cubic(mut out: Vec<f64>, mut stack: Vec<f64>, c: [f64; 8], tol: f64, view: [f64; 4]) {
+    if cubic_is_line(c, tol * 0.05) {
+        out.push(c[6])
+        out.push(c[7])
+        return
+    }
+    let n = cubic_steps(c, tol)
+    if n <= MAX_STEPS {
+        cubic_run(mut out, c, n)
+        return
+    }
+    stack.clear()
+    for v in c { stack.push(v) }
+    let budget: u32 = 4096
+    while stack.len() >= 8 {
+        let k = stack.len() - 8
+        let q: [f64; 8] = [stack[k], stack[k + 1], stack[k + 2], stack[k + 3], stack[k + 4], stack[k + 5], stack[k + 6], stack[k + 7]]
+        stack.truncate(k)
+        if budget == 0 || hidden(q, view) || cubic_is_line(q, tol * 0.05) {
+            out.push(q[6])
+            out.push(q[7])
+            continue
+        }
+        budget -= 1
+        let steps = cubic_steps(q, tol)
+        if steps <= MAX_STEPS || k > 400 {
+            cubic_run(mut out, q, if steps <= MAX_STEPS { steps } else { MAX_STEPS })
+            continue
+        }
+        let abx = (q[0] + q[2]) * 0.5
+        let aby = (q[1] + q[3]) * 0.5
+        let bcx = (q[2] + q[4]) * 0.5
+        let bcy = (q[3] + q[5]) * 0.5
+        let cdx = (q[4] + q[6]) * 0.5
+        let cdy = (q[5] + q[7]) * 0.5
+        let mx = (abx + bcx) * 0.5
+        let my = (aby + bcy) * 0.5
+        let nx = (bcx + cdx) * 0.5
+        let ny = (bcy + cdy) * 0.5
+        let hx = (mx + nx) * 0.5
+        let hy = (my + ny) * 0.5
+        for v in [hx, hy, nx, ny, cdx, cdy, q[6], q[7], q[0], q[1], abx, aby, mx, my, hx, hy] { stack.push(v) }
+    }
+}
+
+/// Is the whole curve beyond one side of `view` (left, top, right, bottom)?
+priv fn hidden(c: [f64; 8], view: [f64; 4]) -> bool {
+    let (l, t, r, b) = (true, true, true, true)
+    for i in 0..4 {
+        let x = c[i * 2]
+        let y = c[i * 2 + 1]
+        if x > view[0] { l = false }
+        if y > view[1] { t = false }
+        if x < view[2] { r = false }
+        if y < view[3] { b = false }
+    }
+    l || t || r || b
+}
+
+/// Equal parameter steps. Chords run inside the bend by h^2/12 of the second derivative on average, so the
+/// points in between are moved out by that much: the polygon then keeps the curve's area.
+priv fn cubic_run(mut out: Vec<f64>, c: [f64; 8], steps: f64) {
+    let n = std.f64.ceil(steps).to_u64()
+    if n > 1 {
+        let ax = c[6] - 3.0 * (c[4] - c[2]) - c[0]
+        let ay = c[7] - 3.0 * (c[5] - c[3]) - c[1]
+        let bx = 3.0 * (c[4] - 2.0 * c[2] + c[0])
+        let by = 3.0 * (c[5] - 2.0 * c[3] + c[1])
+        let dx = 3.0 * (c[2] - c[0])
+        let dy = 3.0 * (c[3] - c[1])
+        let h = 1.0 / n.to_f64()
+        let k = h * h / 6.0 * n.to_f64() / (n - 1).to_f64()
+        for i in 1..n {
+            let t = i.to_f64() * h
+            out.push(((ax * t + bx) * t + dx) * t + c[0] - k * (3.0 * ax * t + bx))
+            out.push(((ay * t + by) * t + dy) * t + c[1] - k * (3.0 * ay * t + by))
+        }
+    }
+    out.push(c[6])
+    out.push(c[7])
+}

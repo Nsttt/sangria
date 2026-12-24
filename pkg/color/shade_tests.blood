@@ -1,0 +1,319 @@
+namespace color
+
+priv fn ramp_func() -> Func { .Expo { domain: [0.0, 1.0], range: [], c0: [0.0, 0.0, 1.0], c1: [1.0, 0.5, 0.0], n: 1.0 } }
+priv fn shading(move g: Geometry, move f: Func) -> Shading { Shading { geometry: g, space: .Rgb, func: f, background: .None, bbox: .None } }
+/// Paints the whole of 0..w x 0..h at once and in odd bands, prepared and not: all must agree. Returns the pixels.
+priv fn check_paint(mut s: Shading, fwd: geo.Mat, w: i32, h: i32) -> Vec<f32> needs { std.tasks.Tasks, Jit } {
+    let inv = fwd.invert() ?? geo.Mat.identity()
+    let all = geo.IRect { x0: 0, y0: 0, x1: w, y1: h }
+    let whole: Vec<f32> = []
+    s.paint(inv, fwd, all, mut whole)
+    for pass in 0..2 {
+        if pass == 1 { s.prepare(inv, fwd, all) }
+        let y: i32 = 0
+        let part: Vec<f32> = []
+        while y < h {
+            let box = geo.IRect { x0: w / 3, y0: y, x1: w, y1: std.num.min(y + 7, h) }
+            s.paint(inv, fwd, box, mut part)
+            let same = true
+            for r in 0..box.h() {
+                for x in 0..box.w() {
+                    for k in 0..4i32 {
+                        if part[((r * box.w() + x) * 4 + k).to_u64()] != whole[(((y + r) * w + box.x0 + x) * 4 + k).to_u64()] { same = false }
+                    }
+                }
+            }
+            assert same
+            y += 7
+        }
+    }
+    whole
+}
+priv fn px(v: [f32], w: i32, x: i32, y: i32) -> [f32; 4] {
+    let i = ((y * w + x) * 4).to_u64()
+    [v[i], v[i + 1], v[i + 2], v[i + 3]]
+}
+priv fn like(a: [f32; 4], r: f32, g: f32, b: f32, t: f32) -> bool { (a[0] - r).abs() < t && (a[1] - g).abs() < t && (a[2] - b).abs() < t && a[3] == 1.0 }
+
+test "axial: colors, extensions and background" {
+    provide { std.tasks.PoolTasks, Jit.Off } {
+        let s = shading(.Axial { p: [10.0, 0.0, 30.0, 0.0], t0: 0.0, t1: 1.0, extend0: false, extend1: true }, ramp_func())
+        let v = check_paint(mut s, geo.Mat.identity(), 40, 9)
+        assert px(v, 40, 5, 3)[3] == 0.0
+        assert like(px(v, 40, 19, 3), 0.475, 0.2375, 0.525, 0.002)
+        assert like(px(v, 40, 35, 3), 1.0, 0.5, 0.0, 0.001)
+        s.background = .Some([0.1, 0.2, 0.3])
+        s.bbox = .Some(geo.Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 5.0 })
+        let u = check_paint(mut s, geo.Mat.identity(), 40, 9)
+        assert like(px(u, 40, 5, 3), 0.1, 0.2, 0.3, 0.001) && like(px(u, 40, 35, 3), 0.1, 0.2, 0.3, 0.001) && like(px(u, 40, 19, 3), 0.475, 0.2375, 0.525, 0.002)
+        // A point instead of a line paints nothing.
+        let z = shading(.Axial { p: [1.0, 1.0, 1.0, 1.0], t0: 0.0, t1: 1.0, extend0: true, extend1: true }, ramp_func())
+        assert px(check_paint(mut z, geo.Mat.identity(), 4, 7), 4, 1, 1)[3] == 0.0
+    }
+}
+test "a ramp keeps the steps of a stitched function" {
+    let flat: Vec<Func> = []
+    for i in 0..3 { flat.push(Func.Expo { domain: [0.0, 1.0], range: [], c0: [i.to_f64() / 2.0], c1: [i.to_f64() / 2.0], n: 1.0 }) }
+    let f = Func.Stitch { domain: [0.0, 1.0], range: [], funcs: flat, bounds: [0.33333, 0.7001], encode: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0] }
+    let r = Ramp.new(f, .Gray, 0.0, 1.0)
+    let good = true
+    for i in 0..20001u64 {
+        let t = i.to_f64() / 20000.0
+        let want: f32 = if t < 0.33333 { 0.0 } else if t < 0.7001 { 0.5 } else { 1.0 }
+        if r.color(f, .Gray, t)[0] != want { good = false }
+    }
+    assert good
+}
+test "radial: the last allowed circle through each point, in every configuration" {
+    let r = std.rand.seeded(3)
+    let bad: u64 = 0
+    for round in 0..4000u64 {
+        let coin = round % 8
+        let dx = if coin == 0 { 0.0 } else { r.range_f64(-2.0, 2.0) }
+        let dy = if coin == 0 { 0.0 } else { r.range_f64(-2.0, 2.0) }
+        let r0 = if coin == 1 { 0.0 } else { r.range_f64(0.0, 2.0) }
+        let r1 = if coin == 2 { r0 } else if coin == 3 { r0 + std.f64.hypot(dx, dy) } else { r.range_f64(0.0, 2.0) }
+        let dr = r1 - r0
+        let a = dx * dx + dy * dy - dr * dr
+        if std.f64.abs(a) <= 1.0e-12 * (dx * dx + dy * dy + dr * dr) { a = 0.0 }
+        let e0 = r.below(2) == 1
+        let e1 = r.below(2) == 1
+        let x = r.range_f64(-3.0, 3.0)
+        let y = r.range_f64(-3.0, 3.0)
+        let got = circle_at(x, y, dx, dy, r0, dr, a, e0, e1)
+        // Signed distance to circle s; its changes of sign from high to low values give the answer.
+        let hi = if e1 { 40.0 } else { 1.0 }
+        let lo = if e0 { -40.0 } else { 0.0 }
+        let found: Option<f64> = .None
+        let steps: u64 = 40000
+        let last: f64 = 0.0
+        for i in 0..steps + 1 {
+            let s = hi + (lo - hi) * i.to_f64() / steps.to_f64()
+            let rad = r0 + s * dr
+            let d = std.f64.hypot(x - s * dx, y - s * dy) - rad
+            if i > 0 && rad >= 0.0 && ((d <= 0.0) != (last <= 0.0)) { found = .Some(s); break }
+            last = d
+        }
+        let step = (hi - lo) / steps.to_f64()
+        let ok = match found {
+            .Some(s) => match got { .Some(g) => std.f64.abs(g - s) <= 1.5 * step || std.f64.abs(g) > 39.9, .None => false }
+            // The scan misses circles that only touch, and those far away.
+            .None => match got { .Some(g) => std.f64.abs(g) > 39.9 || std.f64.abs(std.f64.hypot(x - g * dx, y - g * dy) - (r0 + g * dr)) < 1.0e-3, .None => true }
+        }
+        if !ok { bad += 1 }
+    }
+    // A tangent circle may fall between two samples of the scan.
+    assert bad <= 4
+    provide { std.tasks.PoolTasks, Jit.Off } {
+        let s = shading(.Radial { p: [20.0, 20.0, 0.0, 20.0, 20.0, 15.0], t0: 0.0, t1: 1.0, extend0: false, extend1: false }, ramp_func())
+        let v = check_paint(mut s, geo.Mat.identity(), 40, 40)
+        assert px(v, 40, 1, 1)[3] == 0.0 && like(px(v, 40, 27, 20), 0.501, 0.25, 0.499, 0.01)
+    }
+}
+test "function-based: domain, matrix and a function per component" {
+    provide { std.tasks.PoolTasks, Jit.Off } {
+        let f = Func.Calc { domain: [0.0, 1.0, 0.0, 1.0], range: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], prog: Program.compile_in("{ 2 copy mul }", [0.0, 1.0, 0.0, 1.0], 3)? }
+        let s = shading(.Plane { domain: [0.0, 1.0, 0.0, 1.0], m: geo.Mat.scale(20.0, 10.0) }, f)
+        let v = check_paint(mut s, geo.Mat.identity(), 30, 20)
+        assert like(px(v, 30, 9, 4), 0.475, 0.45, 0.21375, 0.0001) && px(v, 30, 20, 4)[3] == 0.0 && px(v, 30, 5, 10)[3] == 0.0
+        s.geometry = .Plane { domain: [0.0, 1.0, 0.0, 1.0], m: geo.Mat { a: 0.0, d: 0.0 } }
+        assert px(check_paint(mut s, geo.Mat.identity(), 9, 9), 9, 1, 1)[3] == 0.0
+    }
+}
+
+/// Writes bit fields.
+priv struct Writer { bits: Vec<bool> }
+priv fn field(mut w: Writer, v: u32, n: u32) { for i in 0..n { w.bits.push((v >> (n - 1 - i)) & 1 == 1) } }
+priv fn pad(mut w: Writer) { while w.bits.len() % 8 != 0 { w.bits.push(false) } }
+priv fn bytes(w: Writer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..w.bits.len() {
+        if i % 8 == 0 { out.push(0) }
+        if w.bits[i] { let k = out.len() - 1; out[k] = out[k] | (128u8 >> (i % 8).to_u8()) }
+    }
+    out
+}
+priv fn scaled(v: f64, bits: u32) -> u32 { (v * ((1u64 << bits) - 1).to_f64() + 0.5).to_u32() }
+
+test "free triangles and lattices at every depth" {
+    let coords: [u32; 5] = [8, 12, 16, 24, 32]
+    let comps: [u32; 5] = [2, 4, 8, 12, 16]
+    let flags: [u32; 3] = [2, 4, 8]
+    for bc in coords { for bv in comps { for bf in flags {
+        let info = MeshInfo { kind: 4, bits_coord: bc, bits_comp: bv, bits_flag: bf, cols: 0, comps: 1 }
+        let w = Writer { bits: [] }
+        let pts: [[f64; 3]; 5] = [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.5, 0.0, 0.0]]
+        let fs: [u32; 5] = [0, 0, 0, 1, 2]
+        for i in 0..5u64 {
+            field(mut w, fs[i], bf)
+            for k in 0..2u64 { field(mut w, scaled(pts[i][k], bc), bc) }
+            field(mut w, scaled(pts[i][2], bv), bv)
+            pad(mut w)
+        }
+        let m = Mesh.parse(bytes(w), info, [0.0, 10.0, 0.0, 20.0, 0.0, 1.0], 0.1)
+        assert m.triangles() == 3
+        // Second: b, c, new. Third: a and c of the second, new.
+        assert m.xy[6] == 10.0 && m.xy[7] == 0.0 && m.xy[8] == 0.0 && m.xy[9] == 20.0 && m.xy[10] == 10.0 && m.xy[11] == 20.0
+        assert m.xy[12] == 10.0 && m.xy[13] == 0.0 && m.xy[14] == 10.0 && m.xy[15] == 20.0
+        assert m.c[5] == 1.0 && m.box.y1 == 20.0
+        // The same points as a lattice of two columns; the odd one is dropped.
+        let l = Writer { bits: [] }
+        for i in 0..5u64 {
+            for k in 0..2u64 { field(mut l, scaled(pts[i][k], bc), bc) }
+            field(mut l, scaled(pts[i][2], bv), bv)
+            pad(mut l)
+        }
+        let n = Mesh.parse(bytes(l), MeshInfo { kind: 5, bits_coord: bc, bits_comp: bv, bits_flag: 0, cols: 2, comps: 1 }, [0.0, 10.0, 0.0, 20.0, 0.0, 1.0], 0.1)
+        assert n.triangles() == 2 && n.xy.len() == 8 && n.c[3] == 1.0
+    } } }
+}
+/// Sixteen points in stream order for the square 0..1, then shifted.
+priv fn square(kind: u32, dx: f64) -> Vec<[f64; 2]> {
+    let t = 1.0 / 3.0
+    let v: Vec<[f64; 2]> = [
+        [0.0, 0.0], [0.0, t], [0.0, 2.0 * t], [0.0, 1.0], [t, 1.0], [2.0 * t, 1.0], [1.0, 1.0], [1.0, 2.0 * t], [1.0, t], [1.0, 0.0], [2.0 * t, 0.0], [t, 0.0]
+        [t, t], [t, 2.0 * t], [2.0 * t, 2.0 * t], [2.0 * t, t]
+    ]
+    if kind == 6 { v.truncate(12) }
+    for p in mut v { p = [p[0] + dx, p[1]] }
+    v
+}
+test "Coons and tensor patches, sharing sides" {
+    provide { std.tasks.PoolTasks, Jit.Off } {
+        for kind in 6..8u32 {
+            let w = Writer { bits: [] }
+            field(mut w, 0, 8)
+            for p in square(kind, 0.0) { for k in 0..2u64 { field(mut w, scaled(p[k] / 2.0, 16), 16) } }
+            // Red grows with x and green with y.
+            let cs: [[u32; 2]; 4] = [[0, 0], [0, 255], [255, 255], [255, 0]]
+            for c in cs { field(mut w, c[0], 8); field(mut w, c[1], 8); field(mut w, 0, 8) }
+            // The next one starts at the right side, from its top (flag 2): u goes down there, so it is mirrored.
+            field(mut w, 2, 8)
+            let next = square(kind, 1.0)
+            let t = 1.0 / 3.0
+            let rest: Vec<[f64; 2]> = [[1.0 + t, 0.0], [1.0 + 2.0 * t, 0.0], [2.0, 0.0], [2.0, t], [2.0, 2.0 * t], [2.0, 1.0], [1.0 + 2.0 * t, 1.0], [1.0 + t, 1.0]]
+            if kind == 7 { rest.push([1.0 + t, 2.0 * t]); rest.push([1.0 + t, t]); rest.push([1.0 + 2.0 * t, t]); rest.push([1.0 + 2.0 * t, 2.0 * t]) }
+            assert next.len() >= 12
+            for p in rest { for k in 0..2u64 { field(mut w, scaled(p[k] / 2.0, 16), 16) } }
+            field(mut w, 0, 8); field(mut w, 0, 8); field(mut w, 0, 8)
+            field(mut w, 0, 8); field(mut w, 255, 8); field(mut w, 0, 8)
+            let data = bytes(w)
+            let info = MeshInfo { kind: kind, bits_coord: 16, bits_comp: 8, bits_flag: 8, cols: 0, comps: 3 }
+            let dec: Vec<f64> = [0.0, 2.0, 0.0, 2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+            let m = Mesh.parse(data, info, dec, 0.01)
+            assert std.f64.abs(m.box.x1 - 2.0) < 1.0e-4 && std.f64.abs(m.box.y1 - 1.0) < 1.0e-4
+            let s = shading(.Mesh(m), .Identity)
+            let v = check_paint(mut s, geo.Mat.scale(20.0, 20.0), 40, 20)
+            let holes: u64 = 0
+            let far: u64 = 0
+            for y in 0..20i32 { for x in 0..40i32 {
+                let p = px(v, 40, x, y)
+                if p[3] != 1.0 { holes += 1 }
+                let u = (x.to_f32() + 0.5) / 20.0
+                if (p[0] - (if u < 1.0 { u } else { 2.0 - u })).abs() > 0.01 || (p[1] - (y.to_f32() + 0.5) / 20.0).abs() > 0.01 { far += 1 }
+            } }
+            assert holes == 0 && far == 0
+            // Any truncation keeps the first patch or nothing.
+            for n in 0..data.len() { let _ = Mesh.parse(data.view_of()[0..n], info, dec, 0.01) }
+            assert Mesh.parse(data.view_of()[0..data.len() - 1], info, dec, 0.01).box.x1 < 1.1
+        }
+    }
+}
+test "folded lattices: later cells on top, no gaps, raw and decoded alike" {
+    provide { std.tasks.PoolTasks, Jit.Off } {
+        let n: u64 = 90
+        let raw: Vec<u8> = []
+        let wide: Vec<u8> = []
+        for j in 0..n { for i in 0..n {
+            let u = i.to_f64() / (n - 1).to_f64()
+            let v = j.to_f64() / (n - 1).to_f64()
+            let x = 0.5 + 0.45 * std.f64.sin(5.0 * u + 1.7 * v)
+            let y = 0.5 + 0.45 * std.f64.cos(4.0 * v - 2.1 * u)
+            for out in 0..2 {
+                let c: [u32; 3] = [scaled(u, 8), scaled(v, 8), scaled(u * v, 8)]
+                if out == 0 {
+                    raw.push_u16_be(scaled(x, 16).to_u16())
+                    raw.push_u16_be(scaled(y, 16).to_u16())
+                    for k in c { raw.push(k.to_u8()) }
+                } else {
+                    wide.push_u16_be(scaled(x, 16).to_u16())
+                    wide.push_u16_be(scaled(y, 16).to_u16())
+                    for k in c { wide.push_u16_be((k * 257).to_u16()) }
+                }
+            }
+        } }
+        let info = MeshInfo { kind: 5, bits_coord: 16, bits_comp: 8, bits_flag: 0, cols: n.to_u32(), comps: 3 }
+        let dec: Vec<f64> = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+        let m = Mesh.parse(raw, info, dec, 0.01)
+        assert m.stride == 7 && m.triangles() == 2 * (n - 1) * (n - 1)
+        let g = Mesh.parse(wide, MeshInfo { bits_comp: 16, ..info }, dec, 0.01)
+        assert g.stride == 0
+        let fwd = geo.Mat { a: 60.0, b: 7.0, c: -6.0, d: 55.0, e: 5.0, f: 1.0 }
+        let truth = brute(g, fwd, 64, 64)
+        let a = shading(.Mesh(m), .Identity)
+        let b = shading(.Mesh(g), .Identity)
+        let va = check_paint(mut a, fwd, 64, 64)
+        let vb = check_paint(mut b, fwd, 64, 64)
+        let da: u64 = 0
+        let db: u64 = 0
+        for i in 0..truth.len() {
+            if (truth[i] - va[i]).abs() > 0.004 { da += 1 }
+            if (truth[i] - vb[i]).abs() > 0.004 { db += 1 }
+        }
+        // Snapping to 1/256 of a pixel may decide a center on an edge the other way.
+        assert da < 40 && db < 40
+        // With a function of one parameter.
+        let f = shading(.Mesh(Mesh.parse(wide, MeshInfo { kind: 5, bits_coord: 16, bits_comp: 16, bits_flag: 0, cols: 70, comps: 1 }, dec, 0.01)), ramp_func())
+        let vf = check_paint(mut f, fwd, 64, 64)
+        assert vf.len() == 64 * 64 * 4
+    }
+}
+/// Every pixel against every triangle, in floating point.
+priv fn brute(m: Mesh, fwd: geo.Mat, w: i32, h: i32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled((w * h * 4).to_u64(), 0.0)
+    let cols = m.cols.to_u64()
+    for r in 0..m.rows() - 1 { for c in 0..cols - 1 { for half in 0..2u64 {
+        let v = r * cols + c
+        let t: [u64; 3] = if half == 0 { [v, v + 1, v + cols] } else { [v + 1, v + cols, v + cols + 1] }
+        let p: [(f64, f64); 3] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        for k in 0..3u64 { p[k] = fwd.apply(m.xy[2 * t[k]].to_f64(), m.xy[2 * t[k] + 1].to_f64()) }
+        let x0 = std.f64.min(p[0].0, std.f64.min(p[1].0, p[2].0))
+        let x1 = std.f64.max(p[0].0, std.f64.max(p[1].0, p[2].0))
+        let y0 = std.f64.min(p[0].1, std.f64.min(p[1].1, p[2].1))
+        let y1 = std.f64.max(p[0].1, std.f64.max(p[1].1, p[2].1))
+        for y in std.num.max(y0.to_i32() - 1, 0)..std.num.min(y1.to_i32() + 2, h) { for x in std.num.max(x0.to_i32() - 1, 0)..std.num.min(x1.to_i32() + 2, w) {
+            let qx = x.to_f64() + 0.5
+            let qy = y.to_f64() + 0.5
+            let e: [f64; 3] = [0.0; 3]
+            for k in 0..3u64 {
+                let (ax, ay) = p[(k + 1) % 3]
+                let (bx, by) = p[(k + 2) % 3]
+                e[k] = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax)
+            }
+            let area = e[0] + e[1] + e[2]
+            if area == 0.0 || !((e[0] >= 0.0 && e[1] >= 0.0 && e[2] >= 0.0) || (e[0] <= 0.0 && e[1] <= 0.0 && e[2] <= 0.0)) { continue }
+            let i = ((y * w + x) * 4).to_u64()
+            for k in 0..3u64 { out[i + k] = ((e[0] * m.c[3 * t[0] + k].to_f64() + e[1] * m.c[3 * t[1] + k].to_f64() + e[2] * m.c[3 * t[2] + k].to_f64()) / area).to_f32() }
+            out[i + 3] = 1.0
+        } }
+    } } }
+    out
+}
+test "hostile meshes" {
+    let r = std.rand.seeded(8)
+    let noise: Vec<u8> = []
+    for _ in 0..4000 { noise.push(r.below(256).to_u8()) }
+    for kind in 3..9u32 {
+        for _ in 0..30 {
+            let i = MeshInfo { kind: kind, bits_coord: r.below(40).to_u32(), bits_comp: r.below(20).to_u32(), bits_flag: r.below(10).to_u32(), cols: r.below(9).to_u32(), comps: r.below(6).to_u32() }
+            let j = MeshInfo { bits_coord: 16, bits_comp: 8, bits_flag: 8, comps: 3, ..i }
+            for q in 0..2 {
+                let m = Mesh.parse(noise, if q == 0 { i } else { j }, [-1.0e30, 1.0e30, -5.0, 1.0e12], 0.0)
+                let s = shading(.Mesh(m), .Identity)
+                let out: Vec<f32> = []
+                s.paint(geo.Mat.identity(), geo.Mat.scale(1.0e-3, 1.0), geo.IRect { x0: 0, y0: 0, x1: 16, y1: 16 }, mut out)
+                assert out.len() == 1024
+            }
+        }
+    }
+}

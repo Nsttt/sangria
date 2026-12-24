@@ -1,0 +1,328 @@
+/// CCITTFaxDecode: ITU-T T.4 (Group 3, one- and two-dimensional) and T.6 (Group 4).
+///
+/// A row is kept as the list of columns where the colour changes, starting from white. That is what the
+/// two-dimensional codes refer to, and painting only needs the black runs between them.
+namespace codec
+
+@derive(Copy)
+pub struct Fax { pub k: i64 = 0, pub columns: i64 = 1728, pub rows: i64 = 0, pub end_of_line: bool = false, pub byte_align: bool = false, pub end_of_block: bool = true, pub black_is_1: bool = false }
+
+/// White run codes of ITU-T T.4 (runs 0..=63, then 64..=1728 by 64), each with a 1 in front to mark its length.
+priv const WHITE_CODES: [u16; 91] = [
+    0x135, 0x47, 0x17, 0x18, 0x1b, 0x1c, 0x1e, 0x1f, 0x33, 0x34, 0x27, 0x28, 0x48, 0x43, 0x74, 0x75,
+    0x6a, 0x6b, 0xa7, 0x8c, 0x88, 0x97, 0x83, 0x84, 0xa8, 0xab, 0x93, 0xa4, 0x98, 0x102, 0x103, 0x11a,
+    0x11b, 0x112, 0x113, 0x114, 0x115, 0x116, 0x117, 0x128, 0x129, 0x12a, 0x12b, 0x12c, 0x12d, 0x104, 0x105, 0x10a,
+    0x10b, 0x152, 0x153, 0x154, 0x155, 0x124, 0x125, 0x158, 0x159, 0x15a, 0x15b, 0x14a, 0x14b, 0x132, 0x133, 0x134,
+    0x3b, 0x32, 0x57, 0xb7, 0x136, 0x137, 0x164, 0x165, 0x168, 0x167, 0x2cc, 0x2cd, 0x2d2, 0x2d3, 0x2d4, 0x2d5,
+    0x2d6, 0x2d7, 0x2d8, 0x2d9, 0x2da, 0x2db, 0x298, 0x299, 0x29a, 0x58, 0x29b,
+]
+/// Black run codes, in the same order.
+priv const BLACK_CODES: [u16; 91] = [
+    0x437, 0xa, 0x7, 0x6, 0xb, 0x13, 0x12, 0x23, 0x45, 0x44, 0x84, 0x85, 0x87, 0x104, 0x107, 0x218,
+    0x417, 0x418, 0x408, 0x867, 0x868, 0x86c, 0x837, 0x828, 0x817, 0x818, 0x10ca, 0x10cb, 0x10cc, 0x10cd, 0x1068, 0x1069,
+    0x106a, 0x106b, 0x10d2, 0x10d3, 0x10d4, 0x10d5, 0x10d6, 0x10d7, 0x106c, 0x106d, 0x10da, 0x10db, 0x1054, 0x1055, 0x1056, 0x1057,
+    0x1064, 0x1065, 0x1052, 0x1053, 0x1024, 0x1037, 0x1038, 0x1027, 0x1028, 0x1058, 0x1059, 0x102b, 0x102c, 0x105a, 0x1066, 0x1067,
+    0x40f, 0x10c8, 0x10c9, 0x105b, 0x1033, 0x1034, 0x1035, 0x206c, 0x206d, 0x204a, 0x204b, 0x204c, 0x204d, 0x2072, 0x2073, 0x2074,
+    0x2075, 0x2076, 0x2077, 0x2052, 0x2053, 0x2054, 0x2055, 0x205a, 0x205b, 0x2064, 0x2065,
+]
+/// Runs 1792..=2560 by 64, for both colours.
+priv const LONG_CODES: [u16; 13] = [
+    0x808, 0x80c, 0x80d, 0x1012, 0x1013, 0x1014, 0x1015, 0x1016, 0x1017, 0x101c, 0x101d, 0x101e, 0x101f,
+]
+
+/// `run << 4 | code length` for every value of the next 13 bits; 0 is no code.
+priv fn build_runs(codes: [u16; 91]) -> [u16; 8192] {
+    let t = [0u16; 8192]
+    for i in 0..104u64 {
+        let marked = (if i < 91 { codes[i] } else { LONG_CODES[i - 91] }).to_u64()
+        let len: u64 = 0
+        while (marked >> (len + 1)) != 0 { len += 1 }
+        let run = if i < 64 { i } else { (i - 63) * 64 }
+        let first = (marked - (1u64 << len)) << (13 - len)
+        for k in first..first + (1u64 << (13 - len)) { t[k] = ((run << 4) | len).to_u16() }
+    }
+    t
+}
+priv const WHITE_RUNS: [u16; 8192] = build_runs(WHITE_CODES)
+priv const BLACK_RUNS: [u16; 8192] = build_runs(BLACK_CODES)
+
+@derive(Copy, Eq)
+priv enum Row { Whole, Damaged, Ended }
+
+priv struct FaxReader {
+    bit: u64 = 0
+    /// Changes of the row above and of this one, each followed by copies of the width.
+    above: Vec<u32>
+    row: Vec<u32>
+    width: u32
+}
+
+/// CCITTFaxDecode: packed 1-bit rows in PDF polarity (0 = black unless `black_is_1`). After a damaged
+/// Group 3 row it goes on at the next end-of-line code; the rest of that row stays white. Group 4 has nothing to go on from,
+/// so it ends there. Rows that never came are not added.
+@overflow(wrap)
+pub fn ccitt(input: [u8], p: Fax, max_out: u64, mut out: Vec<u8>) -> bool {
+    let columns: u64 = if p.columns < 1 { 1728 } else { p.columns.to_u64() }
+    if columns > 0x7fff_ffff { return false }
+    let row_bytes = (columns + 7) / 8
+    let left = cap_of(max_out)
+    let r = FaxReader { above: [], row: [], width: columns.to_u32() }
+    pad_row(mut r)
+    std.mem.swap(mut r.above, mut r.row)
+    let end = input.len() * 8
+    let clean = true
+    let n: u64 = 0
+    let white: u8 = if p.black_is_1 { 0 } else { 255 }
+    let lines = true
+    while p.rows <= 0 || n < p.rows.to_u64() {
+        // An end-of-line code may straddle the byte boundary that `byte_align` promises, so look for it first.
+        if p.byte_align && eol_here(input, r.bit) == 0 { r.bit = (r.bit + 7) & ~7 }
+        // Nothing but fill left, or nothing at all: the page ended without saying so.
+        if r.bit >= end || eol_here(input, r.bit) == NOWHERE { return clean && !p.end_of_block }
+        // End-of-line codes, with any fill in front, may come before every row; two in a row end the page.
+        let flat = p.k >= 0
+        let codes: u64 = 0
+        let two = p.k > 0
+        while true {
+            let after = eol_here(input, r.bit)
+            if after == 0 || after == NOWHERE { break }
+            r.bit = after
+            codes += 1
+            if p.k > 0 {
+                two = (peek_be(input, r.bit) >> 63) == 0
+                r.bit += 1
+            }
+            if codes == 2 || p.k < 0 { return clean }
+        }
+        if codes == 0 && p.k > 0 {
+            two = (peek_be(input, r.bit) >> 63) == 0
+            r.bit += 1
+        }
+        if codes == 0 && flat && p.end_of_line && lines {
+            // Every row should start with one. If there is none at all, the dictionary is wrong.
+            let next = find_eol(input, r.bit)
+            if next == 0 {
+                lines = false
+            } else if n > 0 {
+                clean = false
+                r.bit = next
+                if p.k > 0 {
+                    two = (peek_be(input, r.bit) >> 63) == 0
+                    r.bit += 1
+                }
+            }
+        }
+        if r.bit >= end { return clean && !p.end_of_block }
+        if row_bytes > left { return false }
+        r.row.clear()
+        let how = if p.k < 0 || two { row_2d(input, mut r) } else { row_1d(input, mut r) }
+        if how is .Ended && r.row.len() == 0 { return false }
+        pad_row(mut r)
+        let at = out.len()
+        out.resize_u8(at + row_bytes, white)
+        paint_row(r.row, columns, mut out.slice_mut(at, at + row_bytes))
+        left -= row_bytes
+        n += 1
+        std.mem.swap(mut r.above, mut r.row)
+        if how is .Whole { continue }
+        clean = false
+        if p.k < 0 || how is .Ended { return false }
+        let next = find_eol(input, r.bit)
+        if next == 0 { return false }
+        // Back to the start of that code: the loop reads it like any other.
+        r.bit = next - 12
+    }
+    clean
+}
+
+/// The bit after an end-of-line code (eleven zeros or more, then a one) that starts at `bit`; 0 if there is none, `NOWHERE` if only
+/// zeros are left.
+@overflow(wrap)
+priv fn eol_here(input: [u8], bit: u64) -> u64 {
+    if (peek_be(input, bit) >> 53) != 0 { return 0 }
+    let end = input.len() * 8
+    let at = bit + 11
+    while at < end {
+        let w = peek_be(input, at)
+        if w != 0 {
+            at += w.leading_zeros()
+            return if at < end { at + 1 } else { NOWHERE }
+        }
+        at += 57
+    }
+    NOWHERE
+}
+
+/// The bit after the next end-of-line code at or after `bit`, or 0.
+@overflow(wrap)
+priv fn find_eol(input: [u8], bit: u64) -> u64 {
+    let end = input.len() * 8
+    let at = bit
+    let zeros: u64 = 0
+    while at < end {
+        let w = peek_be(input, at) & ~127
+        let run = if w == 0 { 57u64 } else { w.leading_zeros() }
+        zeros += run
+        at += run
+        if w == 0 { continue }
+        if at >= end { return 0 }
+        at += 1
+        if zeros >= 11 { return at }
+        zeros = 0
+    }
+    0
+}
+
+/// Appends sentinels, so that looking past the last change always finds the width.
+priv fn pad_row(mut r: FaxReader) {
+    for _ in 0..4u64 { r.row.push(r.width) }
+}
+
+/// A run of one colour: make-up codes and a terminating one. `NOWHERE` when the code is not one.
+@inline
+@overflow(wrap)
+priv fn read_run(input: [u8], mut bit: u64, black: bool) -> u64 {
+    let total: u64 = 0
+    while true {
+        let i = peek_be(input, bit) >> 51
+        let e = (if black { BLACK_RUNS[i & 8191] } else { WHITE_RUNS[i & 8191] }).to_u64()
+        if e == 0 { return NOWHERE }
+        bit += e & 15
+        total += e >> 4
+        if (e >> 4) < 64 { return total }
+        // Make-up codes can repeat without end in a damaged file.
+        if total > 0xffff_ffff { return NOWHERE }
+    }
+    NOWHERE
+}
+
+@overflow(wrap)
+priv fn row_1d(input: [u8], mut r: FaxReader) -> Row {
+    let at: u64 = 0
+    let width = r.width.to_u64()
+    let black = false
+    let end = input.len() * 8
+    let bit = r.bit
+    while at < width {
+        if bit >= end {
+            r.bit = bit
+            return .Ended
+        }
+        let run = read_run(input, mut bit, black)
+        if run == NOWHERE || run > width - at {
+            r.bit = bit
+            return .Damaged
+        }
+        at += run
+        r.row.push(at.to_u32())
+        black = !black
+    }
+    r.bit = bit
+    .Whole
+}
+
+@overflow(wrap)
+priv fn row_2d(input: [u8], mut r: FaxReader) -> Row {
+    let width = r.width.to_u64()
+    let end = input.len() * 8
+    let bit = r.bit
+    // `at` is where the row is known up to; before the first code that is one column left of the row.
+    let at: u64 = 0
+    let begun = false
+    let black = false
+    let k: u64 = 0
+    let how: Row = .Whole
+    while at < width {
+        if bit >= end {
+            how = .Ended
+            break
+        }
+        // b1: the first change above, right of `at`, to the colour opposite to the current one.
+        while k >= 2 && r.above[k - 1].to_u64() > at { k -= 2 }
+        while k + 2 < r.above.len() && r.above[k].to_u64() <= at && (begun || r.above[k] != 0) && r.above[k] < r.width { k += 2 }
+        let b1 = r.above[k].to_u64()
+        let w = peek_be(input, bit)
+        let to: u64 = 0
+        if (w >> 63) == 1 {
+            bit += 1
+            to = b1
+        } else if (w >> 61) == 1 {
+            // Horizontal: a run of this colour and one of the other.
+            bit += 3
+            let first = read_run(input, mut bit, black)
+            let second = if first == NOWHERE { NOWHERE } else { read_run(input, mut bit, !black) }
+            if second == NOWHERE || first > width - at || second > width - at - first {
+                how = .Damaged
+                break
+            }
+            r.row.push((at + first).to_u32())
+            at += first + second
+            r.row.push(at.to_u32())
+            begun = true
+            continue
+        } else if (w >> 60) == 1 {
+            // Pass: skip the pair above without changing colour.
+            bit += 4
+            at = r.above[k + 1].to_u64()
+            begun = true
+            continue
+        } else {
+            let step: u64 = 0
+            let left = false
+            if (w >> 62) == 1 {
+                step = 1
+                left = ((w >> 61) & 1) == 0
+                bit += 3
+            } else if (w >> 59) == 1 {
+                step = 2
+                left = ((w >> 58) & 1) == 0
+                bit += 6
+            } else if (w >> 58) == 1 {
+                step = 3
+                left = ((w >> 57) & 1) == 0
+                bit += 7
+            } else {
+                how = .Damaged
+                break
+            }
+            if left && b1 < at + step {
+                how = .Damaged
+                break
+            }
+            to = if left { b1 - step } else { b1 + step }
+            if to > width { to = width }
+        }
+        r.row.push(to.to_u32())
+        at = to
+        begun = true
+        black = !black
+        // The wanted change above now has the other colour.
+        k = if k > 0 { k - 1 } else { 1 }
+    }
+    r.bit = bit
+    how
+}
+
+/// Inverts the black runs of a row that is all white.
+@overflow(wrap)
+priv fn paint_row(changes: [u32], columns: u64, mut row: [u8]) {
+    let i: u64 = 0
+    while i + 1 < changes.len() {
+        let from = changes[i].to_u64()
+        let to = changes[i + 1].to_u64()
+        i += 2
+        if from >= columns { return }
+        if to <= from { continue }
+        let a = from >> 3
+        let b = to >> 3
+        let head: u8 = 255u8 >> (from & 7).to_u8()
+        let tail: u8 = ~(255u8 >> (to & 7).to_u8())
+        if a == b {
+            row[a] = row[a] ^ (head & tail)
+            continue
+        }
+        row[a] = row[a] ^ head
+        for k in a + 1..b { row[k] = ~row[k] }
+        if tail != 0 { row[b] = row[b] ^ tail }
+    }
+}

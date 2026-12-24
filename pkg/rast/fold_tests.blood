@@ -1,0 +1,23 @@
+namespace rast
+test "a far bigger rotated rectangle around the view covers all of it" {
+    let bad: u64 = 0
+    for k in 0..40u64 {
+        for a in 0..24u64 {
+            let s = std.f64.pow(10.0, k.to_f64())
+            let t = a.to_f64() * 0.2617993877991494 + 0.1
+            let m = geo.Mat { a: std.f64.cos(t) * s, b: std.f64.sin(t) * s, c: -std.f64.sin(t) * s, d: std.f64.cos(t) * s, e: 300.0, f: 500.0 }
+            let p = geo.Path.new()
+            p.rect(-12.0, -70.0, 100.0, 100.0)
+            let view = geo.IRect { x0: -4, y0: -4, x1: 1012, y1: 1012 }
+            let e = flatten_in(p, m, 0.05, view)
+            // Every edge has to run along the frame: a chord across the view would cut it.
+            let i: u64 = 0
+            while i + 3 < e.lines.len() {
+                let (x0, y0, x1, y1) = (e.lines[i], e.lines[i + 1], e.lines[i + 2], e.lines[i + 3])
+                if k >= 3 && x0 != x1 && y0 != y1 { if bad < 6 { let _ = dbg("k=$k a=$a $x0,$y0 -> $x1,$y1") }; bad += 1 }
+                i += 4
+            }
+        }
+    }
+    assert bad == 0
+}

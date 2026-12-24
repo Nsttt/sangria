@@ -1,0 +1,99 @@
+/// LZWDecode.
+namespace codec
+
+/// One table string, as a place in the output: every string is some earlier output plus the byte after it.
+@derive(Copy)
+priv struct Phrase { at: u64 = 0, len: u64 = 0 }
+
+/// Adobe's variable-width LZW, most significant bit first. `early` is /EarlyChange (1 by default): codes widen one code
+/// sooner than they have to. Appends to `out`, never past `max_out` new bytes. `false` when there is no end-of-data code.
+@overflow(wrap)
+pub fn lzw(input: [u8], early: bool, max_out: u64, mut out: Vec<u8>) -> bool {
+    let base = out.len()
+    let limit = base + (if max_out > (1u64 << 60) { 1u64 << 60 } else { max_out })
+    let table = [Phrase {}; 4096]
+    let gap: u64 = if early { 1 } else { 0 }
+    let bits = input.len() * 8
+    let bit: u64 = 0
+    let width: u64 = 9
+    let next: u64 = 258
+    let last = Phrase {}
+    let pos = base
+    let ok = false
+    while bit + width <= bits {
+        if pos + 4096 + 64 > out.len() {
+            // A phrase is at most 3838 bytes long.
+            out.resize_u8(pos + (pos - base) + input.len() * 2 + 8192, 0)
+        }
+        let code = (peek_be(input, bit) >> (64 - width)) & 4095
+        bit += width
+        if code == 256 {
+            width = 9
+            next = 258
+            last = Phrase {}
+            continue
+        }
+        if code == 257 {
+            ok = true
+            break
+        }
+        let now = Phrase { at: pos, len: 1 }
+        if code < 256 {
+            out[pos] = code.to_u8()
+        } else {
+            let from = if code < next { table[code] } else { Phrase { at: last.at, len: last.len + 1 } }
+            if code > next || (code == next && last.len == 0) { break }
+            now.len = from.len
+            copy_phrase(mut out.slice_mut(0, out.len()), from, pos)
+        }
+        pos += now.len
+        if last.len > 0 && next < 4096 {
+            table[next] = Phrase { at: last.at, len: last.len + 1 }
+            next += 1
+            if next + gap >= (1u64 << width) && width < 12 { width += 1 }
+        }
+        last = now
+        if pos > limit {
+            pos = limit
+            break
+        }
+    }
+    out.truncate(pos)
+    ok
+}
+
+/// The 64 bits from bit `at` on, the first one highest; at least 57 of them are real, zeros past the end.
+@inline
+@overflow(wrap)
+priv fn peek_be(d: [u8], at: u64) -> u64 {
+    let i = at >> 3
+    let n = d.len()
+    if n >= 8 && i <= n - 8 { return std.bytes.load_u64_be(d, i) << (at & 7) }
+    let w: u64 = 0
+    for k in 0..8u64 { w = (w << 8) | (if i + k < n { d[i + k].to_u64() } else { 0u64 }) }
+    w << (at & 7)
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_phrase(mut d: [u8], from: Phrase, pos: u64) {
+    let n = d.len()
+    let end = pos + from.len
+    if from.at + 16 <= pos && end + 32 <= n {
+        let i = from.at
+        let j = pos
+        while true {
+            std.simd.u8x16.store(std.simd.u8x16.load(d, i), mut d, j)
+            i += 16
+            j += 16
+            if j >= end { return }
+        }
+    }
+    let i = from.at
+    let j = pos
+    while j < end && j < n && i < n {
+        d[j] = d[i]
+        i += 1
+        j += 1
+    }
+}

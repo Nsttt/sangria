@@ -1,0 +1,433 @@
+/// One DEFLATE stream decoded by many workers.
+///
+/// The input is cut into chunks. A worker looks for the first block that starts inside its chunk and
+/// decodes from there without knowing the 32 KiB before it: output goes to 16-bit cells, where a
+/// reference into the unknown window is a marker that later matches copy around like any other
+/// value. Once a whole window holds no marker it goes on with plain bytes. The frontier then walks
+/// the chunks in order: a chunk counts only when the one before it ends exactly on its first bit, so
+/// a wrong guess can cost time but never a wrong byte. What no chunk covers is decoded from the
+/// frontier itself ("gap" pieces). Markers are resolved in parallel, and pieces are merged in order.
+namespace codec
+
+priv const CHUNK_MIN: u64 = 128u64 << 10
+priv const CHUNK_MAX: u64 = 2u64 << 20
+/// Most bytes in one piece, so that a tiny input that expands a lot cannot fill the memory.
+priv const PIECE_MAX: u64 = 24u64 << 20
+/// Slots only a gap may take, so the frontier can always move.
+priv const RESERVE: u64 = 2
+
+/// What the pipeline does with the decoded bytes. `Self` is both the prototype every worker reads,
+/// the result of one piece, and the total.
+priv trait Stage {
+    fn fresh(proto: Self) -> Self from {};
+    /// Runs on any worker, in any order: `buf[head..len]` are the bytes from `offset` on.
+    fn work(mut s: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64);
+    /// Runs alone and in stream order. `false` ends the decoding.
+    fn merge(mut s: Self, move next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool;
+}
+
+/// A decoder with its buffers, and the piece it holds.
+priv struct Slot {
+    z: Vec<Flate>
+    cells: Vec<u8>
+    buf: Vec<u8>
+    window: Vec<u8>
+    chunk: u64 = 0
+    /// First bit decoded, or `NOWHERE`.
+    start: u64 = 0
+    /// Cells still to resolve at the front of `buf`.
+    marked: u64 = 0
+    /// How many of those were already written as bytes.
+    head: u64 = 0
+    len: u64 = 0
+    seq: u64 = 0
+    offset: u64 = 0
+}
+
+priv fn slot_new() -> Slot { Slot { z: [flate_new(MAIN_BITS)], cells: [], buf: [], window: [] } }
+
+@derive(Copy, Eq)
+priv enum Task { Decode, Gap, Finish }
+
+priv struct Job { task: Task, slot: Slot, from: u64, until: u64 }
+priv struct Done<S> { slot: Slot, out: S }
+
+/// Everything the workers share, passed from hand to hand through a one-place channel.
+priv struct Hub<S> {
+    free: Vec<Slot>
+    waiting: Vec<Slot>
+    done: Vec<Done<S>>
+    total: Vec<S>
+    window: Vec<u8>
+    /// The decoder stopped inside a block, or parked between blocks.
+    z: Vec<Flate>
+    chunk: u64
+    chunks: u64
+    next: u64
+    front: u64
+    /// Next bit of the frontier.
+    at: u64
+    inside: bool = false
+    gap: bool = false
+    finished: bool = false
+    ok: bool = false
+    misses: u64 = 0
+    made: u64 = 0
+    max: u64
+    seq: u64 = 0
+    merged: u64 = 0
+    merging: bool = false
+}
+
+@overflow(wrap)
+priv fn chunk_from<S>(h: Hub<S>, i: u64) -> u64 { i * h.chunk * 8 }
+
+/// Speculative decode of the chunk in `from..until` (bits).
+@overflow(wrap)
+priv fn decode_chunk(input: [u8], mut s: Slot, from: u64, until: u64) {
+    need_tables(mut s.z[0])
+    s.start = find_block(input, from, until, mut s.z[0].t[0])
+    s.marked = 0
+    s.head = 0
+    s.len = 0
+    if s.start == NOWHERE { return }
+    flate_start(mut s.z[0], input, s.start)
+    if s.cells.len() < WINDOW * 2 {
+        s.cells.resize_u8(WINDOW * 8 + SLACK * 2, 0)
+        let c = s.cells.slice_mut(0, WINDOW * 2)
+        for i in 0..WINDOW { std.bytes.store_u16_le_slice(mut c, i * 2, (MARK + i).to_u16()) }
+    }
+    let pos = WINDOW
+    while true {
+        let stop = pos + WINDOW
+        run_cells(input, mut s.z[0], mut s.cells, mut pos, stop, until)
+        s.marked = pos - WINDOW
+        s.len = s.marked
+        if pos < stop || s.marked * 2 >= PIECE_MAX { return }
+        if s.marked >= WINDOW && !has_mark(s.cells.view_of()[(pos - WINDOW) * 2..pos * 2]) { break }
+    }
+    let n = s.marked
+    if s.buf.len() < n + SLACK { s.buf.resize_u8(n * 4 + SLACK * 2, 0) }
+    narrow(s.cells.view_of()[n * 2..pos * 2], mut s.buf.slice_mut(n - WINDOW, n))
+    s.marked = n - WINDOW
+    run_bytes(input, mut s.z[0], mut s.buf, mut n, n - WINDOW, n - WINDOW, PIECE_MAX, until)
+    s.len = n
+}
+
+/// Whether any 16-bit cell is a marker.
+@overflow(wrap)
+priv fn has_mark(cells: [u8]) -> bool {
+    let n = cells.len()
+    let i: u64 = 0
+    let acc = std.simd.u8x32.splat(0)
+    while n >= 32 && i <= n - 32 {
+        acc = acc | std.simd.u8x32.load(cells, i)
+        i += 32
+    }
+    let w = std.simd.u8x32.to_array(acc)
+    let odd: u8 = 0
+    for k in 0..16u64 { odd |= w[k * 2 + 1] }
+    while i + 1 < n {
+        odd |= cells[i + 1]
+        i += 2
+    }
+    odd != 0
+}
+
+/// Low bytes of the cells.
+@inline(always)
+@overflow(wrap)
+priv fn even_bytes(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let lo = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16])
+    let hi = std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.swizzle(a, lo) | std.simd.u8x16.swizzle(b, hi)
+}
+
+@overflow(wrap)
+priv fn narrow(cells: [u8], mut out: [u8]) {
+    let n = out.len()
+    if n > (1u64 << 60) || cells.len() < n * 2 || cells.len() > (1u64 << 60) { return }
+    let i: u64 = 0
+    while n >= 16 && i <= n - 16 {
+        std.simd.u8x16.store(even_bytes(std.simd.u8x16.load(cells, i * 2), std.simd.u8x16.load(cells, i * 2 + 16)), mut out, i)
+        i += 16
+    }
+    while i < n {
+        out[i] = cells[i * 2]
+        i += 1
+    }
+}
+
+/// Turns cells into bytes. `known` maps every cell value: literals to themselves, markers to the
+/// window that ends right before the first cell.
+@overflow(wrap)
+priv fn resolve(cells: [u8], known: [u8; 65536], mut out: [u8]) {
+    let n = out.len()
+    if n > (1u64 << 60) || cells.len() < n * 2 || cells.len() > (1u64 << 60) { return }
+    let i: u64 = 0
+    while n >= 16 && i <= n - 16 {
+        let at = i * 2
+        let any = std.bytes.load_u64_le(cells, at) | std.bytes.load_u64_le(cells, at + 8) | std.bytes.load_u64_le(cells, at + 16) | std.bytes.load_u64_le(cells, at + 24)
+        if (any & 0x8000_8000_8000_8000) == 0 {
+            std.simd.u8x16.store(even_bytes(std.simd.u8x16.load(cells, at), std.simd.u8x16.load(cells, at + 16)), mut out, i)
+        } else {
+            for q in 0..4u64 {
+                let w = std.bytes.load_u64_le(cells, at + q * 8)
+                let v = known[w & 0xffff].to_u32() | (known[(w >> 16) & 0xffff].to_u32() << 8) | (known[(w >> 32) & 0xffff].to_u32() << 16) | (known[w >> 48].to_u32() << 24)
+                std.bytes.store_u32_le_slice(mut out, i + q * 4, v)
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        out[i] = known[std.bytes.load_u16_le(cells, i * 2).to_u64()]
+        i += 1
+    }
+}
+
+/// The value of every cell given a full window.
+priv fn known_cells(window: [u8], mut known: [u8; 65536]) {
+    for i in 0..256u64 { known[i] = i.to_u8() }
+    if window.len() == WINDOW { let _ = std.slice.copy_bytes(mut known[WINDOW..65536], window) }
+}
+
+/// Resolves what is left of a piece, runs the stage on it.
+@overflow(wrap)
+priv fn finish_piece<S: Stage>(mut s: Slot, proto: S) -> S {
+    if s.marked > 0 {
+        let known = [0u8; 65536]
+        known_cells(s.window, mut known)
+        if s.buf.len() < s.marked { s.buf.resize_u8(s.marked, 0) }
+        resolve(s.cells.view_of()[WINDOW * 2..(WINDOW + s.marked) * 2], known, mut s.buf.slice_mut(0, s.marked))
+        s.marked = 0
+    }
+    let out = Stage.fresh(proto)
+    Stage.work(mut out, mut s.buf, s.head, s.head + s.len, s.offset)
+    out
+}
+
+/// Slides the frontier's window over the piece.
+@overflow(wrap)
+priv fn slide<S>(mut h: Hub<S>, s: Slot) {
+    let end = s.head + s.len
+    if end - s.marked >= WINDOW {
+        h.window.clear()
+        h.window.push_bytes(s.buf.view_of()[end - WINDOW..end])
+        return
+    }
+    // Only a piece that is all cells is this short of bytes, or a gap near the very start.
+    if s.marked == 0 {
+        let from = if end > WINDOW { end - WINDOW } else { 0u64 }
+        h.window.clear()
+        h.window.push_bytes(s.buf.view_of()[from..end])
+        return
+    }
+    let take = if s.marked < WINDOW { s.marked } else { WINDOW }
+    let known = [0u8; 65536]
+    known_cells(h.window, mut known)
+    let tail = [0u8; 32768]
+    resolve(s.cells.view_of()[(WINDOW + s.marked - take) * 2..(WINDOW + s.marked) * 2], known, mut tail[0..take])
+    let next: Vec<u8> = Vec.with_capacity(WINDOW)
+    next.push_bytes(h.window.view_of()[take..WINDOW])
+    next.push_bytes(tail[0..take])
+    h.window = move next
+}
+
+/// Takes the next piece in stream order: checks how it ended and sends it on to be finished.
+@overflow(wrap)
+priv fn accept<S>(mut h: Hub<S>, move piece: Slot, jobs: std.sync.Channel<Job>) {
+    let s = move piece
+    s.window.clear()
+    s.window.push_bytes(h.window)
+    slide(mut h, s)
+    let mode = s.z[0].mode
+    h.at = bit_pos(s.z[0].bits)
+    h.inside = !(mode is .Header)
+    if mode is .End {
+        h.finished = true
+        h.ok = true
+    } else if mode is .Bad {
+        h.finished = true
+    }
+    if h.inside && !h.finished { std.mem.swap(mut h.z, mut s.z) }
+    s.offset = h.made
+    if s.len > h.max - h.made {
+        s.len = h.max - h.made
+        h.finished = true
+        h.ok = false
+    }
+    h.made += s.len
+    s.seq = h.seq
+    h.seq += 1
+    let _ = jobs.try_send(Job { task: .Finish, slot: move s, from: 0, until: 0 })
+}
+
+/// Moves the frontier as far as the decoded chunks allow, then hands out free slots.
+@overflow(wrap)
+priv fn advance<S>(mut h: Hub<S>, jobs: std.sync.Channel<Job>) {
+    while !h.finished && !h.gap {
+        let until = if h.front < h.chunks { chunk_from(h, h.front) } else { NOWHERE }
+        if h.inside || h.at < until || h.front >= h.chunks {
+            if h.free.len() == 0 { break }
+            start_gap(mut h, until, jobs)
+            break
+        }
+        let found: u64 = NOWHERE
+        for i in 0..h.waiting.len() { if h.waiting[i].chunk == h.front { found = i } }
+        if found == NOWHERE { break }
+        let start = h.waiting[found].start
+        if start != NOWHERE && start > h.at && h.window.len() == WINDOW {
+            if h.free.len() == 0 { break }
+            start_gap(mut h, start, jobs)
+            break
+        }
+        let Some(s) = (try h.waiting.swap_remove(found)).ok() else { break }
+        h.front += 1
+        if start == h.at && h.window.len() == WINDOW {
+            h.misses = 0
+            accept(mut h, move s, jobs)
+        } else {
+            // After a run of misses, stop guessing: this encoder leaves nothing to find.
+            h.misses += 1
+            if h.misses > 24 { h.chunks = h.next }
+            h.free.push(move s)
+        }
+    }
+    while !h.finished && h.next < h.chunks && h.free.len() > RESERVE {
+        let Some(s) = h.free.try_pop() else { break }
+        let from = chunk_from(h, h.next)
+        let slot = move s
+        slot.chunk = h.next
+        h.next += 1
+        let _ = jobs.try_send(Job { task: .Decode, slot: move slot, from, until: from + h.chunk * 8 })
+    }
+}
+
+@overflow(wrap)
+priv fn start_gap<S>(mut h: Hub<S>, until: u64, jobs: std.sync.Channel<Job>) {
+    let Some(s) = h.free.try_pop() else { return }
+    let slot = move s
+    if h.inside {
+        std.mem.swap(mut h.z, mut slot.z)
+    } else {
+        slot.z[0].bits = Bits {}
+    }
+    slot.start = h.at
+    slot.window.clear()
+    slot.window.push_bytes(h.window)
+    h.gap = true
+    let _ = jobs.try_send(Job { task: .Gap, slot: move slot, from: if h.inside { NOWHERE } else { h.at }, until })
+}
+
+/// Decodes on from the frontier, whose window is known.
+@overflow(wrap)
+priv fn decode_gap(input: [u8], mut s: Slot, from: u64, until: u64) {
+    if from != NOWHERE { flate_start(mut s.z[0], input, from) }
+    let w = s.window.len()
+    if s.buf.len() < w + SLACK { s.buf.resize_u8(w + 65_536 + SLACK, 0) }
+    let _ = std.slice.copy_bytes(mut s.buf.slice_mut(0, w), s.window)
+    let pos = w
+    run_bytes(input, mut s.z[0], mut s.buf, mut pos, 0, w, w + PIECE_MAX, until)
+    s.marked = 0
+    s.head = w
+    s.len = pos - w
+}
+
+/// Merges finished pieces in order for as long as the next one is there. One worker at a time.
+priv fn merge_ready<S: Stage + std.Portable + std.Storable>(hub: std.sync.Channel<Hub<S>>, move first: Hub<S>, jobs: std.sync.Channel<Job>) {
+    let h = move first
+    if h.merging {
+        put_hub(hub, move h, jobs)
+        return
+    }
+    while true {
+        let found: u64 = NOWHERE
+        for i in 0..h.done.len() { if h.done[i].slot.seq == h.merged { found = i } }
+        if found == NOWHERE { break }
+        let Some(d) = (try h.done.swap_remove(found)).ok() else { break }
+        let .Some(t) = h.total.try_pop() else { break }
+        let total = move t
+        h.merging = true
+        put_hub(hub, move h, jobs)
+        let slot = move d.slot
+        let go = Stage.merge(mut total, move d.out, mut slot.buf, slot.head, slot.head + slot.len)
+        let .Some(back) = (try hub.recv()).ok() else { return }
+        h = move back
+        h.merging = false
+        h.merged += 1
+        h.total.push(move total)
+        h.free.push(move slot)
+        if !go {
+            h.finished = true
+            h.ok = false
+            h.merged = h.seq
+        }
+        advance(mut h, jobs)
+    }
+    put_hub(hub, move h, jobs)
+}
+
+/// Gives the shared state back, closing the queue once nothing more can happen.
+priv fn put_hub<S: std.Portable>(hub: std.sync.Channel<Hub<S>>, move h: Hub<S>, jobs: std.sync.Channel<Job>) {
+    if h.finished && !h.gap && h.merged == h.seq && !h.merging { jobs.close() }
+    let _ = hub.try_send(move h)
+}
+
+priv fn par_worker<S: Stage + std.Portable + std.Storable + std.Shareable>(input: [u8], jobs: std.sync.Channel<Job>, hub: std.sync.Channel<Hub<S>>, stop: std.sync.Atomic<bool>, proto: S) {
+    while (try jobs.recv()).ok() is .Some(j) {
+        let job = move j
+        let slot = move job.slot
+        if job.task is .Finish {
+            let out = finish_piece(mut slot, proto)
+            let .Some(got) = (try hub.recv()).ok() else { return }
+            let h = move got
+            h.done.push(Done<S> { slot: move slot, out: move out })
+            merge_ready(hub, move h, jobs)
+            continue
+        }
+        if stop.load(.Relaxed) { continue }
+        let gap = job.task is .Gap
+        if gap { decode_gap(input, mut slot, job.from, job.until) } else { decode_chunk(input, mut slot, job.from, job.until) }
+        let .Some(got) = (try hub.recv()).ok() else { return }
+        let h = move got
+        if gap {
+            h.gap = false
+            accept(mut h, move slot, jobs)
+        } else {
+            h.waiting.push(move slot)
+        }
+        advance(mut h, jobs)
+        if h.finished { stop.store(true, .Relaxed) }
+        put_hub(hub, move h, jobs)
+    }
+}
+
+/// Decodes `input` from bit `from`, at most `max` bytes, through `proto`'s stage. Returns the merged
+/// total, the bytes made and whether the stream was whole.
+@overflow(wrap)
+priv fn run_stage<S: Stage + std.Portable + std.Storable + std.Shareable>(input: [u8], from: u64, max: u64, proto: S) -> (S, u64, bool) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let chunk = input.len() / (width * 8)
+    if chunk < CHUNK_MIN { chunk = CHUNK_MIN }
+    if chunk > CHUNK_MAX { chunk = CHUNK_MAX }
+    let chunks = if width < 2 { 0u64 } else { input.len() / chunk }
+    let slots = if chunks == 0 { 2u64 } else { width * 2 + 4 }
+    let h = Hub<S> {
+        free: [], waiting: [], done: [], total: [Stage.fresh(proto)], window: [], z: [flate_new(MAIN_BITS)],
+        chunk, chunks, next: 1, front: 1, at: from, max,
+    }
+    for _ in 0..slots { h.free.push(slot_new()) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let hub: std.sync.Channel<Hub<S>> = std.sync.Channel.new(1)
+    let stop = std.sync.Atomic.new(false)
+    advance(mut h, jobs)
+    let _ = hub.try_send(move h)
+    std.tasks.parallel_for(if chunks == 0 { 1u64 } else { width }) { _ => par_worker(input, jobs, hub, stop, proto) }
+    let last = (try hub.recv()).ok()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move hub)
+    let .Some(got) = last else { return (Stage.fresh(proto), 0, false) }
+    let end = move got
+    let .Some(t) = end.total.try_pop() else { return (Stage.fresh(proto), 0, false) }
+    (move t, end.made, end.ok)
+}

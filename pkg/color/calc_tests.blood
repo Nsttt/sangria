@@ -1,0 +1,29 @@
+/// Meaning of the operators and rejection of damaged programs. `pkg/jit` compares every engine with the direct interpreter.
+namespace color
+
+test "known values" {
+    let out: Vec<f64> = []
+    let cases: Vec<(str, [f64; 2], f64)> = [
+        ("{ 360 atan }", [0.0, 0.0], 0.0), ("{ 100 atan }", [-100.0, 0.0], 315.0), ("{ pop -0.5 round }", [0.0, 0.0], 0.0), ("{ pop 6.5 round }", [0.0, 0.0], 7.0),
+        ("{ pop -5 3 mod }", [0.0, 0.0], -2.0), ("{ pop -7 2 idiv }", [0.0, 0.0], -3.0), ("{ pop 7 -3 bitshift }", [0.0, 0.0], 0.0), ("{ pop 7 3 bitshift }", [0.0, 0.0], 56.0),
+        ("{ sin }", [90.0, 0.0], 1.0), ("{ cos }", [60.0, 0.0], 0.5), ("{ pop true false or {4} {5} ifelse }", [0.0, 0.0], 4.0), ("{ pop 52 not }", [0.0, 0.0], -53.0),
+        ("{ pop 16#1F }", [0.0, 0.0], 31.0), ("{ pop 1 2 3 4 4 1 roll pop pop pop }", [0.0, 0.0], 4.0), ("{ pop 2147483647 1 add }", [0.0, 0.0], 2147483648.0),
+        ("{ pop 9 0.5 exp }", [0.0, 0.0], 3.0), ("{ pop .5 -.25 add +1. add 5. mul 1e1 div }", [0.0, 0.0], 0.625),
+    ]
+    for c in cases {
+        let p = Program.compile_in(c.0, [-1000.0, 1000.0], 1)?
+        out.clear()
+        p.eval([c.1[0]], mut out)
+        assert std.f64.abs(out[0] - c.2) < 1.0e-12
+    }
+}
+test "damaged programs are refused" {
+    let bad = ["", "{", "}", "add", "{ add }", "{ pop pop }", "{ foo }", "{ 1 {1} }", "{ {1} {2} if }", "{ dup {1} ifelse }", "{ 1..2 }", "{ - }", "{ 300 copy }", "{ 3 index }", "{ 5 1 roll }", "{ 1e999 }"]
+    for s in bad {
+        let r = try Program.compile_in(s, [0.0, 1.0], 2)
+        let accepted = if r is .Ok(_) { s } else { "" }
+        assert accepted == ""
+    }
+    // What follows the last brace does not matter.
+    assert (try Program.compile_in("{ dup } trailing", [0.0, 1.0], 2)) is .Ok(_)
+}

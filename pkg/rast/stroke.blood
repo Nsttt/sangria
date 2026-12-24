@@ -1,0 +1,479 @@
+/// Strokes: the area a pen sweeps along a path, as contours to fill NonZero.
+///
+/// The work is done in pen space, where the pen is a circle of radius 1: caps and joins are built there and
+/// then mapped to the page, so matrices that stretch or shear the pen need nothing special. Every contour is
+/// a sum of pieces (one box per segment, one wedge per join, the caps) with the same orientation, so winding
+/// numbers never cancel, however short the segments or sharp the turns.
+namespace rast
+
+/// A stroke ready to fill NonZero, to be painted with its opacity times `alpha`.
+pub struct Ink {
+    pub edges: Edges
+    /// 1, except for dashes too small to be seen one by one.
+    pub alpha: f64 = 1.0
+    /// How far, at most, the coverage of a pixel is from the true one because of `alpha`.
+    pub error: f64 = 0.0
+}
+
+/// Outline of the stroke of `p` (user space) under `m`, to be filled NonZero. Dashes and zero-length
+/// segments follow ISO 32000 8.4.3; `min_px` widens thinner lines to that many pixels (0 = never; a width
+/// of 0 is always at least 1 pixel wide). `tol` as in `flatten`.
+///
+/// Dashes too small to be seen come out as a solid line, for want of an alpha: `stroke_ink` gives it.
+pub fn stroke(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Edges {
+    let k = stroke_ink(p, s, m, tol, min_px, geo.IRect { x0: -REACH, y0: -REACH, x1: REACH, y1: REACH })
+    std.mem.replace(mut k.edges, Edges.new())
+}
+
+/// `stroke` for the pixels of `view` only. When the dash pattern is far smaller than a pixel (a period under
+/// 1/128 of one, or under 1/8 if there are more than a million dashes in view) the result is the solid
+/// stroke and the share of it that the dashes cover, caps included; no pixel is off by more than `error`,
+/// half a period.
+pub fn stroke_ink(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64, view: geo.IRect) -> Ink {
+    let k = Ink { edges: Edges.new() }
+    let .Some(pen) = Pen.new(s, m, sane_tol(tol), min_px) else { return k }
+    if view.is_empty() { return k }
+    let t = Stroker { sink: Sink.new(view), pen }
+    let dash = Dash.new(s, pen, m)
+    if dash.on {
+        let (alpha, error) = dash.blur(p, m, pen, s, t.sink)
+        if error > 0.0 {
+            k.alpha = alpha
+            k.error = error
+            dash.on = false
+        }
+    }
+    t.path(p, m, dash)
+    k.edges = t.sink.finish()
+    if k.alpha <= 0.0 { k.edges = Edges.new() }
+    k
+}
+
+/// The pen: maps the unit circle of pen space to the page.
+@derive(Copy)
+struct Pen {
+    // Page = a, b, c, d (as in a PDF matrix) times pen space, without the translation; and its inverse.
+    a: f64, b: f64, c: f64, d: f64
+    ia: f64, ib: f64, ic: f64, id: f64
+    // Pen space to user space, for lengths.
+    ua: f64 = 0.0, ub: f64 = 0.0, uc: f64 = 0.0, ud: f64 = 0.0
+    // Can lengths be measured in user space?
+    exact: bool = false
+    // Longest radius on the page.
+    reach: f64
+    cap: Cap, join: Join, miter: f64
+    // Cosine of the turns so small that a corner point is within tolerance, and the arc step.
+    slight: f64, step: f64, tol: f64
+}
+
+@inline priv fn finite4(a: f64, b: f64, c: f64, d: f64) -> bool { std.f64.is_finite(std.f64.abs(a) + std.f64.abs(b) + std.f64.abs(c) + std.f64.abs(d)) }
+
+fn Pen.new(s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Option<Pen> {
+    if !finite4(m.a, m.b, m.c, m.d) || !std.f64.is_finite(s.width) { return .None }
+    let half = std.f64.abs(s.width) * 0.5
+    let least = if min_px > 0.0 && min_px < 1.0e6 { min_px * 0.5 } else if half == 0.0 { 0.5 } else { 0.0 }
+    let (a, b, c, d) = (m.a * half, m.b * half, m.c * half, m.d * half)
+    // Singular values of the matrix: the half-widths of the thinnest and thickest line.
+    let e = (m.a + m.d) * 0.5
+    let f = (m.a - m.d) * 0.5
+    let g = (m.b + m.c) * 0.5
+    let h = (m.b - m.c) * 0.5
+    let q = (e * e + h * h).sqrt()
+    let r = (f * f + g * g).sqrt()
+    let big = (q + r) * half
+    let small = std.f64.abs(q - r) * half
+    if small < least {
+        // Widen the thin axis (or both) and keep the directions: M = U diag V'.
+        let a1 = std.f64.atan2(g, f)
+        let a2 = std.f64.atan2(h, e)
+        let (su, cu) = std.f64.sin_cos((a2 + a1) * 0.5)
+        let (sv, cv) = std.f64.sin_cos((a2 - a1) * 0.5)
+        big = std.f64.max(big, least)
+        small = if q < r { -least } else { least }
+        // U turns by (a2 + a1) / 2 and V' by (a2 - a1) / 2.
+        a = cu * big * cv - su * small * sv
+        c = -(cu * big * sv) - su * small * cv
+        b = su * big * cv + cu * small * sv
+        d = -(su * big * sv) + cu * small * cv
+        small = least
+    }
+    let k = a * d - b * c
+    if !(small > big * 1.0e-9) || !(small > 1.0e-150) || !(big < 1.0e30) || k == 0.0 { return .None }
+    let p = Pen {
+        a, b, c, d, ia: d / k, ib: -b / k, ic: -c / k, id: a / k,
+        reach: big, cap: s.cap, join: s.join, miter: s.miter, slight: 0.0, step: 0.0, tol,
+    }
+    // A corner point stands out by 1 / cos(turn / 2) - 1 of the radius.
+    let over = std.f64.min(tol / big, 0.05)
+    let z = 1.0 / (1.0 + over)
+    p.slight = 2.0 * z * z - 1.0
+    // Arcs keep their area, which leaves a third of the usual error.
+    p.step = std.f64.min(2.0 * std.f64.acos(1.0 - std.f64.min(tol * 1.5 / big, 0.3)), 0.8)
+    if m.invert() is .Some(i) {
+        let (x, y) = i.vec(a, b)
+        let (u, v) = i.vec(c, d)
+        p.ua = x
+        p.ub = y
+        p.uc = u
+        p.ud = v
+        p.exact = finite4(x, y, u, v)
+    }
+    .Some(p)
+}
+
+@inline fn Pen.page(p: Pen, x: f64, y: f64) -> (f64, f64) { (p.a * x + p.c * y, p.b * x + p.d * y) }
+@inline fn Pen.back(p: Pen, x: f64, y: f64) -> (f64, f64) { (p.ia * x + p.ic * y, p.ib * x + p.id * y) }
+/// Length in user space of a pen space vector.
+@inline fn Pen.length(p: Pen, x: f64, y: f64) -> f64 {
+    let u = p.ua * x + p.uc * y
+    let v = p.ub * x + p.ud * y
+    (u * u + v * v).sqrt()
+}
+
+/// A point of the line being stroked, in pen space. `smooth`: a curve goes through it, so it is no corner.
+@derive(Copy) struct Node { x: f64, y: f64, smooth: bool }
+
+struct Stroker {
+    sink: Sink
+    pen: Pen
+    nodes: Vec<Node> = []
+    // Page points of the subpath being read, and whether each is inside a curve.
+    pts: Vec<f64> = []
+    soft: Vec<bool> = []
+    left: Vec<f64> = []
+    right: Vec<f64> = []
+}
+
+/// Reads the path and strokes its subpaths one by one.
+fn Stroker.path(mut t: Stroker, p: geo.Path, m: geo.Mat, dash: Dash) {
+    let pts: [f64] = p.pts
+    let np = pts.len
+    let i: u64 = 0
+    let (sx, sy): (f64, f64) = (0.0, 0.0)
+    let (cx, cy): (f64, f64) = (0.0, 0.0)
+    let open = false
+    let far = t.pen.reach * std.f64.max(1.0, std.f64.min(std.f64.abs(t.pen.miter), 1.0e6)) + 2.0
+    // Curves out of sight become chords, but their length counts when there are dashes.
+    let seen = if dash.on {
+        [-1.0e300f64, -1.0e300, 1.0e300, 1.0e300]
+    } else {
+        [t.sink.x0 - far, t.sink.y0 - far, t.sink.x1 + far, t.sink.y1 + far]
+    }
+    let stack: Vec<f64> = []
+    for op in p.ops {
+        if op == geo.MOVE || (op == geo.LINE && !open) {
+            if i + 2 > np { break }
+            t.subpath(false, m, dash)
+            let (x, y) = m.apply(pts[i], pts[i + 1])
+            i += 2
+            cx = tame(x, cx)
+            cy = tame(y, cy)
+            sx = cx
+            sy = cy
+            t.add(cx, cy, false)
+            open = true
+        } else if op == geo.LINE {
+            if i + 2 > np { break }
+            let (x, y) = m.apply(pts[i], pts[i + 1])
+            i += 2
+            cx = tame(x, cx)
+            cy = tame(y, cy)
+            t.add(cx, cy, false)
+        } else if op == geo.CUBIC {
+            if i + 6 > np { break }
+            let (ax, ay) = m.apply(pts[i], pts[i + 1])
+            let (bx, by) = m.apply(pts[i + 2], pts[i + 3])
+            let (ex, ey) = m.apply(pts[i + 4], pts[i + 5])
+            i += 6
+            let x1 = tame(ax, cx)
+            let y1 = tame(ay, cy)
+            let x2 = tame(bx, x1)
+            let y2 = tame(by, y1)
+            let x3 = tame(ex, x2)
+            let y3 = tame(ey, y2)
+            if !open {
+                sx = x1
+                sy = y1
+                cx = x1
+                cy = y1
+                t.add(cx, cy, false)
+                open = true
+            }
+            add_cubic(mut t.pts, mut stack, [cx, cy, x1, y1, x2, y2, x3, y3], t.pen.tol * 0.5, seen)
+            while t.soft.len() * 2 + 2 < t.pts.len() { t.soft.push(true) }
+            t.soft.push(false)
+            cx = x3
+            cy = y3
+        } else if op == geo.CLOSE && open {
+            t.subpath(true, m, dash)
+            cx = sx
+            cy = sy
+            t.add(sx, sy, false)
+            // Only a new segment makes this point a subpath of its own.
+            open = true
+        }
+    }
+    t.subpath(false, m, dash)
+}
+
+@inline fn Stroker.add(mut t: Stroker, x: f64, y: f64, soft: bool) {
+    t.pts.push(x)
+    t.pts.push(y)
+    t.soft.push(soft)
+}
+
+/// Strokes the subpath read so far.
+priv fn Stroker.subpath(mut t: Stroker, closed: bool, m: geo.Mat, dash: Dash) {
+    let n = t.soft.len()
+    if n == 0 || (n == 1 && !closed) {
+        // A lone `m` paints nothing.
+        t.pts.clear()
+        t.soft.clear()
+        return
+    }
+    t.nodes.clear()
+    // Steps under a ten-millionth of a pixel have no direction worth keeping.
+    let (px, py) = (t.pts[0], t.pts[1])
+    let (ox, oy) = (m.e, m.f)
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) {
+        ox = 0.0
+        oy = 0.0
+    }
+    for i in 0..n {
+        let x = t.pts[i * 2]
+        let y = t.pts[i * 2 + 1]
+        let far = std.f64.abs(x - px) + std.f64.abs(y - py) > 1.0e-7
+        if i > 0 && !far {
+            if !t.soft[i] {
+                let k = t.nodes.len() - 1
+                t.nodes[k].smooth = false
+            }
+            continue
+        }
+        let (u, v) = t.pen.back(x - ox, y - oy)
+        t.nodes.push(Node { x: u, y: v, smooth: t.soft[i] })
+        px = x
+        py = y
+    }
+    if closed && t.nodes.len() > 1 && std.f64.abs(px - t.pts[0]) + std.f64.abs(py - t.pts[1]) <= 1.0e-7 {
+        t.nodes.truncate(t.nodes.len() - 1)
+    }
+    t.pts.clear()
+    t.soft.clear()
+    t.sink.ox = ox
+    t.sink.oy = oy
+    if t.nodes.len() == 1 {
+        // A point. Round caps make it a disc. Square ones need a direction: a segment that goes nowhere takes
+        // the x axis, a closed point has none and paints nothing (ISO 32000-1, 8.5.3.2).
+        let q = t.nodes[0]
+        if t.pen.cap == .Round { t.dot(q.x, q.y, 1.0, 0.0) }
+        if t.pen.cap == .Square && n > 1 {
+            let (vx, vy) = m.vec(1.0, 0.0)
+            let (dx, dy) = t.pen.back(vx, vy)
+            let l = (dx * dx + dy * dy).sqrt()
+            if l > 0.0 { t.dot(q.x, q.y, dx / l, dy / l) }
+        }
+        return
+    }
+    if dash.on {
+        t.dashes(closed, dash)
+    } else {
+        let nodes = std.mem.take(mut t.nodes)
+        t.outline(nodes, closed)
+        t.nodes = nodes
+    }
+}
+
+/// The two caps of a dash of no length whose line runs along (`dx`, `dy`).
+fn Stroker.dot(mut t: Stroker, x: f64, y: f64, dx: f64, dy: f64) {
+    if t.pen.cap == .Butt { return }
+    if t.pen.cap == .Square {
+        t.put(x - dx - dy, y - dy + dx)
+        t.put(x + dx - dy, y + dy + dx)
+        t.put(x + dx + dy, y + dy - dx)
+        t.put(x - dx + dy, y - dy - dx)
+    } else {
+        let n = std.f64.ceil(2.0 * std.f64.PI / t.pen.step).to_u64()
+        if n < 8 { n = 8 }
+        let h = 2.0 * std.f64.PI / n.to_f64()
+        let (s, c) = std.f64.sin_cos(h)
+        // Same area as the circle.
+        let r = (h / s).sqrt()
+        let (u, v) = (r, 0.0f64)
+        for _ in 0..n {
+            t.put(x + u, y - v)
+            let w = u * c - v * s
+            v = u * s + v * c
+            u = w
+        }
+    }
+    t.sink.end()
+}
+
+/// Adds a pen space point to the contour.
+@inline fn Stroker.put(mut t: Stroker, x: f64, y: f64) {
+    let (u, v) = t.pen.page(x, y)
+    t.sink.pt(u + t.sink.ox, v + t.sink.oy)
+}
+
+/// Adds the points strictly between the ends of an arc of radius 1 around (`x`, `y`) that starts at the unit
+/// vector (`u`, `v`) and turns by `angle`.
+priv fn arc(mut out: Vec<f64>, x: f64, y: f64, u: f64, v: f64, angle: f64, step: f64) {
+    let n = std.f64.ceil(std.f64.abs(angle) / step).to_u64()
+    if n < 2 { return }
+    let h = angle / n.to_f64()
+    let (s, c) = std.f64.sin_cos(h)
+    // Out by enough to keep the arc's area.
+    let r = 1.0 + h * h / 12.0 * n.to_f64() / (n - 1).to_f64()
+    let (a, b) = (u, v)
+    for _ in 1..n {
+        let w = a * c - b * s
+        b = a * s + b * c
+        a = w
+        out.push(x + a * r)
+        out.push(y + b * r)
+    }
+}
+
+/// A segment's direction, its length and how much of each side the join at its start has taken.
+@derive(Copy) struct Leg { dx: f64, dy: f64, len: f64, left: f64 = 0.0, right: f64 = 0.0 }
+
+fn leg(p: Node, q: Node) -> Leg {
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len > 0.0 { Leg { dx: dx / len, dy: dy / len, len } } else { Leg { dx: 1.0, dy: 0.0, len: 0.0 } }
+}
+
+/// Builds the contour of a line through `nodes` (two or more), or its two contours when closed.
+fn Stroker.outline(mut t: Stroker, nodes: [Node], closed: bool) {
+    let n = nodes.len
+    if n < 2 { return }
+    let left = std.mem.take(mut t.left)
+    let right = std.mem.take(mut t.right)
+    left.clear()
+    right.clear()
+    let step = t.pen.step
+    if closed {
+        let prev = leg(nodes[n - 1], nodes[0])
+        // Its start is joined last: half of it is kept for that.
+        prev.left = prev.len * 0.5
+        prev.right = prev.len * 0.5
+        for i in 0..n {
+            let next = leg(nodes[i], nodes[if i + 1 < n { i + 1 } else { 0 }])
+            join(mut left, mut right, nodes[i], prev, mut next, t.pen)
+            prev = next
+        }
+        let k: u64 = 0
+        while k < left.len() {
+            t.put(left[k], left[k + 1])
+            k += 2
+        }
+        t.sink.end()
+        k = right.len()
+        while k >= 2 {
+            t.put(right[k - 2], right[k - 1])
+            k -= 2
+        }
+        t.sink.end()
+    } else {
+        let cap = t.pen.cap
+        let prev = leg(nodes[0], nodes[1])
+        let p = nodes[0]
+        // From the right side back to the left one, around the start.
+        if cap == .Round {
+            left.push(p.x + prev.dy); left.push(p.y - prev.dx)
+            arc(mut left, p.x, p.y, prev.dy, -prev.dx, -std.f64.PI, step)
+            left.push(p.x - prev.dy); left.push(p.y + prev.dx)
+        } else {
+            let e = if cap == .Square { 1.0 } else { 0.0 }
+            left.push(p.x + prev.dy - prev.dx * e); left.push(p.y - prev.dx - prev.dy * e)
+            left.push(p.x - prev.dy - prev.dx * e); left.push(p.y + prev.dx - prev.dy * e)
+        }
+        for i in 1..n - 1 {
+            let next = leg(nodes[i], nodes[i + 1])
+            join(mut left, mut right, nodes[i], prev, mut next, t.pen)
+            prev = next
+        }
+        let q = nodes[n - 1]
+        if cap == .Round {
+            left.push(q.x - prev.dy); left.push(q.y + prev.dx)
+            arc(mut left, q.x, q.y, -prev.dy, prev.dx, -std.f64.PI, step)
+            left.push(q.x + prev.dy); left.push(q.y - prev.dx)
+        } else {
+            let e = if cap == .Square { 1.0 } else { 0.0 }
+            left.push(q.x - prev.dy + prev.dx * e); left.push(q.y + prev.dx + prev.dy * e)
+            left.push(q.x + prev.dy + prev.dx * e); left.push(q.y - prev.dx + prev.dy * e)
+        }
+        let k: u64 = 0
+        while k < left.len() {
+            t.put(left[k], left[k + 1])
+            k += 2
+        }
+        k = right.len()
+        while k >= 2 {
+            t.put(right[k - 2], right[k - 1])
+            k -= 2
+        }
+        t.sink.end()
+    }
+    t.left = left
+    t.right = right
+}
+
+/// Adds both sides of the turn from `a` to `b` at `p`.
+@inline
+priv fn join(mut left: Vec<f64>, mut right: Vec<f64>, p: Node, a: Leg, mut b: Leg, pen: Pen) {
+    let cross = a.dx * b.dy - a.dy * b.dx
+    let dot = a.dx * b.dx + a.dy * b.dy
+    // Left normals.
+    let (ax, ay) = (-a.dy, a.dx)
+    let (bx, by) = (-b.dy, b.dx)
+    // Where the borders of both segments cross, seen from `p`: on the left, and mirrored on the right.
+    let k = 1.0 / (1.0 + dot)
+    let (ox, oy) = ((ax + bx) * k, (ay + by) * k)
+    // The inner borders are cut there if both segments' boxes contain all of what is cut: the kite between
+    // `p`, both normals and the crossing.
+    let turn_left = cross > 0.0
+    let trim = std.f64.abs(cross) * k
+    let used = if turn_left { a.left } else { a.right }
+    let wide = std.f64.abs(cross)
+    let fits = dot > -0.99 && trim + used <= a.len && trim * 2.0 <= b.len && wide <= a.len && wide <= b.len
+    if fits { if turn_left { b.left = trim } else { b.right = trim } }
+    let slight = dot >= pen.slight
+    let corner = slight || (!p.smooth && pen.join == .Miter && 2.0 * k <= pen.miter * pen.miter * (1.0 + 1.0e-9) && dot > -1.0 + 1.0e-15)
+    let round = !corner && (p.smooth || pen.join == .Round)
+    if turn_left {
+        inner(mut left, p, ax, ay, bx, by, ox, oy, fits)
+        outer(mut right, p, -ax, -ay, -bx, -by, -ox, -oy, corner, round, cross, dot, pen.step)
+    } else {
+        inner(mut right, p, -ax, -ay, -bx, -by, -ox, -oy, fits)
+        outer(mut left, p, ax, ay, bx, by, ox, oy, corner, round, cross, dot, pen.step)
+    }
+}
+
+@inline
+priv fn inner(mut out: Vec<f64>, p: Node, ax: f64, ay: f64, bx: f64, by: f64, ox: f64, oy: f64, fits: bool) {
+    if fits {
+        out.push(p.x + ox); out.push(p.y + oy)
+    } else {
+        // Through the point itself: the whole box of each segment, overlapping.
+        out.push(p.x + ax); out.push(p.y + ay)
+        out.push(p.x); out.push(p.y)
+        out.push(p.x + bx); out.push(p.y + by)
+    }
+}
+
+@inline
+priv fn outer(
+    mut out: Vec<f64>, p: Node, ax: f64, ay: f64, bx: f64, by: f64, ox: f64, oy: f64,
+    corner: bool, round: bool, cross: f64, dot: f64, step: f64,
+) {
+    if corner {
+        out.push(p.x + ox); out.push(p.y + oy)
+        return
+    }
+    out.push(p.x + ax); out.push(p.y + ay)
+    if round { arc(mut out, p.x, p.y, ax, ay, if cross > 0.0 { std.f64.atan2(cross, dot) } else { -std.f64.atan2(-cross, dot) }, step) }
+    out.push(p.x + bx); out.push(p.y + by)
+}

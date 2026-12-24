@@ -1,0 +1,68 @@
+/// The public ways to run a big Flate stream: into one buffer, or through a consumer.
+namespace codec
+
+/// Below this many compressed bytes, handing work around costs more than it saves.
+priv const PAR_MIN: u64 = 768u64 << 10
+
+/// Receives a decoded stream. Calls come one at a time and in stream order, though not always from
+/// the same thread. `false` stops the decoding.
+pub trait ByteSink {
+    fn take(mut s: Self, bytes: [u8]) -> bool;
+    /// An empty sink with the same settings.
+    fn fresh(proto: Self) -> Self from {};
+}
+
+priv struct Feed<C> { sink: C }
+impl<C: ByteSink> Stage for Feed<C> {
+    fn fresh(proto: Self) -> Self { Feed<C> { sink: ByteSink.fresh(proto.sink) } }
+    fn work(mut _s: Self, mut _buf: Vec<u8>, _head: u64, _len: u64, _offset: u64) {}
+    fn merge(mut s: Self, move _next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool { ByteSink.take(mut s.sink, buf.view_of()[head..len]) }
+}
+
+/// Decodes a zlib or raw DEFLATE stream of any size on every worker, in bounded memory (a few tens of
+/// megabytes per worker at most), handing the bytes to `sink` in order. Returns the sink, the number of bytes
+/// decoded and whether the stream was whole. The bytes are exactly those of [[inflate]].
+pub fn inflate_stream<C: ByteSink + std.Portable + std.Storable + std.Shareable>(input: [u8], max_out: u64, sink: C) -> (C, u64, bool) needs { std.tasks.Tasks } {
+    let (s, made, ok) = run_stage(input, zlib_skip(input) * 8, max_out, Feed<C> { sink: ByteSink.fresh(sink) })
+    (move s.sink, made, ok)
+}
+
+priv struct Part { bytes: Vec<u8>, head: u64, len: u64, at: u64 }
+priv struct Gather { parts: Vec<Part>, made: u64 = 0 }
+impl Stage for Gather {
+    fn fresh(_proto: Self) -> Self { Gather { parts: [] } }
+    fn work(mut _s: Self, mut _buf: Vec<u8>, _head: u64, _len: u64, _offset: u64) {}
+    fn merge(mut s: Self, move _next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool {
+        if len > head { s.parts.push(Part { bytes: std.mem.replace(mut buf, []), head, len, at: s.made }) }
+        s.made += len - head
+        true
+    }
+}
+
+/// Same result as [[inflate]], using every worker on large streams.
+@overflow(wrap)
+pub fn inflate_par(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool needs { std.tasks.Tasks } {
+    if input.len() < PAR_MIN || std.tasks.Tasks.width() < 2 { return inflate(input, max_out, mut out) }
+    let (g, made, ok) = run_stage(input, zlib_skip(input) * 8, max_out, Gather { parts: [] })
+    let base = out.len()
+    out.resize_u8(base + made, 0)
+    let parts: [Part] = g.parts
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(base, base + made), 1u64 << 20) { i, mut dst => copy_parts(parts, i << 20, mut dst) }
+    ok
+}
+
+/// Fills `dst`, which starts at byte `from` of the whole, from the parts that cover it.
+@overflow(wrap)
+priv fn copy_parts(parts: [Part], from: u64, mut dst: [u8]) {
+    let k = std.slice.partition_point(parts) { p => p.at + (p.len - p.head) <= from }
+    let done: u64 = 0
+    while done < dst.len() && k < parts.len() {
+        let p: view Part = parts[k]
+        let skip = from + done - p.at
+        let n = p.len - p.head - skip
+        if n > dst.len() - done { n = dst.len() - done }
+        let _ = std.slice.copy_bytes(mut dst[done..done + n], p.bytes.view_of()[p.head + skip..p.head + skip + n])
+        done += n
+        k += 1
+    }
+}

@@ -1,0 +1,191 @@
+/// Running a loop until every lane has done its rounds or is known to be in a cycle.
+namespace color
+
+/// Rows of lanes a loop works on: for each variable, its current value and (state only) its saved one and the one before the
+/// last round (interpreter only); then the period found and the rounds done. There are two such sets; the second one keeps
+/// the lanes whose cycle has been found.
+priv fn loop_rows(l: Loop) -> u64 { 3 * l.roles.len() + 2 }
+@inline priv fn row(l: Loop, base: u64, j: u64, which: u64) -> u64 { base + (3 * j + which) * STRIDE }
+@inline priv fn row_period(l: Loop, base: u64) -> u64 { base + 3 * l.roles.len() * STRIDE }
+@inline priv fn row_rounds(l: Loop, base: u64) -> u64 { base + (3 * l.roles.len() + 1) * STRIDE }
+
+/// Offsets in bytes, in the order `Asm.looped` asks for.
+priv fn loop_offsets(l: Loop, base: u64, mut out: Vec<u32>) {
+    for j in 0..l.roles.len() {
+        let class = l.roles[j].class
+        if class == C_STEADY { continue }
+        out.push((row(l, base, j, 0) * 8).to_u32())
+        if class == C_STATE { out.push((row(l, base, j, 1) * 8).to_u32()) }
+    }
+    out.push((row_period(l, base) * 8).to_u32())
+    out.push((row_rounds(l, base) * 8).to_u32())
+}
+
+/// `chunks` times `k` rounds on the working lanes 0..n. Afterwards each lane has a period if it was found to repeat, and the
+/// number of rounds it really did (a group stops early when all of its lanes repeat). Lanes past `n` may be used as padding.
+pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, fast: bool, mut mem: [f64], base: u64) needs { Jit } {
+    let period = row_period(l, base)
+    for i in 0..n + 16 { mem[period + i] = 0.0 }
+    if fast && l.lanes > 0 {
+        let g = l.lanes.to_u64()
+        let m = (n + g - 1) / g * g
+        // Padding copies the first lane, which keeps it harmless.
+        for j in 0..l.roles.len() { for w in 0..2u64 { for i in n..m { mem[row(l, base, j, w) + i] = mem[row(l, base, j, w)] } } }
+        mem[HEAD_STEPS] = std.f64.from_bits(k)
+        mem[HEAD_CHUNKS] = std.f64.from_bits(chunks)
+        p.enter(mut mem, l.chain, m)
+        return
+    }
+    let binds: Vec<u32> = []
+    for _ in 0..2 { for j in 0..l.roles.len() { binds.push(row(l, base, j, 0).to_u32()) } }
+    let done: u64 = 0
+    for _ in 0..chunks {
+        for i in 0..k {
+            if i + 1 == k {
+                for j in 0..l.roles.len() { if l.roles[j].class == C_STATE { mem.copy_within(row(l, base, j, 2), row(l, base, j, 0), n) } }
+            }
+            l.kernel.interpret(mut mem, binds, p.temp, n)
+        }
+        done += k
+        let busy = false
+        for i in 0..n {
+            if mem[period + i].to_bits() != 0 { continue }
+            let same = true
+            let back = true
+            for j in 0..l.roles.len() {
+                if l.roles[j].class != C_STATE { continue }
+                let v = mem[row(l, base, j, 0) + i].to_bits()
+                if v != mem[row(l, base, j, 2) + i].to_bits() { same = false }
+                if v != mem[row(l, base, j, 1) + i].to_bits() { back = false }
+            }
+            if same || back { mem[period + i] = std.f64.from_bits(if same { 1 } else { done }) } else { busy = true }
+        }
+        if !busy { break }
+    }
+    let rounds = row_rounds(l, base)
+    for i in 0..n { mem[rounds + i] = std.f64.from_bits(done) }
+}
+
+/// What a counter row adds up to.
+@inline priv fn counted(l: Loop, fast: bool, j: u64, v: f64) -> f64 { if fast && l.lanes > 0 { v.to_bits().to_i64().to_f64() * l.roles[j].gain } else { v } }
+
+pub fn Program.run_loop(p: Program, s: Step, n: u64, mut ws: Work) needs { Jit } {
+    let l = p.loops.get_view(s.a.to_u64())
+    let .Some(l) = l else { return }
+    let binds = p.binds[s.b.to_u64()..]
+    let vars = l.roles.len()
+    let total = s.c.to_u64()
+    // Counters must stay whole and small, or adding them up another way would round differently.
+    for j in 0..vars {
+        let r = l.roles[j]
+        if r.class != C_COUNTER && r.class != C_STEADY { continue }
+        let at = binds[j].to_u64()
+        for i in 0..n {
+            let v = ws.mem[at + i]
+            if v != std.f64.trunc(v) || !(std.f64.abs(v) + std.f64.abs(r.gain) * total.to_f64() < 4503599627370496.0) { return p.plain_loop(l, binds, total, n, mut ws.mem) }
+        }
+    }
+    let base = p.scratch
+    let side = base + loop_rows(l) * STRIDE
+    ws.ids.clear()
+    ws.keys.clear()
+    for i in 0..n { ws.ids.push(i.to_u32()) }
+    for j in 0..vars {
+        let at = row(l, base, j, 0)
+        if l.roles[j].class == C_COUNTER { for i in 0..n { ws.mem[at + i] = 0.0 } } else { ws.mem.copy_within(at, binds[j].to_u64(), n) }
+    }
+    let live = n
+    let left = total
+    let stage: u64 = 16
+    while live > 0 && left > 0 {
+        let k = std.num.min(if stage == 16 { 8 } else { 16 }, left)
+        let chunks = std.num.max(std.num.min(stage, left) / k, 1)
+        for j in 0..vars { if l.roles[j].class == C_STATE { ws.mem.copy_within(row(l, base, j, 1), row(l, base, j, 0), live) } }
+        p.chunk(l, k, chunks, live, ws.fast, mut ws.mem, base)
+        let keep: u64 = 0
+        for i in 0..live {
+            let period = ws.mem[row_period(l, base) + i].to_bits()
+            let id = ws.ids[i]
+            if period == 0 {
+                if keep != i {
+                    for j in 0..vars { ws.mem[row(l, base, j, 0) + keep] = ws.mem[row(l, base, j, 0) + i] }
+                    ws.ids[keep] = id
+                }
+                keep += 1
+                continue
+            }
+            let rest = left - ws.mem[row_rounds(l, base) + i].to_bits()
+            if !l.counters && rest % period == 0 {
+                l.settle(binds, id.to_u64(), ws.fast, mut ws.mem, base, i)
+            } else {
+                let q = ws.keys.len()
+                for j in 0..vars { ws.mem[row(l, side, j, 0) + q] = ws.mem[row(l, base, j, 0) + i] }
+                ws.keys.push((period, rest, id))
+            }
+        }
+        live = keep
+        left -= k * chunks
+        stage *= 2
+    }
+    for i in 0..live { l.settle(binds, ws.ids[i].to_u64(), ws.fast, mut ws.mem, base, i) }
+    if !ws.keys.is_empty() { p.finish_cycles(l, binds, mut ws, base, side) }
+    for j in 0..vars {
+        if l.roles[j].class != C_STEADY { continue }
+        let gain = l.roles[j].gain * total.to_f64()
+        let at = binds[j].to_u64()
+        for i in 0..n { ws.mem[at + i] = ws.mem[at + i] + gain }
+    }
+}
+/// Writes working lane `i` back to lane `id` of the program.
+pub fn Loop.settle(l: Loop, binds: [u32], id: u64, fast: bool, mut mem: [f64], base: u64, i: u64) {
+    for j in 0..l.roles.len() {
+        let v = mem[row(l, base, j, 0) + i]
+        let at = binds[j].to_u64() + id
+        if l.roles[j].class == C_STATE { mem[at] = v } else if l.roles[j].class == C_COUNTER { mem[at] = mem[at] + counted(l, fast, j, v) }
+    }
+}
+/// The lanes in `keys` (period, rounds left, lane) go around cycles: measure what one turn adds to the counters, take as many
+/// turns as fit and do the rounds that remain.
+pub fn Program.finish_cycles(p: Program, l: Loop, binds: [u32], mut ws: Work, base: u64, side: u64) needs { Jit } {
+    let vars = l.roles.len()
+    let order: Vec<(u64, u32)> = []
+    let mixed = false
+    for q in 0..ws.keys.len() {
+        let period = ws.keys[q].0
+        order.push(((std.num.min(period, 0xffff_ffff) << 32) | (ws.keys[q].1 % period), q.to_u32()))
+        if order[q].0 != order[0].0 { mixed = true }
+    }
+    if mixed { order.sort_by { a, b => a.0.cmp(b.0) } }
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() && order[to].0 == order[from].0 { to += 1 }
+        let m = to - from
+        let period = ws.keys[order[from].1.to_u64()].0
+        let rest = ws.keys[order[from].1.to_u64()].1 % period
+        for j in 0..vars { for i in 0..m { ws.mem[row(l, base, j, 0) + i] = ws.mem[row(l, side, j, 0) + order[from + i].1.to_u64()] } }
+        if l.counters {
+            for j in 0..vars { if l.roles[j].class == C_COUNTER { for i in 0..m { ws.mem[row(l, base, j, 0) + i] = 0.0 } } }
+            p.chunk(l, period, 1, m, ws.fast, mut ws.mem, base)
+            for j in 0..vars {
+                if l.roles[j].class != C_COUNTER { continue }
+                for i in 0..m {
+                    let q = order[from + i].1.to_u64()
+                    let turns = (ws.keys[q].1 / period).to_f64()
+                    let at = binds[j].to_u64() + ws.keys[q].2.to_u64()
+                    ws.mem[at] = ws.mem[at] + counted(l, ws.fast, j, ws.mem[row(l, side, j, 0) + q]) + turns * counted(l, ws.fast, j, ws.mem[row(l, base, j, 0) + i])
+                    ws.mem[row(l, base, j, 0) + i] = 0.0
+                }
+            }
+        }
+        if rest > 0 { p.chunk(l, rest, 1, m, ws.fast, mut ws.mem, base) }
+        for i in 0..m { l.settle(binds, ws.keys[order[from + i].1.to_u64()].2.to_u64(), ws.fast, mut ws.mem, base, i) }
+        from = to
+    }
+}
+/// Every round, one after another.
+pub fn Program.plain_loop(p: Program, l: Loop, binds: [u32], total: u64, n: u64, mut mem: Vec<f64>) {
+    let twice: Vec<u32> = []
+    for _ in 0..2 { for j in 0..l.roles.len() { twice.push(binds[j]) } }
+    for _ in 0..total { l.kernel.interpret(mut mem, twice, p.temp, n) }
+}

@@ -1,0 +1,242 @@
+/// Evaluation of PDF functions (ISO 32000-2, 7.10).
+namespace color
+
+/// A sampled function reads 2^inputs samples; more inputs than this use the nearest sample in the extra ones.
+const MAX_LERP: u64 = 12
+
+/// Evaluates one point; `out` receives the outputs (cleared first).
+pub fn Func.eval(f: Func, input: [f64], mut out: Vec<f64>) {
+    out.clear()
+    func_append(f, input, mut out)
+}
+
+/// `x` inside [domain[2i], domain[2i + 1]]; NaN goes to the lower limit and a missing or inverted pair leaves it alone.
+@inline priv fn bound(x: f64, limits: [f64], i: u64) -> f64 {
+    if 2 * i + 1 >= limits.len() { return if x == x { x } else { 0.0 } }
+    let lo = limits[2 * i]
+    let hi = limits[2 * i + 1]
+    if !(lo <= hi) { return if x == x { x } else { 0.0 } }
+    if x > lo { if x < hi { x } else { hi } } else { lo }
+}
+@inline priv fn remap(x: f64, a0: f64, a1: f64, b0: f64, b1: f64) -> f64 { if a0 == a1 { b0 } else { b0 + (x - a0) * (b1 - b0) / (a1 - a0) } }
+
+priv fn func_append(f: Func, input: [f64], mut out: Vec<f64>) {
+    let from = out.len()
+    match f {
+        .Identity => for x in input { out.push(x) }
+        .Many(funcs) => {
+            for g in funcs {
+                let at = out.len()
+                func_append(g, input, mut out)
+                if out.len() == at { out.push(0.0) }
+                out.truncate(at + 1)
+            }
+        }
+        .Expo { domain, range, c0, c1, n } => {
+            let x = bound(at_or(input, 0, 0.0), domain, 0)
+            let p = expo_power(x, n)
+            let k = std.num.max(std.num.max(c0.len(), c1.len()), 1)
+            for i in 0..k {
+                let a = at_or(c0, i, 0.0)
+                let b = at_or(c1, i, if c1.is_empty() { 1.0 } else { a })
+                let y = a + p * (b - a)
+                out.push(if range.is_empty() { if y == y { y } else { a } } else { bound(y, range, i) })
+            }
+        }
+        .Stitch { domain, range, funcs, bounds, encode } => {
+            if funcs.is_empty() { return }
+            let x = bound(at_or(input, 0, 0.0), domain, 0)
+            let last = funcs.len() - 1
+            let i: u64 = 0
+            while i < last && i < bounds.len() && !(x < bounds[i]) { i += 1 }
+            let lo = if i == 0 { at_or(domain, 0, 0.0) } else { at_or(bounds, i - 1, 0.0) }
+            let hi = if i == last { at_or(domain, 1, 1.0) } else { at_or(bounds, i, 1.0) }
+            let y: [f64; 1] = [remap(x, lo, hi, at_or(encode, 2 * i, 0.0), at_or(encode, 2 * i + 1, 1.0))]
+            func_append(funcs[i], y, mut out)
+            if !range.is_empty() { for k in from..out.len() { out[k] = bound(out[k], range, k - from) } }
+        }
+        .Sampled { domain, range, size, bps, encode, decode, data } => sampled(domain, range, size, bps, encode, decode, data, input, mut out)
+        .Calc { domain, range, prog } => {
+            let xs: Vec<f64> = []
+            for i in 0..prog.inputs.to_u64() { xs.push(bound(at_or(input, i, 0.0), domain, i)) }
+            prog.eval(xs, mut out)
+            while out.len() - from > prog.outputs.to_u64() { out.truncate(from + prog.outputs.to_u64()) }
+            for k in from..out.len() { out[k] = bound(out[k], range, k - from) }
+        }
+    }
+}
+@inline priv fn expo_power(x: f64, n: f64) -> f64 {
+    if n == 1.0 { return x }
+    let p = std.f64.pow(x, n)
+    if std.f64.is_finite(p) { p } else { 0.0 }
+}
+
+/// Sample number `at` of a bit stream of `bps`-bit values; what lies past the end reads as 0.
+priv fn sample(data: [u8], at: u64, bps: u32) -> f64 {
+    if bps == 8 { return if at < data.len() { data[at].to_f64() } else { 0.0 } }
+    // `at` is below 2^57 (see `sampled`), and so is every index into real data.
+    let bit = at * bps.to_u64()
+    let i = bit / 8
+    if i >= data.len() { return 0.0 }
+    let v: u64 = 0
+    for k in 0..5u64 { v = (v << 8) | (if i + k < data.len() { data[i + k].to_u64() } else { 0 }) }
+    let shift = 40 - (bit % 8) - bps.to_u64()
+    ((v >> shift) & ((1u64 << bps) - 1)).to_f64()
+}
+
+priv fn sampled(domain: [f64], range: [f64], size: [u32], bps: u32, encode: [f64], decode: [f64], data: [u8], input: [f64], mut out: Vec<f64>) {
+    let m = size.len()
+    let limits = if range.is_empty() { decode } else { range }
+    let n = limits.len() / 2
+    let ok = bps == 1 || bps == 2 || bps == 4 || bps == 8 || bps == 12 || bps == 16 || bps == 24 || bps == 32
+    if m == 0 || n == 0 || !ok || m > 64 || n > 4096 {
+        for i in 0..n { out.push(bound(0.0, limits, i)) }
+        return
+    }
+    // Per input: the lower sample, the weight of the upper one and the distance between them.
+    let base: u64 = 0
+    let stride: u64 = n
+    let steps: [u64; 12] = [0; 12]
+    let fracs: [f64; 12] = [0.0; 12]
+    let used: u64 = 0
+    for i in 0..m {
+        let last = if size[i] > 0 { size[i].to_u64() - 1 } else { 0 }
+        let x = bound(at_or(input, i, 0.0), domain, i)
+        let e = remap(x, at_or(domain, 2 * i, 0.0), at_or(domain, 2 * i + 1, 1.0), at_or(encode, 2 * i, 0.0), at_or(encode, 2 * i + 1, last.to_f64()))
+        let p = if e > 0.0 { if e < last.to_f64() { e } else { last.to_f64() } } else { 0.0 }
+        let k = p.to_u64()
+        let t = p - k.to_f64()
+        if t > 0.0 && used == MAX_LERP && t >= 0.5 { k += 1 }
+        base = saturating(base, saturating_mul(k, stride))
+        if t > 0.0 && used < MAX_LERP {
+            steps[used] = stride
+            fracs[used] = t
+            used += 1
+        }
+        stride = saturating_mul(stride, last + 1)
+    }
+    let top = if bps == 32 { 4294967295.0 } else { ((1u64 << bps) - 1).to_f64() }
+    for j in 0..n {
+        let acc = 0.0
+        for c in 0..(1u64 << used) {
+            let w = 1.0
+            let at = base
+            for d in 0..used {
+                if (c >> d) & 1 == 1 {
+                    w *= fracs[d]
+                    at = saturating(at, steps[d])
+                } else {
+                    w *= 1.0 - fracs[d]
+                }
+            }
+            acc += w * sample(data, std.num.min(at, FAR) + j, bps)
+        }
+        let y = remap(acc, 0.0, top, at_or(decode, 2 * j, at_or(limits, 2 * j, 0.0)), at_or(decode, 2 * j + 1, at_or(limits, 2 * j + 1, 1.0)))
+        out.push(bound(y, limits, j))
+    }
+}
+/// Far past the end of any data, with room to add and multiply.
+const FAR: u64 = 0x0080_0000_0000_0000
+@inline priv fn saturating(a: u64, b: u64) -> u64 { if a >= FAR || b >= FAR { FAR } else { a + b } }
+@inline priv fn saturating_mul(a: u64, b: u64) -> u64 { if b != 0 && a > FAR / b { FAR } else { a * b } }
+
+/// Number of outputs when it is known without evaluating (Identity gives as many as it gets).
+pub fn Func.outputs(f: Func, inputs: u32) -> u32 {
+    match f {
+        .Identity => inputs
+        .Many(funcs) => funcs.len().to_u32()
+        .Expo { c0, c1, .. } => std.num.max(std.num.max(c0.len(), c1.len()), 1).to_u32()
+        .Stitch { funcs, .. } => if funcs.is_empty() { 0 } else { funcs[0].outputs(1) }
+        .Sampled { range, decode, .. } => ((if range.is_empty() { decode.len() } else { range.len() }) / 2).to_u32()
+        .Calc { prog, .. } => prog.outputs
+    }
+}
+
+/// Evaluates `n` points. `xs` holds input 0 of every point, then input 1 of every point, ...; `out` is laid out the same way.
+pub fn Func.eval_many(f: Func, xs: [f32], n: u64, mut out: Vec<f32>) {
+    let ys: Vec<f64> = Vec.with_capacity(xs.len())
+    for x in xs { ys.push(x.to_f64()) }
+    let ws = Work.new()
+    provide { Jit.Off } { f.eval_points(ys, n, mut ws, mut out) }
+}
+/// [[Func.eval_many]] from doubles, with memory to reuse, and with the native code of calculator functions if it was installed.
+pub fn Func.eval_points(f: Func, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f32>) needs { Jit } {
+    out.clear()
+    if n == 0 { return }
+    let inputs = xs.len() / n
+    if f is .Identity {
+        for i in 0..inputs * n { out.push(xs[i].to_f32()) }
+        return
+    }
+    let m = f.outputs(inputs.to_u32()).to_u64()
+    for _ in 0..m * n { out.push(0.0) }
+    match f {
+        .Calc { domain, range, prog } => calc_points(domain, range, prog, xs, n, 0, mut ws, mut out)
+        .Many(funcs) => {
+            // Long calculators come one per component too.
+            for j in 0..funcs.len() {
+                match funcs[j] {
+                    .Calc { domain, range, prog } => if prog.outputs == 1 { calc_points(domain, range, prog, xs, n, j, mut ws, mut out) } else { point_by_point(funcs[j], xs, n, 1, j, mut out) }
+                    _ => point_by_point(funcs[j], xs, n, 1, j, mut out)
+                }
+            }
+        }
+        _ => point_by_point(f, xs, n, m, 0, mut out)
+    }
+}
+/// Results 0..m of `f` go to rows `row`..`row + m` of `out`.
+priv fn point_by_point(f: Func, xs: [f64], n: u64, m: u64, row: u64, mut out: [f32]) {
+    let inputs = xs.len() / n
+    let x: Vec<f64> = Vec.filled(inputs, 0.0)
+    let y: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..inputs { x[j] = xs[j * n + i] }
+        f.eval(x, mut y)
+        for j in 0..std.num.min(m, y.len()) { out[(row + j) * n + i] = y[j].to_f32() }
+    }
+}
+priv fn calc_points(domain: [f64], range: [f64], prog: Program, xs: [f64], n: u64, row: u64, mut ws: Work, mut out: [f32]) needs { Jit } {
+    let inputs = xs.len() / n
+    let ins: Vec<f64> = []
+    let res: Vec<f64> = []
+    let at: u64 = 0
+    while at < n {
+        let k = std.num.min(n - at, BATCH)
+        ins.clear()
+        for j in 0..prog.inputs.to_u64() { for i in at..at + k { ins.push(bound(if j < inputs { xs[j * n + i] } else { 0.0 }, domain, j)) } }
+        prog.run(ins, k, mut ws, mut res)
+        for j in 0..prog.outputs.to_u64() { for i in 0..k { out[(row + j) * n + at + i] = bound(res[j * k + i], range, j).to_f32() } }
+        at += k
+    }
+}
+/// Installs the native code of every long calculator inside.
+pub fn Func.install(mut f: Func) needs { Jit } {
+    let old = std.mem.replace(mut f, Func.Identity)
+    f = installed(move old)
+}
+priv fn installed(move f: Func) -> Func needs { Jit } {
+    match move f {
+        .Calc { domain, range, prog } => {
+            let p = prog
+            p.install()
+            Func.Calc { domain: domain, range: range, prog: p }
+        }
+        .Many(funcs) => {
+            let list = funcs
+            for g in mut list { g.install() }
+            Func.Many { funcs: list }
+        }
+        other => other
+    }
+}
+/// Is there native code to install or to run?
+pub fn Func.is_long(f: Func) -> bool {
+    match f {
+        .Calc { prog, .. } => prog.is_long()
+        .Many(funcs) => {
+            for g in funcs { if g.is_long() { return true } }
+            false
+        }
+        _ => false
+    }
+}

@@ -1,0 +1,271 @@
+namespace rast
+
+/// Reference coverage: 256 lines per row, with the covered length measured exactly along each one.
+struct Truth { w: u64, h: u64, cov: Vec<f64> }
+fn Truth.at(t: Truth, x: u64, y: u64) -> f64 { t.cov[y * t.w + x] }
+
+const LEVELS: u64 = 256
+
+fn truth(l: [f32], rule: Rule, w: u64, h: u64, lines: u64) -> Truth {
+    let cov = Vec.filled(w * h, 0.0f64)
+    let xs: Vec<(f64, i32)> = []
+    for j in 0..h * lines {
+        let y = (j.to_f64() + 0.5) / lines.to_f64()
+        xs.clear()
+        for i in 0..l.len / 4 {
+            let (x0, y0, x1, y1) = (l[i * 4].to_f64(), l[i * 4 + 1].to_f64(), l[i * 4 + 2].to_f64(), l[i * 4 + 3].to_f64())
+            if (y0 <= y) == (y1 <= y) { continue }
+            xs.push((x0 + (y - y0) / (y1 - y0) * (x1 - x0), if y1 > y0 { 1 } else { -1 }))
+        }
+        xs.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+        let n: i32 = 0
+        for k in 0..xs.len() {
+            n += xs[k].1
+            if k + 1 == xs.len() || !inside(n, rule) { continue }
+            let a = std.f64.max(xs[k].0, 0.0)
+            let b = std.f64.min(xs[k + 1].0, w.to_f64())
+            let c = std.f64.floor(a).to_u64()
+            while c < w && c.to_f64() < b {
+                let lo = std.f64.max(a, c.to_f64())
+                let hi = std.f64.min(b, c.to_f64() + 1.0)
+                if hi > lo { cov[(j / lines) * w + c] += (hi - lo) / lines.to_f64() }
+                c += 1
+            }
+        }
+    }
+    Truth { w, h, cov }
+}
+
+/// Fills in bands of `band` rows, as a mask and as runs, checks that all agree, and answers the mask.
+fn banded(e: Edges, rule: Rule, w: i32, h: i32, band: i32) -> Vec<u8> {
+    let all = Vec.filled((w * h).to_u64(), 0u8)
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sp = Spans.new()
+    let y: i32 = 0
+    while y < h {
+        let clip = geo.IRect { x0: 0, y0: y, x1: w, y1: if y + band < h { y + band } else { h } }
+        fill(e, rule, clip, true, mut s, mut m)
+        fill_spans(e, rule, clip, true, mut s, mut sp)
+        assert m.box == sp.box
+        assert sp.rows.len() == m.box.h().to_u64() + 1
+        let bw = m.box.w().to_u64()
+        let same = true
+        for r in 0..m.box.h().to_u64() {
+            let row = Vec.filled(bw, 0u8)
+            for k in sp.rows[r]..sp.rows[r + 1] {
+                let q = sp.runs[k.to_u64()]
+                for i in 0..q.n.to_u64() {
+                    row[(q.x - m.box.x0).to_u64() + i] = if q.kind == .Mixed { sp.data[q.at.to_u64() + i] } else { q.alpha }
+                }
+            }
+            for i in 0..bw {
+                if row[i] != m.data[r * bw + i] { same = false }
+                all[((m.box.y0 + r.to_i32()) * w + m.box.x0).to_u64() + i] = m.data[r * bw + i]
+            }
+        }
+        assert same
+        y += band
+    }
+    for c in s.cells { assert c == 0.0 }
+    all
+}
+
+/// Largest and mean difference from the reference, out of 255.
+fn worst(got: [u8], t: Truth) -> (f64, f64) {
+    let top: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..got.len {
+        let d = std.f64.abs(got[i].to_f64() - t.cov[i] * 255.0)
+        if d > top { top = d }
+        sum += d
+    }
+    (top, sum / got.len.to_f64())
+}
+
+fn rnd(mut s: u64) -> f64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let v = s ^ (s >> 33)
+    ((v.wrapping_mul(0xff51afd7ed558ccd)) >> 11).to_f64() / 9007199254740992.0
+}
+
+fn check_path(p: geo.Path, w: i32, h: i32, lim: f64) {
+    let e = flatten(p, geo.Mat.identity(), 0.02)
+    for rule in [Rule.NonZero, Rule.EvenOdd] {
+        let t = truth(e.lines, rule, w.to_u64(), h.to_u64(), LEVELS)
+        let a = banded(e, rule, w, h, h)
+        let (top, mean) = worst(a, t)
+        if top > lim { dbg("worst $top mean $mean") }
+        assert top <= lim
+        let b = banded(e, rule, w, h, 5)
+        assert a.view_of().eq(b)
+    }
+}
+
+test "random polygons match the reference under both rules" (seed: u64) {
+    let s = seed * 77 + 5
+    for round in 0..6 {
+        let p = geo.Path.new()
+        let subs = 1 + (rnd(mut s) * 4.0).to_u64()
+        for _ in 0..subs {
+            let n = 3 + (rnd(mut s) * 5.0).to_u64()
+            let size = if round % 2 == 0 { 24.0 } else { 3.0 }
+            let ox = rnd(mut s) * 20.0 - 2.0
+            let oy = rnd(mut s) * 20.0 - 2.0
+            for i in 0..n {
+                let x = ox + rnd(mut s) * size
+                let y = oy + rnd(mut s) * size
+                if i == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
+            }
+            if rnd(mut s) < 0.5 { p.close() }
+        }
+        check_path(p, 24, 24, 2.2)
+    }
+}
+
+test "wide shapes, with blocks nothing touches" {
+    let p = geo.Path.new()
+    p.move_to(3.3, 2.2); p.line_to(190.7, 4.1); p.line_to(180.2, 30.9); p.line_to(10.5, 36.6); p.close()
+    p.move_to(60.0, 10.5); p.line_to(60.0, 25.5); p.line_to(120.0, 25.5); p.line_to(120.0, 10.5); p.close()
+    p.move_to(80.0, 12.25); p.line_to(150.0, 12.25); p.line_to(150.0, 20.5); p.line_to(80.0, 20.5); p.close()
+    check_path(p, 200, 40, 2.2)
+}
+
+test "overlapping rectangles in long rows" (seed: u64) {
+    let s = seed * 31 + 11
+    for _ in 0..4 {
+        let p = geo.Path.new()
+        for _ in 0..6 {
+            // Few different heights, so that horizontal sides share rows and pixels.
+            let y = (rnd(mut s) * 6.0).to_u64().to_f64() * 2.0 + (rnd(mut s) * 4.0).to_u64().to_f64() * 0.25
+            let h = 0.25 + (rnd(mut s) * 10.0).to_u64().to_f64() * 0.75
+            let w = rnd(mut s) * 120.0
+            p.rect(rnd(mut s) * 100.0 - 10.0, y, if rnd(mut s) < 0.3 { -w } else { w }, h)
+        }
+        check_path(p, 150, 20, 1.01)
+    }
+}
+
+/// Mean and largest error of a crowd of `n` triangles over a `w` x `h` box, whatever the bands.
+fn crowd(n: u64, size: f64, w: i32, h: i32, seed: u64, rule: Rule) -> (f64, f64) {
+    let p = geo.Path.new()
+    let s = seed
+    for i in 0..n {
+        // Half of the triangles crowd the left, so that dense and sparse tiles alternate.
+        let x = rnd(mut s) * (if i % 2 == 0 { 40.0 } else { w.to_f64() })
+        let y = rnd(mut s) * h.to_f64()
+        p.move_to(x, y)
+        let (dx, dy) = ((rnd(mut s) - 0.5) * size, (rnd(mut s) - 0.5) * size)
+        p.line_to(x + dx, y + dy)
+        p.line_to(x + dx + rnd(mut s) * 0.3 - 0.15, y + dy + rnd(mut s) * 0.3)
+        p.close()
+    }
+    let e = flatten(p, geo.Mat.identity(), 0.02)
+    assert !e.bins.is_empty()
+    let a = banded(e, rule, w, h, h)
+    let b = banded(e, rule, w, h, 7)
+    assert a.view_of().eq(b)
+    let (top, mean) = worst(a, truth(e.lines, rule, w.to_u64(), h.to_u64(), 128))
+    (mean, top)
+}
+
+test "crowds of edges, with dense and sparse tiles side by side" {
+    let (mean, top) = crowd(3000, 40.0, 120, 40, 3, .NonZero)
+    dbg("mean $mean top $top")
+    assert mean < 1.0
+    let (mean2, top2) = crowd(3000, 40.0, 120, 40, 4, .EvenOdd)
+    dbg("mean $mean2 top $top2")
+    assert mean2 < 1.5
+}
+
+test "tiles so crowded that they are measured along lines" {
+    let (mean, _) = crowd(16000, 30.0, 96, 40, 5, .NonZero)
+    dbg(mean)
+    assert mean < 1.4
+    let (mean2, _) = crowd(9000, 30.0, 96, 40, 6, .EvenOdd)
+    dbg(mean2)
+    assert mean2 < 3.5
+}
+
+test "the same shape painted many times is painted once" {
+    let p = geo.Path.new()
+    for _ in 0..3000 { p.move_to(5.3, 3.1); p.line_to(44.2, 9.7); p.line_to(20.6, 28.4); p.close() }
+    let one = geo.Path.new()
+    one.move_to(5.3, 3.1); one.line_to(44.2, 9.7); one.line_to(20.6, 28.4); one.close()
+    let a = banded(flatten(p, geo.Mat.identity(), 0.02), .NonZero, 48, 32, 32)
+    let b = banded(flatten(one, geo.Mat.identity(), 0.02), .NonZero, 48, 32, 32)
+    for i in 0..a.len() {
+        assert std.i32.abs(a[i].to_i32() - b[i].to_i32()) <= 18
+    }
+}
+
+fn circle(x: f64, y: f64, r: f64) -> geo.Path {
+    let p = geo.Path.new()
+    let k = r * 0.5522847498
+    p.move_to(x + r, y)
+    p.cubic_to(x + r, y + k, x + k, y + r, x, y + r)
+    p.cubic_to(x - k, y + r, x - r, y + k, x - r, y)
+    p.cubic_to(x - r, y - k, x - k, y - r, x, y - r)
+    p.cubic_to(x + k, y - r, x + r, y - k, x + r, y)
+    p.close()
+    p
+}
+
+fn total(m: [u8]) -> f64 {
+    let n: f64 = 0.0
+    for v in m { n += v.to_f64() }
+    n / 255.0
+}
+
+test "circles keep their area at any tolerance" {
+    for tol in [0.02f64, 0.05, 0.1] {
+        for r in [0.7f64, 3.0, 11.3, 20.0] {
+            let e = flatten(circle(24.3, 22.9, r), geo.Mat.identity(), tol)
+            assert e.safe
+            let a = total(banded(e, .NonZero, 48, 48, 16))
+            // The four Bezier arcs are 0.03 % bigger than the circle.
+            let want = std.f64.PI * r * r * 1.00027
+            dbg("tol $tol r $r edges ${e.lines.len() / 4} got $a want $want")
+            assert std.f64.abs(a - want) < 0.012 * r + 0.02
+        }
+    }
+}
+
+test "letters are proved simple, overlaps are not" {
+    let id = geo.Mat.identity()
+    let ring = circle(20.0, 20.0, 12.0)
+    let hole = circle(20.0, 20.0, 6.0)
+    // The same hole turning the other way.
+    let back = flatten(hole, id, 0.05)
+    let p = geo.Path.new()
+    p.move_to(back.lines[0].to_f64(), back.lines[1].to_f64())
+    let k = back.lines.len() / 4
+    while k > 0 {
+        k -= 1
+        p.line_to(back.lines[k * 4].to_f64(), back.lines[k * 4 + 1].to_f64())
+    }
+    p.close()
+    assert flatten(joined(ring, p), id, 0.05).safe
+    // Nested the same way round, the hole is not one: winding number 2.
+    assert !flatten(joined(ring, hole), id, 0.05).safe
+    // Two circles that cross.
+    assert !flatten(joined(ring, circle(30.0, 20.0, 12.0)), id, 0.05).safe
+    // A bow tie, and an L.
+    let q = geo.Path.new()
+    q.move_to(2.0, 2.0); q.line_to(20.0, 20.0); q.line_to(20.0, 2.0); q.line_to(2.0, 20.0); q.close()
+    assert !flatten(q, id, 0.05).safe
+    q.clear()
+    q.move_to(2.0, 2.0); q.line_to(8.0, 2.0); q.line_to(8.0, 20.0); q.line_to(20.0, 20.0); q.line_to(20.0, 26.0); q.line_to(2.0, 26.0); q.close()
+    assert flatten(q, id, 0.05).safe
+    check_path(joined(ring, p), 40, 40, 2.2)
+    check_path(joined(ring, hole), 40, 40, 2.2)
+}
+
+fn joined(a: geo.Path, b: geo.Path) -> geo.Path {
+    let p = geo.Path.new()
+    for q in 0..2 {
+        for v in if q == 0 { a.ops } else { b.ops } { p.ops.push(v) }
+        for v in if q == 0 { a.pts } else { b.pts } { p.pts.push(v) }
+    }
+    p
+}

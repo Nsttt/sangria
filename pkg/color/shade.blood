@@ -1,12 +1,5 @@
+/// Shadings of every type, painted by bands.
 namespace color
-
-/// Decoded triangles of shading types 4 to 7: x, y per vertex and `comps` color values per vertex, three vertices per triangle.
-/// Lattices keep `cols` > 0 and share vertices instead (row-major), so huge ones need no expansion.
-pub struct Mesh { pub xy: Vec<f32>, pub c: Vec<f32>, pub comps: u32, pub cols: u32, pub box: geo.Rect }
-@derive(Copy)
-pub struct MeshInfo { pub kind: u32, pub bits_coord: u32, pub bits_comp: u32, pub bits_flag: u32, pub cols: u32, pub comps: u32 }
-/// Reads a type 4, 5, 6 or 7 stream; patches are subdivided to `tol` in shading units. Keeps what decoded before any damage.
-pub fn Mesh.parse(data: [u8], i: MeshInfo, decode: [f64], tol: f64) -> Mesh { Mesh { xy: [], c: [], comps: i.comps, cols: 0, box: geo.Rect {} } }
 
 pub enum Geometry {
     /// Type 1: `m` maps the domain to shading space.
@@ -15,8 +8,277 @@ pub enum Geometry {
     Radial { p: [f64; 6], t0: f64, t1: f64, extend0: bool, extend1: bool },
     Mesh(Mesh),
 }
-/// `func` is Identity when colors come straight from the geometry.
-pub struct Shading { pub geometry: Geometry, pub space: Space, pub func: Func, pub background: Option<[f32; 3]>, pub bbox: Option<geo.Rect> }
+/// What [[Shading.prepare]] computes once for all the bands.
+pub struct Ready {
+    /// The matrix from shading space to pixels it is for.
+    priv fwd: geo.Mat
+    priv ramp: Option<Ramp>
+    priv bins: Option<Binned>
+    /// Colors of the pixels of `box`, for functions too long to be run by bands. 4 floats per pixel.
+    priv box: geo.IRect, priv image: Vec<f32>
+}
+/// `func` is Identity when colors come straight from the geometry. Leave `ready` out.
+pub struct Shading { pub geometry: Geometry, pub space: Space, pub func: Func, pub background: Option<[f32; 3]>, pub bbox: Option<geo.Rect>, pub ready: Option<Ready> = .None }
+
+/// Does the work that every band would repeat: call it once before [[Shading.paint]], with the same matrices and with all
+/// the pixels that will be painted in `box`. Bigger meshes and longer functions gain the most; without it the pixels are the
+/// same, only later. A shading used with several matrices can be prepared again for each.
+pub fn Shading.prepare(mut s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRect) needs { std.tasks.Tasks, Jit } {
+    let r = Ready { fwd: fwd, ramp: s.make_ramp(), bins: .None, box: geo.IRect {}, image: [] }
+    match s.geometry {
+        .Mesh(m) => { r.bins = .Some(Binned.new_par(m, s.space, s.func, fwd)) }
+        _ => ()
+    }
+    if s.geometry is .Plane { .. } && s.func.is_long() && !box.is_empty() && box.w().to_u64() * box.h().to_u64() <= MAX_IMAGE {
+        s.func.install()
+        r.box = box
+        r.image = s.plane_image(inv, box)
+    }
+    s.ready = .Some(r)
+}
+/// Pixels that `prepare` computes ahead at most.
+const MAX_IMAGE: u64 = 1u64 << 25
+/// Pixels per job: whole batches, so that the pixels do not depend on how the work is shared.
+const PLANE_JOB: u64 = 2048
+
+priv fn zeros(mut v: Vec<f32>, n: u64) {
+    if v.len() < n { v = Vec.filled(n, 0.0) } else {
+        v.truncate(n)
+        for x in mut v { x = 0.0 }
+    }
+}
+priv fn Shading.make_ramp(s: Shading) -> Option<Ramp> {
+    if s.func is .Identity { return .None }
+    match s.geometry {
+        .Axial { t0, t1, .. } => .Some(Ramp.new(s.func, s.space, t0, t1))
+        .Radial { t0, t1, .. } => .Some(Ramp.new(s.func, s.space, t0, t1))
+        .Mesh(m) => {
+            let (a, b) = m.parameter_range()
+            .Some(Ramp.new(s.func, s.space, a, b))
+        }
+        _ => .None
+    }
+}
+/// Limits of the first color value of the vertices.
+pub fn Mesh.parameter_range(m: Mesh) -> (f64, f64) {
+    if m.stride > 0 { return (at_or(m.decode, 4, 0.0), at_or(m.decode, 5, 1.0)) }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let i: u64 = 0
+    while i < m.c.len() {
+        lo = std.f64.min(lo, m.c[i].to_f64())
+        hi = std.f64.max(hi, m.c[i].to_f64())
+        i += m.comps.to_u64()
+    }
+    if lo <= hi { (lo, hi) } else { (0.0, 1.0) }
+}
+
 /// Colors for every pixel center of `box`: `out` becomes 4 floats per pixel (r, g, b, a premultiplied, a = 0 where nothing is painted).
 /// `inv` maps device pixels to shading space and `fwd` is its inverse. Called at once by many workers on different bands.
-pub fn Shading.paint(s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRect, mut out: Vec<f32>) {}
+/// With a background, every pixel the geometry leaves out gets it. /BBox clips the geometry, not the background.
+pub fn Shading.paint(s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRect, mut out: Vec<f32>) {
+    if box.is_empty() { out.clear(); return }
+    let w = box.w().to_u64()
+    let h = box.h().to_u64()
+    zeros(mut out, 4 * w * h)
+    if s.ready is .Some(r) {
+        if r.fwd == fwd { s.paint_ready(r, inv, box, mut out) } else {
+            // Another matrix: only the colors are still good.
+            s.paint_with(r.ramp, .None, inv, fwd, box, mut out)
+        }
+    } else {
+        s.paint_with(s.make_ramp(), .None, inv, fwd, box, mut out)
+    }
+    if s.bbox is .Some(r) { clip(r, inv, box, mut out) }
+    if s.background is .Some(c) {
+        for i in 0..w * h {
+            if out[4 * i + 3] == 0.0 {
+                out[4 * i] = c[0]
+                out[4 * i + 1] = c[1]
+                out[4 * i + 2] = c[2]
+                out[4 * i + 3] = 1.0
+            }
+        }
+    }
+}
+priv fn Shading.paint_ready(s: Shading, r: Ready, inv: geo.Mat, box: geo.IRect, mut out: [f32]) {
+    if s.geometry is .Plane { .. } && !r.image.is_empty() && r.box.meet(box) == box { return r.copy_image(box, mut out) }
+    s.paint_with(r.ramp, r.bins, inv, r.fwd, box, mut out)
+}
+priv fn Shading.paint_with(s: Shading, ramp: Option<Ramp>, bins: Option<Binned>, inv: geo.Mat, fwd: geo.Mat, box: geo.IRect, mut out: [f32]) {
+    match s.geometry {
+        .Plane { .. } => provide { Jit.Off } { s.plane(inv, box, mut out) }
+        .Axial { p, t0, t1, extend0, extend1 } => s.axial(inv, box, p, t0, t1, extend0, extend1, ramp, mut out)
+        .Radial { p, t0, t1, extend0, extend1 } => s.radial(inv, box, p, t0, t1, extend0, extend1, ramp, mut out)
+        .Mesh(m) => if bins is .Some(b) { paint_mesh(m, b, s.func, s.space, ramp, box, mut out) } else {
+            paint_mesh(m, Binned.new(m, s.space, s.func, fwd), s.func, s.space, ramp, box, mut out)
+        }
+    }
+}
+/// Clears the pixels whose centers are outside `r` (in shading space).
+priv fn clip(r: geo.Rect, inv: geo.Mat, box: geo.IRect, mut out: [f32]) {
+    let i: u64 = 0
+    for y in box.y0..box.y1 {
+        for x in box.x0..box.x1 {
+            let (u, v) = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            if !(u >= r.x0 && u <= r.x1 && v >= r.y0 && v <= r.y1) { for k in 0..4u64 { out[i + k] = 0.0 } }
+            i += 4
+        }
+    }
+}
+priv fn Ready.copy_image(r: Ready, box: geo.IRect, mut out: [f32]) {
+    let w = box.w().to_u64()
+    let from = r.box.w().to_u64()
+    for y in 0..box.h().to_u64() {
+        let at = 4 * (((box.y0 - r.box.y0).to_u64() + y) * from + (box.x0 - r.box.x0).to_u64())
+        copy_row(mut out[4 * y * w..4 * (y + 1) * w], r.image.view_of()[at..at + 4 * w])
+    }
+}
+priv fn copy_row(mut to: [f32], from: [f32]) { let _ = to.copy_from(from) }
+
+// Type 1.
+
+/// Pixel centers to the domain of the function; `.None` when the matrix cannot be inverted.
+priv fn Shading.to_domain(s: Shading, inv: geo.Mat) -> Option<geo.Mat> {
+    let m = if s.geometry is .Plane { m, .. } { m } else { geo.Mat.identity() }
+    match m.invert() { .Some(i) => .Some(inv.then(i)), .None => .None }
+}
+/// Pixels first..first + n of `box`, row by row, into `out`.
+priv fn Shading.plane_span(s: Shading, k: geo.Mat, box: geo.IRect, first: u64, n: u64, mut ws: Work, mut xs: Vec<f64>, mut at: Vec<u32>, mut rgb: Vec<f32>, mut out: [f32]) needs { Jit } {
+    let d: [f64; 4] = if s.geometry is .Plane { domain, .. } { domain } else { [0.0, 1.0, 0.0, 1.0] }
+    let w = box.w().to_u64()
+    let ys: Vec<f64> = []
+    xs.clear()
+    at.clear()
+    for i in 0..n {
+        let p = first + i
+        let (x, y) = k.apply(box.x0.to_f64() + (p % w).to_f64() + 0.5, box.y0.to_f64() + (p / w).to_f64() + 0.5)
+        if x >= d[0] && x <= d[1] && y >= d[2] && y <= d[3] {
+            xs.push(x)
+            ys.push(y)
+            at.push(i.to_u32())
+        }
+    }
+    let m = at.len()
+    if m == 0 { return }
+    xs.append_copy(ys)
+    shade_many(s.func, s.space, xs, m, mut ws, mut rgb)
+    for j in 0..m {
+        let i = at[j].to_u64() * 4
+        out[i] = rgb[j]
+        out[i + 1] = rgb[m + j]
+        out[i + 2] = rgb[2 * m + j]
+        out[i + 3] = 1.0
+    }
+}
+priv fn Shading.plane(s: Shading, inv: geo.Mat, box: geo.IRect, mut out: [f32]) needs { Jit } {
+    let .Some(k) = s.to_domain(inv) else { return }
+    let ws = Work.new()
+    let xs: Vec<f64> = []
+    let at: Vec<u32> = []
+    let rgb: Vec<f32> = []
+    let total = box.w().to_u64() * box.h().to_u64()
+    let i: u64 = 0
+    while i < total {
+        let n = std.num.min(PLANE_JOB, total - i)
+        s.plane_span(k, box, i, n, mut ws, mut xs, mut at, mut rgb, mut out[4 * i..4 * (i + n)])
+        i += n
+    }
+}
+/// `pool` lends each job the memory of an earlier one.
+priv fn Shading.plane_job(s: Shading, k: geo.Mat, box: geo.IRect, job: u64, pool: Mutex<Vec<Work>>, mut out: [f32]) needs { Jit } {
+    let ws = pool.with({ mut v => v.try_pop() }) ?? Work.new()
+    let xs: Vec<f64> = []
+    let at: Vec<u32> = []
+    let rgb: Vec<f32> = []
+    s.plane_span(k, box, job * PLANE_JOB, out.len() / 4, mut ws, mut xs, mut at, mut rgb, mut out)
+    give_back(pool, move ws)
+}
+priv fn give_back(pool: Mutex<Vec<Work>>, move ws: Work) { pool.with { mut v => v.push(move ws) } }
+/// The whole of `box`, sharing the work among every worker.
+priv fn Shading.plane_image(s: Shading, inv: geo.Mat, box: geo.IRect) -> Vec<f32> needs { std.tasks.Tasks, Jit } {
+    let total = 4 * box.w().to_u64() * box.h().to_u64()
+    let out: Vec<f32> = Vec.filled(total, 0.0)
+    let .Some(k) = s.to_domain(inv) else { return out }
+    let first: Vec<Work> = []
+    let pool = Mutex.new(move first)
+    std.tasks.par_for_chunks_mut(mut out, 4 * PLANE_JOB, { job, mut part => s.plane_job(k, box, job, pool, mut part) })
+    let _ = Mutex.into_inner(move pool)
+    out
+}
+
+// Types 2 and 3.
+
+@inline priv fn store(mut out: [f32], i: u64, c: [f32; 3]) {
+    out[i] = c[0]
+    out[i + 1] = c[1]
+    out[i + 2] = c[2]
+    out[i + 3] = 1.0
+}
+priv fn Shading.ramp_color(s: Shading, ramp: Option<Ramp>, t: f64) -> [f32; 3] {
+    match ramp { .Some(r) => r.color(s.func, s.space, t), .None => s.space.rgb([t]) }
+}
+priv fn Shading.axial(s: Shading, inv: geo.Mat, box: geo.IRect, p: [f64; 4], t0: f64, t1: f64, extend0: bool, extend1: bool, ramp: Option<Ramp>, mut out: [f32]) {
+    let dx = p[2] - p[0]
+    let dy = p[3] - p[1]
+    let len = dx * dx + dy * dy
+    if !(len > 0.0) { return }
+    let kx = (inv.a * dx + inv.b * dy) / len
+    let i: u64 = 0
+    for y in box.y0..box.y1 {
+        let (u, v) = inv.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let first = ((u - p[0]) * dx + (v - p[1]) * dy) / len
+        for x in 0..box.w() {
+            let q = first + kx * x.to_f64()
+            let r = if q < 0.0 { if !extend0 { i += 4; continue }; 0.0 } else if q > 1.0 { if !extend1 { i += 4; continue }; 1.0 } else { q }
+            if r == r { store(mut out, i, s.ramp_color(ramp, t0 + (t1 - t0) * r)) }
+            i += 4
+        }
+    }
+}
+
+/// The last circle that passes through (x, y): the largest s with center c0 + s d and radius r0 + s dr >= 0, among those the
+/// extensions allow. `a` = dx^2 + dy^2 - dr^2.
+priv fn circle_at(x: f64, y: f64, dx: f64, dy: f64, r0: f64, dr: f64, a: f64, extend0: bool, extend1: bool) -> Option<f64> {
+    // |p - s d|^2 = (r0 + s dr)^2, that is a s^2 - 2 b s + c = 0.
+    let b = x * dx + y * dy + r0 * dr
+    let c = x * x + y * y - r0 * r0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    if a == 0.0 {
+        if b == 0.0 { return .None }
+        s1 = c / (2.0 * b)
+        s2 = s1
+    } else {
+        let d = b * b - a * c
+        if !(d >= 0.0) { return .None }
+        let q = b + (if b < 0.0 { -d.sqrt() } else { d.sqrt() })
+        let u = q / a
+        let v = if q != 0.0 { c / q } else { u }
+        s1 = std.f64.max(u, v)
+        s2 = std.f64.min(u, v)
+    }
+    if circle_ok(s1, r0, dr, extend0, extend1) { return .Some(s1) }
+    if circle_ok(s2, r0, dr, extend0, extend1) { return .Some(s2) }
+    .None
+}
+@inline priv fn circle_ok(s: f64, r0: f64, dr: f64, extend0: bool, extend1: bool) -> bool { (s >= 0.0 || extend0) && (s <= 1.0 || extend1) && r0 + s * dr >= 0.0 }
+
+priv fn Shading.radial(s: Shading, inv: geo.Mat, box: geo.IRect, p: [f64; 6], t0: f64, t1: f64, extend0: bool, extend1: bool, ramp: Option<Ramp>, mut out: [f32]) {
+    let r0 = p[2]
+    let dx = p[3] - p[0]
+    let dy = p[4] - p[1]
+    let dr = p[5] - r0
+    if !(r0 >= 0.0 && p[5] >= 0.0) || (dx == 0.0 && dy == 0.0 && dr == 0.0) { return }
+    let a = dx * dx + dy * dy - dr * dr
+    // Circles that touch from inside make a parabola; rounding must not turn it into something else.
+    if std.f64.abs(a) <= 1.0e-12 * (dx * dx + dy * dy + dr * dr) { a = 0.0 }
+    let i: u64 = 0
+    for y in box.y0..box.y1 {
+        for x in box.x0..box.x1 {
+            let (u, v) = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            if circle_at(u - p[0], v - p[1], dx, dy, r0, dr, a, extend0, extend1) is .Some(q) { store(mut out, i, s.ramp_color(ramp, t0 + (t1 - t0) * unit(q))) }
+            i += 4
+        }
+    }
+}

@@ -1,0 +1,397 @@
+/// Turns edges into coverage, as a mask or as runs.
+namespace rast
+
+/// Exact area coverage inside `clip`; `out.box` is `e.box` meet `clip`. Overlapping subpaths follow `rule`
+/// exactly. Without `anti_alias` a pixel is all or nothing: painted when at least half of it is covered.
+pub fn fill(e: Edges, rule: Rule, clip: geo.IRect, anti_alias: bool, mut s: Scratch, mut out: Mask) {
+    let box = usable(e, clip)
+    out.box = box
+    let n = box.w().to_u64() * box.h().to_u64()
+    if out.data.len() < n {
+        out.data = Vec.filled(n, 0u8)
+    } else {
+        out.data.truncate(n)
+        std.slice.fill(mut out.data.slice_mut(0, n), 0u8)
+    }
+    if n == 0 { return }
+    let rows: Vec<u32> = []
+    let runs: Vec<Run> = []
+    paint(e, box, Style { rule, aa: anti_alias, spans: false }, mut s, mut rows, mut runs, mut out.data)
+}
+
+/// `fill` as runs, so that a compositor can skip what is empty and paint what is solid without looking at
+/// it pixel by pixel. Same coverage as `fill`.
+pub fn fill_spans(e: Edges, rule: Rule, clip: geo.IRect, anti_alias: bool, mut s: Scratch, mut out: Spans) {
+    let box = usable(e, clip)
+    out.box = box
+    out.rows.clear()
+    out.runs.clear()
+    out.data.clear()
+    out.rows.push(0)
+    if box.is_empty() { return }
+    paint(e, box, Style { rule, aa: anti_alias, spans: true }, mut s, mut out.rows, mut out.runs, mut out.data)
+}
+
+@derive(Copy) struct Style { rule: Rule, aa: bool, spans: bool }
+
+/// `e.box` meet `clip`, or an empty box when there is nothing to draw or it is too big to be a bitmap.
+priv fn usable(e: Edges, clip: geo.IRect) -> geo.IRect {
+    let far = geo.IRect { x0: -REACH * 8, y0: -REACH * 8, x1: REACH * 8, y1: REACH * 8 }
+    let b = e.box.meet(clip).meet(far)
+    if b.is_empty() || e.lines.len() < 8 { return geo.IRect { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y0 } }
+    b
+}
+
+fn grow<T: std.Copy>(mut v: Vec<T>, n: u64, move zero: T) {
+    if v.len() < n { v = Vec.filled(n + n / 4, move zero) }
+}
+
+const SOLVE: u32 = 0x8000_0000
+
+@overflow(wrap)
+priv fn paint(e: Edges, box: geo.IRect, st: Style, mut s: Scratch, mut rows: Vec<u32>, mut runs: Vec<Run>, mut data: Vec<u8>) {
+    if e.rect {
+        paint_rect(e.lines, box, st, mut rows, mut runs, mut data)
+        return
+    }
+    let n = e.lines.len() / 4
+    let w = box.w().to_u64()
+    let tagged = !e.safe
+    let known = e.keys.len() == n
+    if tagged && !known {
+        while s.ids.len() < n { s.ids.push(s.ids.len().to_u32()) }
+    }
+    let binned = !e.bins.is_empty()
+    // Tall sheets for small shapes; for the rest, groups of 16 rows, which stay in the nearest cache.
+    let tall: i32 = if w <= 128 && !binned { 64 } else { TILE }
+    let words = if w <= 32 { 0 } else { ((w + 1) >> 9) + 1 }
+    let sh = Sheet { x0: box.x0, y0: box.y0, w, h: 0, stride: w + 2, words }
+    let y = box.y0
+    while y < box.y1 {
+        let stop = (y & -tall) + tall
+        if stop > box.y1 { stop = box.y1 }
+        sh.y0 = y
+        sh.h = (stop - y).to_u64()
+        paint_sheet(e, sh, st, tagged, mut s, mut rows, mut runs, mut data, box.y0)
+        y = stop
+    }
+}
+
+/// Leaves the average winding numbers of the sheet's pixels in `s.cells` (as differences along the row, or
+/// as final coverage in the rows flagged in `s.rows`). `base` is the winding number at the start of the left
+/// border of each row, for a sheet with a seam.
+@overflow(wrap)
+fn solve_sheet(lines: [f32], keys: [u32], bins: [Bin], sh: Sheet, rule: Rule, tagged: bool, base: [f32], mut s: Scratch) {
+    let n = lines.len / 4
+    let y1 = sh.y0 + sh.h.to_i32()
+    grow(mut s.cells, sh.stride * sh.h, 0.0f32)
+    grow(mut s.bits, sh.words * sh.h + 1, 0u64)
+    let any = false
+    if tagged {
+        grow(mut s.tags, sh.w * sh.h, 0u32)
+        grow(mut s.rows, sh.h, 0u8)
+        let acc = s.cells.slice_mut(0, sh.stride * sh.h)
+        let bits = s.bits.slice_mut(0, sh.words * sh.h)
+        let tags = s.tags.slice_mut(0, sh.w * sh.h)
+        let flags = s.rows.slice_mut(0, sh.h)
+        if bins.len == 0 { any = add_edges(lines, keys, 0, n, sh, mut acc, mut tags, mut bits, mut flags) }
+        for b in bins {
+            if b.y1 <= sh.y0 || b.y0 >= y1 { continue }
+            if add_edges(lines, keys, b.from.to_u64(), b.to.to_u64(), sh, mut acc, mut tags, mut bits, mut flags) { any = true }
+        }
+    } else {
+        let acc = s.cells.slice_mut(0, sh.stride * sh.h)
+        let bits = s.bits.slice_mut(0, sh.words * sh.h)
+        if bins.len == 0 { add_edges_plain(lines, 0, n, sh, mut acc, mut bits) }
+        for b in bins {
+            if b.y1 <= sh.y0 || b.y0 >= y1 { continue }
+            add_edges_plain(lines, b.from.to_u64(), b.to.to_u64(), sh, mut acc, mut bits)
+        }
+    }
+    for r in 0..base.len {
+        s.cells[r * sh.stride] += base[r]
+        if sh.words != 0 { s.bits[r * sh.words] |= 1 }
+    }
+    if any { solve_shared(lines, bins, sh, rule, mut s) }
+}
+
+/// Writes a solved sheet into `out`, whose rows are `pitch` apart, from `at`, and clears it.
+@overflow(wrap)
+fn write_sheet(sh: Sheet, st: Style, mut s: Scratch, mut out: [u8], at: u64, pitch: u64) {
+    let runs: Vec<Run> = []
+    let none: Vec<u8> = []
+    let plain = Style { spans: false, ..st }
+    for r in 0..sh.h {
+        emit_row(r, sh, plain, mut s, mut out, at + r * pitch, mut runs, mut none)
+    }
+}
+
+/// Solves the rows of one sheet and writes them out.
+@overflow(wrap)
+priv fn paint_sheet(
+    e: Edges, sh: Sheet, st: Style, tagged: bool,
+    mut s: Scratch, mut rows: Vec<u32>, mut runs: Vec<Run>, mut data: Vec<u8>, top: i32,
+) {
+    let at = (sh.y0 - top).to_u64() * sh.w
+    if !e.bins.is_empty() && paint_dense(e, sh, st, mut s, mut runs, mut rows, mut data, at) { return }
+    if e.keys.len() * 4 == e.lines.len() {
+        solve_sheet(e.lines, e.keys, e.bins, sh, st.rule, tagged, [], mut s)
+    } else {
+        let ids = std.mem.take(mut s.ids)
+        solve_sheet(e.lines, ids, e.bins, sh, st.rule, tagged, [], mut s)
+        s.ids = ids
+    }
+    if st.spans {
+        let none: [u8; 1] = [0]
+        for r in 0..sh.h {
+            emit_row(r, sh, st, mut s, mut none, 0, mut runs, mut data)
+            rows.push(runs.len().to_u32())
+        }
+    } else {
+        write_sheet(sh, st, mut s, mut data.slice_mut(0, data.len()), at, sh.w)
+    }
+}
+
+/// Solves one by one the pixels that edges of different keys share. Their rows' cells become final values.
+@overflow(wrap)
+priv fn solve_shared(lines: [f32], bins: [Bin], sh: Sheet, rule: Rule, mut s: Scratch) {
+    let acc = s.cells.slice_mut(0, sh.stride * sh.h)
+    let tags = s.tags.slice_mut(0, sh.w * sh.h)
+    let flags: [u8] = s.rows
+    s.heads.clear()
+    s.links.clear()
+    for r in 0..sh.h {
+        if flags[r] == 0 { continue }
+        let o = r * sh.stride
+        let sum: f32 = 0.0
+        for i in o..o + sh.w {
+            sum += acc[i]
+            acc[i] = sum
+        }
+        acc[o + sh.w] = 0.0
+        acc[o + sh.w + 1] = 0.0
+        for i in r * sh.w..(r + 1) * sh.w {
+            if tags[i] == MANY {
+                tags[i] = SOLVE | s.heads.len().to_u32()
+                s.heads.push(0)
+            }
+        }
+    }
+    let y1 = sh.y0 + sh.h.to_i32()
+    if bins.len == 0 { link_edges(lines, 0, lines.len / 4, sh, tags, flags, mut s.heads, mut s.links) }
+    for b in bins {
+        if b.y1 <= sh.y0 || b.y0 >= y1 { continue }
+        link_edges(lines, b.from.to_u64(), b.to.to_u64(), sh, tags, flags, mut s.heads, mut s.links)
+    }
+    let links: [u32] = s.links
+    for r in 0..sh.h {
+        if flags[r] == 0 { continue }
+        let py = (sh.y0 + r.to_i32()).to_f32()
+        for i in 0..sh.w {
+            let t = tags[r * sh.w + i]
+            if t < SOLVE { continue }
+            let px = (sh.x0 + i.to_i32()).to_f32()
+            s.cell.clear()
+            let k = s.heads[(t - SOLVE).to_u64()].to_u64()
+            while k != 0 {
+                s.cell.add(lines, links[k - 1].to_u64(), px, py)
+                k = links[k - 2].to_u64()
+            }
+            acc[r * sh.stride + i] = s.cell.solve(acc[r * sh.stride + i], rule)
+        }
+    }
+}
+
+/// Lists the edges that touch each pixel to be solved: `links` holds (next, edge) pairs.
+@overflow(wrap)
+priv fn link_edges(lines: [f32], from: u64, to: u64, sh: Sheet, tags: [u32], flags: [u8], mut heads: Vec<u32>, mut links: Vec<u32>) {
+    let top = sh.y0.to_f32()
+    let bot = (sh.y0 + sh.h.to_i32()).to_f32()
+    let left = sh.x0.to_f32()
+    let hs = heads.slice_mut(0, heads.len())
+    let i = from
+    while i < to {
+        let v = std.simd.f32x4.load_slice(lines, i * 4)
+        let id = i.to_u32()
+        i += 1
+        let down = v.lane(1) < v.lane(3)
+        let (x0, y0, x1, y1) = if down { (v.lane(0), v.lane(1), v.lane(2), v.lane(3)) } else { (v.lane(2), v.lane(3), v.lane(0), v.lane(1)) }
+        if !(y1 > top) || !(y0 < bot) { continue }
+        let level = y0 == y1
+        let slope = if level { 0.0 } else { (x1 - x0) / (y1 - y0) }
+        let ya = if y0 > top { y0 } else { top }
+        let xa = if y0 > top { x0 } else { x0 + (top - y0) * slope }
+        let row = std.f32.floor(ya)
+        if level && row == ya { continue }
+        let r = (row - top).to_i32().to_u64()
+        while r < sh.h {
+            let next = row + 1.0
+            let last = y1 <= next
+            let xb = if last { x1 } else { x0 + (next - y0) * slope }
+            if flags[r] != 0 {
+                let a = (if xa < xb { xa } else { xb }) - left
+                let b = (if xa < xb { xb } else { xa }) - left
+                let k = if a > 0.0 { a.to_i32().to_u64() } else { 0u64 }
+                if b >= 0.0 && k < sh.w {
+                    let j = b.to_i32().to_u64()
+                    if j >= sh.w { j = sh.w - 1 }
+                    let o = r * sh.w
+                    while k <= j {
+                        let t = tags[o + k]
+                        if t >= SOLVE {
+                            let h = (t - SOLVE).to_u64()
+                            links.push(hs[h])
+                            links.push(id)
+                            hs[h] = links.len().to_u32()
+                        }
+                        k += 1
+                    }
+                }
+            }
+            if last { break }
+            xa = xb
+            row = next
+            r += 1
+        }
+    }
+}
+
+@inline(always) fn to_byte(a: f32, st: Style) -> u8 {
+    let c = fold(a, st.rule)
+    if st.aa { (c * 255.0 + 0.5).to_i32().to_u8() } else if c >= 0.5 { 255 } else { 0 }
+}
+
+/// Position of the first bit equal to `set` at or after `i`, or `n`.
+@inline
+@overflow(wrap)
+fn next_bit(bits: [u64], i: u64, n: u64, set: bool) -> u64 {
+    let k = i
+    while k < n {
+        let word = bits[k >> 6]
+        let m = (if set { word } else { ~word }) >> (k & 63)
+        if m != 0 {
+            let at = k + m.trailing_zeros()
+            return if at < n { at } else { n }
+        }
+        k = (k | 63) + 1
+    }
+    n
+}
+
+/// Writes row `r` out, to `out[at..]` or as runs, and leaves its cells, bits and tags at zero. The rows of
+/// flagged pixels hold final values, the others differences.
+@overflow(wrap)
+priv fn emit_row(r: u64, sh: Sheet, st: Style, mut s: Scratch, mut out: [u8], at: u64, mut runs: Vec<Run>, mut data: Vec<u8>) {
+    let w = sh.w
+    let solved = s.rows.len() > r && s.rows[r] != 0
+    let acc = s.cells.slice_mut(r * sh.stride, (r + 1) * sh.stride)
+    let bits = s.bits.slice_mut(r * sh.words, (r + 1) * sh.words)
+    let sum: f32 = 0.0
+    let blocks = if sh.words == 0 { 1u64 } else { (w + 7) >> 3 }
+    let b: u64 = 0
+    while b < blocks {
+        let i = b << 3
+        let e = if sh.words == 0 { b } else { next_bit(bits, b, blocks, true) }
+        if e > b {
+            // Nothing touches these pixels: they all have the winding number of the last one.
+            let j = if e << 3 < w { e << 3 } else { w }
+            let v = sum
+            if solved {
+                v = acc[i]
+                std.slice.fill(mut acc[i..j], 0.0f32)
+            }
+            let c = to_byte(v, st)
+            if c != 0 {
+                if st.spans {
+                    runs.push(Run { x: sh.x0 + i.to_i32(), n: (j - i).to_u32(), at: 0, kind: if c == 255 { .Solid } else { .Flat }, alpha: c })
+                } else {
+                    std.slice.fill(mut out[at + i..at + j], c)
+                }
+            }
+            b = e
+            continue
+        }
+        let f = if sh.words == 0 { blocks } else { next_bit(bits, b, blocks, false) }
+        let j = if sh.words != 0 && f << 3 < w { f << 3 } else { w }
+        if st.spans {
+            let from = data.len()
+            for _ in i..j { data.push(0) }
+            sum = emit_cells(mut acc[i..j], mut data.slice_mut(from, from + j - i), sum, solved, st)
+            runs.push(Run { x: sh.x0 + i.to_i32(), n: (j - i).to_u32(), at: from.to_u32(), kind: .Mixed, alpha: 0 })
+        } else {
+            sum = emit_cells(mut acc[i..j], mut out[at + i..at + j], sum, solved, st)
+        }
+        if s.tags.len() >= (r + 1) * w { std.slice.fill(mut s.tags.slice_mut(r * w + i, r * w + j), 0u32) }
+        b = f
+    }
+    acc[w] = 0.0
+    acc[w + 1] = 0.0
+    std.slice.fill(mut bits, 0u64)
+    if solved { s.rows[r] = 0 }
+}
+
+/// Cells to bytes; clears the cells and answers the running sum.
+@overflow(wrap)
+priv fn emit_cells(mut acc: [f32], mut dst: [u8], start: f32, solved: bool, st: Style) -> f32 requires acc.len == dst.len {
+    let sum = start
+    for i in 0..acc.len {
+        if solved { sum = acc[i] } else { sum += acc[i] }
+        acc[i] = 0.0
+        dst[i] = to_byte(sum, st)
+    }
+    sum
+}
+
+/// An axis-aligned rectangle: the coverage of a pixel is the product of what it covers across and down.
+@overflow(wrap)
+priv fn paint_rect(l: [f32], box: geo.IRect, st: Style, mut rows: Vec<u32>, mut runs: Vec<Run>, mut data: Vec<u8>) {
+    let (x0, y0, x1, y1) = (l[0], l[1], l[0], l[1])
+    for i in 1..4 {
+        let x = l[i * 4]
+        let y = l[i * 4 + 1]
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+    }
+    let w = box.w().to_u64()
+    // Whole columns are `i..j`; the ones at either side are partly covered.
+    let i = clamp_i32(std.f32.ceil(x0).to_i32(), box.x0, box.x1)
+    let j = clamp_i32(std.f32.floor(x1).to_i32(), i, box.x1)
+    for y in box.y0..box.y1 {
+        let fy = y.to_f32()
+        let hi = if y1 < fy + 1.0 { y1 } else { fy + 1.0 }
+        let lo = if y0 > fy { y0 } else { fy }
+        let h = if hi > lo { hi - lo } else { 0.0 }
+        let at = (y - box.y0).to_u64() * w
+        let x = box.x0
+        while x < i {
+            put_flat(x, 1, to_byte(h * overlap(x, x0, x1), st), at + (x - box.x0).to_u64(), st, mut runs, mut data)
+            x += 1
+        }
+        if j > i { put_flat(i, (j - i).to_u32(), to_byte(h, st), at + (i - box.x0).to_u64(), st, mut runs, mut data) }
+        x = j
+        while x < box.x1 {
+            put_flat(x, 1, to_byte(h * overlap(x, x0, x1), st), at + (x - box.x0).to_u64(), st, mut runs, mut data)
+            x += 1
+        }
+        if st.spans { rows.push(runs.len().to_u32()) }
+    }
+}
+
+/// How much of column `x` lies between `a` and `b`.
+@inline priv fn overlap(x: i32, a: f32, b: f32) -> f32 {
+    let f = x.to_f32()
+    let lo = if a > f { a } else { f }
+    let hi = if b < f + 1.0 { b } else { f + 1.0 }
+    if hi > lo { hi - lo } else { 0.0 }
+}
+
+@inline priv fn put_flat(x: i32, n: u32, c: u8, at: u64, st: Style, mut runs: Vec<Run>, mut data: Vec<u8>) {
+    if c == 0 { return }
+    if st.spans {
+        runs.push(Run { x, n, at: 0, kind: if c == 255 { .Solid } else { .Flat }, alpha: c })
+    } else {
+        std.slice.fill(mut data.slice_mut(at, at + n.to_u64()), c)
+    }
+}

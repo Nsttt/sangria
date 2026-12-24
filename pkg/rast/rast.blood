@@ -1,4 +1,14 @@
 /// Coverage rasterizer, stroker and dasher.
+///
+/// `flatten` and `stroke` turn a path into device-space `Edges`; `fill` (8-bit mask) and `fill_spans`
+/// (runs tagged solid, flat or mixed) turn those into exact area coverage. How it works:
+///
+/// - Every edge adds its signed area to a grid of cells; the running sum along a row is the average
+///   winding number of each pixel. That is the coverage whenever the pixel sees only two consecutive
+///   winding numbers.
+/// - `keys` proves it cheaply: edges with the same key never cross or overlap, so a pixel touched by one
+///   key has two winding numbers at most. Pixels touched by two keys are solved one by one (`cell.blood`).
+/// - Where dozens of edges cross each pixel (`dense.blood`), the union is measured along sample lines.
 namespace rast
 @derive(Copy, Eq) pub enum Rule { NonZero, EvenOdd }
 @derive(Copy, Eq) pub enum Cap { Butt, Round, Square }
@@ -10,23 +20,92 @@ pub struct Mask { pub box: geo.IRect, pub data: Vec<u8> }
 pub fn Mask.new() -> Mask { Mask { box: geo.IRect {}, data: [] } }
 
 /// Reusable per-worker buffers.
-pub struct Scratch { pub cells: Vec<f32>, pub edges: Vec<f64> }
+pub struct Scratch {
+    /// Signed-area cells; all zero between calls.
+    pub cells: Vec<f32>
+    pub edges: Vec<f64>
+    /// Which key touched each pixel; all zero between calls.
+    priv tags: Vec<u32> = []
+    /// Touched 8-pixel blocks, one bit each; all zero between calls.
+    priv bits: Vec<u64> = []
+    /// Rows holding a pixel that needs solving; all zero between calls.
+    priv rows: Vec<u8> = []
+    priv heads: Vec<u32> = []
+    priv links: Vec<u32> = []
+    priv cell: Cell = Cell {}
+    priv ids: Vec<u32> = []
+    priv dense: Dense = Dense {}
+}
 pub fn Scratch.new() -> Scratch { Scratch { cells: [], edges: [] } }
 
 /// Flattened, device-space edges, so one path can be drawn by many bands without flattening again.
 /// `lines` holds x0, y0, x1, y1 per edge in the original direction; `box` bounds them.
-pub struct Edges { pub lines: Vec<f32>, pub box: geo.IRect }
-/// Flattens and implicitly closes `p` under `m`. `tol` is in pixels.
-pub fn flatten(p: geo.Path, m: geo.Mat, tol: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
-/// `flatten` for the pixels of `view` only.
-pub fn flatten_in(p: geo.Path, m: geo.Mat, tol: f64, view: geo.IRect) -> Edges { flatten(p, m, tol) }
-/// Outline of the stroke of `p` (user space) under `m`, to be filled NonZero. Dashes and zero-length
-/// segments follow ISO 32000 8.4.3; `min_px` widens thinner lines to that many pixels (0 = never).
-pub fn stroke(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
-/// A stroke and the opacity it carries.
-pub struct Ink { pub edges: Edges, pub alpha: f64 = 1.0, pub error: f64 = 0.0 }
-pub fn stroke_ink(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64, view: geo.IRect) -> Ink { Ink { edges: stroke(p, s, m, tol, min_px) } }
-/// Exact area coverage inside `clip`; `out.box` is `e.box` meet `clip`. Overlapping subpaths follow `rule` exactly.
-pub fn fill(e: Edges, rule: Rule, clip: geo.IRect, anti_alias: bool, mut s: Scratch, mut out: Mask) {}
+///
+/// Edges are not promised in path order: big paths are sorted into `bins` so that a band only visits
+/// its own. An `Edges` built by hand from `lines` and `box` alone also works, only slower, as long as it
+/// has the horizontal edges too.
+pub struct Edges {
+    pub lines: Vec<f32>
+    pub box: geo.IRect
+    /// One per edge: edges with the same key never cross or overlap each other. Empty: nothing is known.
+    pub keys: Vec<u32> = []
+    /// No pixel sees more than two consecutive winding numbers, so plain signed area is exact.
+    pub safe: bool = false
+    /// The path is the axis-aligned rectangle bounding `lines`.
+    pub rect: bool = false
+    /// Where each bin of the sorted edges starts, and what it covers. Empty: not sorted.
+    pub bins: Vec<Bin> = []
+}
+pub fn Edges.new() -> Edges { Edges { lines: [], box: geo.IRect {} } }
+@inline pub fn Edges.is_empty(e: Edges) -> bool { e.lines.is_empty() || e.box.is_empty() }
+
+/// `lines[from..to]` (in edges) all lie inside rows `y0..y1`.
+@derive(Copy) pub struct Bin { pub y0: i32, pub y1: i32, pub from: u32, pub to: u32 }
+
+/// `Flat` pixels share one partial coverage, `Mixed` ones have a byte each.
+@derive(Copy, Eq) pub enum Kind { Solid, Flat, Mixed }
+/// `n` pixels from `x`. `alpha` is their coverage (255 when `Solid`, 0 when `Mixed`); `Mixed` runs have
+/// theirs in `data[at..at + n]`.
+@derive(Copy) pub struct Run { pub x: i32, pub n: u32, pub at: u32, pub kind: Kind, pub alpha: u8 }
+/// Coverage as runs: row `box.y0 + i` has `runs[rows[i]..rows[i + 1]]`, left to right. Pixels in no run are empty.
+pub struct Spans { pub box: geo.IRect, pub rows: Vec<u32>, pub runs: Vec<Run>, pub data: Vec<u8> }
+pub fn Spans.new() -> Spans { Spans { box: geo.IRect {}, rows: [], runs: [], data: [] } }
+
 /// `m *= n` over `m.box`; outside `n.box` the result is 0.
-pub fn Mask.intersect(mut m: Mask, n: Mask) {}
+@overflow(wrap)
+pub fn Mask.intersect(mut m: Mask, n: Mask) {
+    let w = m.box.w().to_u64()
+    let h = m.box.h().to_u64()
+    let both = m.box.meet(n.box)
+    let nw = n.box.w().to_u64()
+    if w == 0 || h == 0 || m.data.len() < w * h { return }
+    if both.is_empty() || n.data.len() < nw * n.box.h().to_u64() {
+        std.slice.fill(mut m.data.slice_mut(0, w * h), 0u8)
+        return
+    }
+    let a = (both.x0 - m.box.x0).to_u64()
+    let len = both.w().to_u64()
+    let src: [u8] = n.data
+    let dst = m.data.slice_mut(0, w * h)
+    for y in 0..h {
+        let o = y * w
+        let ay = m.box.y0 + y.to_i32()
+        if ay < both.y0 || ay >= both.y1 {
+            std.slice.fill(mut dst[o..o + w], 0u8)
+            continue
+        }
+        std.slice.fill(mut dst[o..o + a], 0u8)
+        std.slice.fill(mut dst[o + a + len..o + w], 0u8)
+        let at = (ay - n.box.y0).to_u64() * nw + (both.x0 - n.box.x0).to_u64()
+        mul_bytes(mut dst[o + a..o + a + len], src[at..at + len])
+    }
+}
+
+/// `d = round(d * s / 255)`, byte by byte.
+@overflow(wrap)
+priv fn mul_bytes(mut d: [u8], s: [u8]) requires d.len == s.len {
+    for i in 0..d.len {
+        let t = d[i].to_u32() * s[i].to_u32() + 128
+        d[i] = ((t + (t >> 8)) >> 8).to_u8()
+    }
+}

@@ -1,0 +1,363 @@
+/// Exact coverage of single pixels where edges of different contours meet.
+///
+/// The pixel is cut into horizontal slabs at every edge end and crossing. Inside a slab the edges keep
+/// their order, so the covered width is linear in y and its value half way up times the slab's height is
+/// the exact area. With too many edges for that, 16 lines are measured instead and corrected with the
+/// known signed area.
+namespace rast
+
+/// Part of an edge inside the pixel (`v` grows downwards, `v0 < v1`), with its slope and its winding step.
+@derive(Copy) struct Piece { u0: f32, v0: f32, v1: f32, slope: f32, w: i32 }
+/// The winding number of the pixel's left border changes by `w` from `v` down.
+@derive(Copy) struct Jump { v: f32, w: i32 }
+
+@derive(Copy) struct Level { v: f32, u0: f32, u1: f32, w: i32 }
+
+struct Cell {
+    pieces: Vec<Piece> = []
+    jumps: Vec<Jump> = []
+    // Level edges, from left to right: they only count when the pixel is seen sideways.
+    levels: Vec<Level> = []
+    side: Vec<Piece> = []
+    top: Vec<Jump> = []
+    cuts: Vec<f32> = []
+    // Pieces alive in a slab, sorted: position and winding step.
+    us: Vec<f32> = []
+    ws: Vec<i32> = []
+    grid: Vec<i32> = []
+    lu: Vec<f32> = []
+    lw: Vec<i32> = []
+}
+
+/// Above this many pieces their crossings are not looked for.
+const EXACT_MAX: u64 = 12
+/// Up to this many are sorted along each line; more go to a grid.
+const SORT_MAX: u64 = 128
+const LINES: u64 = 16
+
+fn Cell.clear(mut c: Cell) {
+    c.pieces.clear()
+    c.jumps.clear()
+    c.levels.clear()
+}
+
+/// Adds edge `i` of `lines` to the pixel at (`px`, `py`).
+@overflow(wrap)
+fn Cell.add(mut c: Cell, lines: [f32], i: u64, px: f32, py: f32) {
+    let v = std.simd.f32x4.load_slice(lines, i * 4)
+    let down = v.lane(1) < v.lane(3)
+    let (x0, y0, x1, y1) = if down { (v.lane(0), v.lane(1), v.lane(2), v.lane(3)) } else { (v.lane(2), v.lane(3), v.lane(0), v.lane(1)) }
+    let end = py + 1.0
+    if y0 == y1 {
+        // Level edges have no area, but crossing the left border they change its winding number.
+        let left = v.lane(0) < px
+        if y0 > py && y0 < end {
+            if left != (v.lane(2) < px) { c.jumps.push(Jump { v: y0 - py, w: if left { -1 } else { 1 } }) }
+            let a = limit32(v.lane(0) - px)
+            let b = limit32(v.lane(2) - px)
+            if a < b { c.levels.push(Level { v: y0 - py, u0: a, u1: b, w: -1 }) }
+            if b < a { c.levels.push(Level { v: y0 - py, u0: b, u1: a, w: 1 }) }
+        }
+        return
+    }
+    if !(y1 > py) || !(y0 < end) { return }
+    let w: i32 = if down { 1 } else { -1 }
+    let slope = (x1 - x0) / (y1 - y0)
+    let (xa, va) = if y0 > py { (x0, y0 - py) } else { (x0 + (py - y0) * slope, 0.0f32) }
+    let (xb, vb) = if y1 <= end { (x1, y1 - py) } else { (x0 + (end - y0) * slope, 1.0f32) }
+    let a = xa - px
+    let b = xb - px
+    if a < 0.0 && b < 0.0 { return }
+    if a >= 1.0 && b >= 1.0 { return }
+    let h = vb - va
+    if a < 0.0 || b < 0.0 {
+        let cut = va + (0.0 - a) / (b - a) * h
+        c.jumps.push(Jump { v: cut, w: if a < 0.0 { -w } else { w } })
+        if a < 0.0 {
+            a = 0.0
+            va = cut
+        } else {
+            b = 0.0
+            vb = cut
+        }
+    }
+    if a > 1.0 || b > 1.0 {
+        let cut = va + (1.0 - a) / (b - a) * (vb - va)
+        if a > 1.0 {
+            a = 1.0
+            va = cut
+        } else {
+            b = 1.0
+            vb = cut
+        }
+    }
+    if vb > va { c.pieces.push(Piece { u0: a, v0: va, v1: vb, slope: (b - a) / (vb - va), w }) }
+}
+
+@inline fn limit32(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+@inline(always) fn inside(w: i32, rule: Rule) -> bool { if rule == .NonZero { w != 0 } else { (w & 1) != 0 } }
+
+/// Coverage when the winding number takes only the two whole values around `area`.
+@inline(always)
+fn fold(area: f32, rule: Rule) -> f32 {
+    let a = std.f32.abs(area)
+    if rule == .NonZero { return if a < 1.0 { a } else { 1.0 } }
+    let t = a - 2.0 * std.f32.floor(a * 0.5)
+    if t > 1.0 { 2.0 - t } else { t }
+}
+
+/// Coverage of the pixel whose edges were added. `area` is its average winding number.
+@overflow(wrap)
+fn Cell.solve(mut c: Cell, area: f32, rule: Rule) -> f32 {
+    let ps: [Piece] = c.pieces
+    let js: [Jump] = c.jumps
+    let np = ps.len
+    // The winding number at the top of the left border, from the difference with the known average.
+    let local: f32 = 0.0
+    let (up, dn): (i32, i32) = (0, 0)
+    let whole = js.len == 0
+    for p in ps {
+        local += p.w.to_f32() * (p.v1 - p.v0) * (1.0 - p.u0 - p.slope * (p.v1 - p.v0) * 0.5)
+        if p.w > 0 { up += 1 } else { dn += 1 }
+        if p.v0 != 0.0 || p.v1 != 1.0 { whole = false }
+    }
+    for j in js {
+        local += j.w.to_f32() * (1.0 - j.v)
+        if j.w > 0 { up += 1 } else { dn += 1 }
+    }
+    let base = std.f32.round(area - local).to_i32()
+    if rule == .NonZero && (base - dn > 0 || base + up < 0) { return 1.0 }
+    if up + dn <= 1 { return fold(area, rule) }
+    if whole && np == 2 && ps[0].w != ps[1].w {
+        // Two sides of a stem or of a gap that do not cross: outside, inside, outside.
+        let d0 = ps[0].u0 - ps[1].u0
+        let d1 = d0 + ps[0].slope - ps[1].slope
+        if (d0 <= 0.0 && d1 <= 0.0) || (d0 >= 0.0 && d1 >= 0.0) { return fold(area, rule) }
+    }
+    if np > EXACT_MAX { return if np > SORT_MAX { c.sample(area, base, rule) } else { c.scan_both(area, base, rule) } }
+    c.cuts.clear()
+    c.cuts.push(0.0)
+    c.cuts.push(1.0)
+    for i in 0..np {
+        let p = ps[i]
+        if p.v0 > 0.0 { add_cut(mut c.cuts, p.v0) }
+        if p.v1 < 1.0 { add_cut(mut c.cuts, p.v1) }
+        for k in i + 1..np {
+            let q = ps[k]
+            let ds = p.slope - q.slope
+            if ds == 0.0 { continue }
+            let v = ((q.u0 - q.slope * q.v0) - (p.u0 - p.slope * p.v0)) / ds
+            let lo = if p.v0 > q.v0 { p.v0 } else { q.v0 }
+            let hi = if p.v1 < q.v1 { p.v1 } else { q.v1 }
+            if v > lo && v < hi { add_cut(mut c.cuts, v) }
+        }
+    }
+    for j in js { add_cut(mut c.cuts, j.v) }
+    let total: f32 = 0.0
+    let v = 0.0f32
+    for k in 1..c.cuts.len() {
+        let e = c.cuts[k]
+        let h = e - v
+        if h > 1.0e-7 {
+            total += h * c.width((v + e) * 0.5, base, rule)
+            v = e
+        }
+    }
+    if total > 1.0 { 1.0 } else { total }
+}
+
+@inline
+@overflow(wrap)
+priv fn add_cut(mut cuts: Vec<f32>, v: f32) {
+    let i = cuts.len()
+    cuts.push(v)
+    let s = cuts.slice_mut(0, i + 1)
+    while i > 0 && s[i - 1] > v {
+        s[i] = s[i - 1]
+        i -= 1
+    }
+    s[i] = v
+}
+
+/// Where nothing overlaps, coverage and signed area move together: what the lines missed of the known area
+/// is added in the part that is not covered.
+@inline
+priv fn mend(got: f32, area: f32, seen: f32, rule: Rule) -> f32 {
+    if rule == .EvenOdd { return got }
+    let fixed = got + (1.0 - got) * (std.f32.abs(area) - std.f32.abs(seen))
+    if fixed < 0.0 { 0.0 } else if fixed > 1.0 { 1.0 } else { fixed }
+}
+
+/// Middling numbers of pieces: lines across the edges, which are the ones that see them best. When the edges
+/// run both ways, lines both ways.
+@overflow(wrap)
+priv fn Cell.scan_both(mut c: Cell, area: f32, base: i32, rule: Rule) -> f32 {
+    let across: f32 = 0.0
+    let down: f32 = 0.0
+    for p in c.pieces {
+        down += p.v1 - p.v0
+        across += std.f32.abs(p.slope) * (p.v1 - p.v0)
+    }
+    for l in c.levels { across += l.u1 - l.u0 }
+    if across < down * 0.4 { return c.scan(area, base, rule) }
+    // The same pixel with u and v exchanged. Its left border is now the top one, where the winding number
+    // changes at every edge that comes from above; going down past an edge is now going right.
+    c.side.clear()
+    c.top.clear()
+    for p in c.pieces {
+        if p.v0 <= 0.0 { c.top.push(Jump { v: p.u0, w: p.w }) }
+        let e = p.u0 + (p.v1 - p.v0) * p.slope
+        if e > p.u0 {
+            c.side.push(Piece { u0: p.v0, v0: p.u0, v1: e, slope: (p.v1 - p.v0) / (e - p.u0), w: -p.w })
+        } else if e < p.u0 {
+            c.side.push(Piece { u0: p.v1, v0: e, v1: p.u0, slope: (p.v1 - p.v0) / (e - p.u0), w: p.w })
+        }
+    }
+    for l in c.levels { c.side.push(Piece { u0: l.v, v0: l.u0, v1: l.u1, slope: 0.0, w: l.w }) }
+    let first: f32 = 0.0
+    let mixed = down > across * 0.4
+    if mixed { first = c.scan(area, base, rule) }
+    if c.side.len() > SORT_MAX { return if mixed { first } else { c.scan(area, base, rule) } }
+    std.mem.swap(mut c.side, mut c.pieces)
+    std.mem.swap(mut c.top, mut c.jumps)
+    let second = c.scan(area, base, rule)
+    std.mem.swap(mut c.side, mut c.pieces)
+    std.mem.swap(mut c.top, mut c.jumps)
+    if mixed { (first + second) * 0.5 } else { second }
+}
+
+/// 16 lines, exact along each.
+@overflow(wrap)
+priv fn Cell.scan(mut c: Cell, area: f32, base: i32, rule: Rule) -> f32 {
+    // Row `l` of `lu` and `lw` holds the crossings of line `l`, sorted.
+    let room = LINES * SORT_MAX
+    if c.lu.len() < room {
+        c.lu = Vec.filled(room, 0.0f32)
+        c.lw = Vec.filled(room, 0)
+    }
+    let lu = c.lu.slice_mut(0, room)
+    let lw = c.lw.slice_mut(0, room)
+    let count: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for p in c.pieces {
+        let l = std.f32.ceil(p.v0 * 16.0 - 0.5).to_i32().to_u64()
+        let e = std.f32.ceil(p.v1 * 16.0 - 0.5).to_i32().to_u64()
+        if e > LINES { e = LINES }
+        let u = p.u0 + ((l.to_f32() + 0.5) * 0.0625 - p.v0) * p.slope
+        let step = p.slope * 0.0625
+        while l < e {
+            let o = l * SORT_MAX
+            let i = o + count[l]
+            count[l] += 1
+            while i > o && lu[i - 1] > u {
+                lu[i] = lu[i - 1]
+                lw[i] = lw[i - 1]
+                i -= 1
+            }
+            lu[i] = u
+            lw[i] = p.w
+            u += step
+            l += 1
+        }
+    }
+    let got: f32 = 0.0
+    let seen: f32 = 0.0
+    for l in 0..LINES {
+        let w = base
+        let v = (l.to_f32() + 0.5) * 0.0625
+        for j in c.jumps {
+            if j.v < v { w += j.w }
+        }
+        let at: f32 = 0.0
+        let o = l * SORT_MAX
+        for i in o..o + count[l] {
+            let u = if lu[i] < 0.0 { 0.0 } else if lu[i] > 1.0 { 1.0 } else { lu[i] }
+            let len = u - at
+            if inside(w, rule) { got += len }
+            seen += w.to_f32() * len
+            at = u
+            w += lw[i]
+        }
+        if inside(w, rule) { got += 1.0 - at }
+        seen += w.to_f32() * (1.0 - at)
+    }
+    mend(got * 0.0625, area, seen * 0.0625, rule)
+}
+
+/// Covered width along the line `v`.
+@overflow(wrap)
+priv fn Cell.width(mut c: Cell, v: f32, base: i32, rule: Rule) -> f32 {
+    c.us.clear()
+    c.ws.clear()
+    let w = base
+    for j in c.jumps {
+        if j.v < v { w += j.w }
+    }
+    for p in c.pieces {
+        if p.v0 < v && v < p.v1 {
+            let u = p.u0 + (v - p.v0) * p.slope
+            let i = c.us.len()
+            c.us.push(u)
+            c.ws.push(p.w)
+            let us = c.us.slice_mut(0, i + 1)
+            let ws = c.ws.slice_mut(0, i + 1)
+            while i > 0 && us[i - 1] > u {
+                us[i] = us[i - 1]
+                ws[i] = ws[i - 1]
+                i -= 1
+            }
+            us[i] = u
+            ws[i] = p.w
+        }
+    }
+    let got: f32 = 0.0
+    let at: f32 = 0.0
+    let us: [f32] = c.us
+    let ws: [i32] = c.ws
+    for i in 0..us.len {
+        let u = if us[i] < 0.0 { 0.0 } else if us[i] > 1.0 { 1.0 } else { us[i] }
+        if inside(w, rule) { got += u - at }
+        at = u
+        w += ws[i]
+    }
+    if inside(w, rule) { got += 1.0 - at }
+    got
+}
+
+const GRID: u64 = 1024
+
+/// Many pieces: 16 lines, each on a grid of 1024 columns, so the time is linear in their number.
+@overflow(wrap)
+priv fn Cell.sample(mut c: Cell, area: f32, base: i32, rule: Rule) -> f32 {
+    if c.grid.len() < GRID + 1 { c.grid = Vec.filled(GRID + 1, 0) }
+    let ps: [Piece] = c.pieces
+    let js: [Jump] = c.jumps
+    let g = c.grid.slice_mut(0, GRID + 1)
+    let hits: u64 = 0
+    let turns: i64 = 0
+    for l in 0..LINES {
+        let v = (l.to_f32() + 0.5) * 0.0625
+        let w = base
+        for j in js {
+            if j.v < v { w += j.w }
+        }
+        // Each line's columns are shifted a little, which spreads the rounding.
+        let nudge = (((l * 5) & 15).to_f32() + 0.5) * 0.0625
+        for p in ps {
+            if p.v0 <= v && v < p.v1 {
+                let u = (p.u0 + (v - p.v0) * p.slope) * 1024.0 + nudge
+                let k = if u > 0.0 { u.to_i32().to_u64() } else { 0u64 }
+                g[if k > GRID { GRID } else { k }] += p.w
+            }
+        }
+        for k in 0..GRID {
+            w += g[k]
+            g[k] = 0
+            if inside(w, rule) { hits += 1 }
+            turns += w.to_i64()
+        }
+        g[GRID] = 0
+    }
+    let scale = 1.0 / (GRID * LINES).to_f32()
+    mend(hits.to_f32() * scale, area, turns.to_f32() * scale, rule)
+}

@@ -1,0 +1,504 @@
+/// Compiled PostScript calculator functions: building a program and running it over batches of points.
+namespace color
+
+/// Points evaluated together.
+pub const BATCH: u64 = 2048
+/// Distance between the lanes of two variables, a little more than a batch so that they do not all fall in the same cache sets.
+const STRIDE: u64 = 2088
+
+/// Runs kernels from the stream at word `a`.
+const S_CHAIN: u8 = 0
+/// Interprets kernel `a` with the offsets at `binds[b]`.
+const S_KERNEL: u8 = 1
+/// Interprets shape `a` with the offsets at `binds[b]` and the constants at `c`.
+const S_SHAPE: u8 = 2
+/// Loop `a` with the offsets at `binds[b]`, `c` rounds.
+const S_LOOP: u8 = 3
+/// Variable `a` goes from 16-bit lanes held as `rep` to f64, and back.
+const S_WIDEN: u8 = 4
+const S_NARROW: u8 = 5
+@derive(Copy) pub struct Step { op: u8, a: u32, b: u32, c: u32, rep: Rep }
+/// An output: variable `v`, or the constant `k` when `v` is NONE.
+@derive(Copy) pub struct Output { v: u32, k: f64 }
+
+/// A compiled PostScript calculator function.
+pub struct Program {
+    /// The distinct pieces of the program after simplification: two words per operation. Empty when it is run as written.
+    pub code: Vec<u64>, pub regs: u32, pub outputs: u32, pub inputs: u32
+    priv tokens: Option<Tokens>
+    priv steps: Vec<Step>, priv kernels: Vec<Kernel>, priv loops: Vec<Loop>, priv shapes: Vec<Shape>
+    priv binds: Vec<u32>, priv consts: Vec<i16>, priv stream: Vec<u32>, priv results: Vec<Output>
+    /// The machine code, until it is installed: where each kernel and shape begins (in words), the way out, and the words of
+    /// the stream that need an address. Before that, those words say which kernel or shape it is.
+    priv machine: Vec<u32>, priv entries: Vec<u32>, priv links: Vec<u32>
+    /// Address of the entry code, 0 while everything is interpreted.
+    priv native: u64
+    /// Lanes for temporaries after the variables, and where the variables of loops begin.
+    priv temp: u64, priv scratch: u64, priv size: u64
+}
+
+/// How to run a program: `Auto` writes native code when the program is long enough to repay it.
+@derive(Copy, Eq) pub enum Engine { Auto, Interpret, Native }
+
+/// Compiles for any operands. [[Program.compile_in]] makes faster programs.
+pub fn Program.compile(src: [u8], inputs: u32, outputs: u32) -> Program fails { Error } {
+    let domain: Vec<f64> = []
+    for _ in 0..std.num.min(inputs, 64) {
+        domain.push(std.f64.NEG_INFINITY)
+        domain.push(std.f64.INFINITY)
+    }
+    Program.compile_with(src, domain, outputs, .Auto)?
+}
+/// Compiles a function whose operands always lie inside `domain` (the /Domain of the function, two numbers per operand).
+pub fn Program.compile_in(src: [u8], domain: [f64], outputs: u32) -> Program fails { Error } { Program.compile_with(src, domain, outputs, .Auto)? }
+
+/// Fails with `Malformed` for a damaged program: bad tokens, unbalanced braces, a stack that always underflows or overflows, or
+/// fewer results than `outputs`.
+pub fn Program.compile_with(src: [u8], domain: [f64], outputs: u32, engine: Engine) -> Program fails { Error } {
+    let inputs = domain.len() / 2
+    if inputs > 64 || outputs > 64 { fail .Unsupported }
+    let c = Compiler {
+        t: lex(src)?, g: Graph.new(), stack: [], code: [], frags: [], index: Map.new(), states: [], state_index: Map.new(), items: [], memo: [],
+        narrow: Narrow.new(), complex: false, broken: false, final: 0, marks: [], work: [],
+    }
+    let first = State { vars: [], stack: [], ranged: false }
+    for i in 0..inputs {
+        let lo = domain[2 * i]
+        let hi = domain[2 * i + 1]
+        let ok = lo <= hi
+        first.vars.push(Var { kind: REAL, lo: if ok { lo } else { std.f64.NEG_INFINITY }, hi: if ok { hi } else { std.f64.INFINITY } })
+        first.stack.push(Entry { v: i.to_u32(), kind: REAL, k: 0.0 })
+    }
+    c.run(move first)
+    if c.broken { fail .Malformed }
+    if !c.complex && c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
+    let p = Program {
+        code: [], regs: 0, outputs: outputs, inputs: inputs.to_u32(), tokens: .None, steps: [], kernels: [], loops: [], shapes: [], binds: [],
+        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD,
+    }
+    if c.complex {
+        p.tokens = .Some(std.mem.replace(mut c.t, Tokens { op: [], val: [] }))
+        return p
+    }
+    p.assemble(mut c, engine)
+    p
+}
+
+/// Operations per point beyond which native code pays.
+const NATIVE_COST: u64 = 400
+const NOT_NATIVE: u32 = 0xffff_ffff
+
+/// Assigns places to the variables and lays out the steps.
+pub struct Layout { place: Vec<u32>, rep: Vec<Rep>, free: Vec<u32>, count: u32 }
+/// The form of a variable in f64 lanes.
+const WIDE: u8 = 3
+const REP_WIDE: Rep = Rep { form: 3, p: 0, bits: 0, bound: 0.0 }
+pub fn Layout.fresh(mut l: Layout) -> u32 {
+    if (try l.free.pop()).ok() is .Some(x) { return x }
+    l.count += 1
+    l.count - 1
+}
+@inline priv fn offset_of(place: u32) -> u32 { (HEAD + place.to_u64() * STRIDE).to_u32() }
+
+/// Where the native code of each kernel and shape begins (in words), or NOT_NATIVE.
+pub struct Machine { a: Asm, kernels: Vec<u32>, shapes: Vec<u32>, entries: Vec<u32>, on: bool, chain: bool }
+
+pub fn Program.assemble(mut p: Program, mut c: Compiler, engine: Engine) {
+    let runs = c.runs()
+    let cost: u64 = 0
+    for r in runs {
+        let nodes: u64 = 0
+        for i in r.0..r.0 + r.1 { nodes += if c.items[i].narrow { CUT_INT } else { c.frags[c.items[i].frag.to_u64()].nodes } }
+        cost += nodes * r.2
+    }
+    let n = Machine { a: Asm.new(), kernels: [], shapes: [], entries: [], on: engine is .Native || (engine is .Auto && cost >= NATIVE_COST), chain: false }
+    if n.on {
+        n.a.entry()
+        n.entries.push(n.a.w.len().to_u32())
+        n.a.exit()
+    }
+    let shapes = std.mem.take(mut c.narrow.shapes)
+    for s in mut shapes {
+        s.live()
+        let at = n.a.w.len().to_u32()
+        n.shapes.push(if n.on && n.a.narrow(s) { n.entry(at) } else { NOT_NATIVE })
+    }
+    p.shapes = move shapes
+    p.consts = std.mem.take(mut c.narrow.consts)
+    let known: Vec<u32> = Vec.filled(c.frags.len(), NONE)
+    let l = Layout { place: [], rep: [], free: [], count: p.inputs }
+    for i in 0..p.inputs {
+        l.place.push(i)
+        l.rep.push(REP_WIDE)
+    }
+    for r in runs {
+        let item = c.items[r.0]
+        if r.2 > 1 {
+            p.add_loop(mut c, mut n, mut l, r)
+        } else if item.narrow {
+            p.add_instance(c, mut n, mut l, item.frag)
+        } else {
+            p.add_kernel(c, mut n, mut l, mut known, item.frag)
+        }
+    }
+    // Results from the top of the stack.
+    let s = c.final.to_u64()
+    let depth = c.states[s].stack.len()
+    for i in 0..p.outputs.to_u64() {
+        let e = c.states[s].stack[depth - p.outputs.to_u64() + i]
+        if e.v != NONE { p.widen(mut n, mut l, e.v.to_u64()) }
+        p.results.push(Output { v: if e.v == NONE { NONE } else { l.place[e.v.to_u64()] }, k: e.k })
+    }
+    p.close(mut n)
+    p.finish(mut n, l)
+    p.code = std.mem.take(mut c.code)
+}
+/// Notes where a piece of code begins and returns its number.
+pub fn Machine.entry(mut n: Machine, at: u32) -> u32 {
+    n.entries.push(at)
+    (n.entries.len() - 1).to_u32()
+}
+// What a link leads to: the way out, a kernel or a shape.
+const L_EXIT: u32 = 0
+const L_KERNEL: u32 = 1
+const L_SHAPE: u32 = 2
+/// Ends the current chain of native kernels.
+pub fn Program.close(mut p: Program, mut n: Machine) {
+    if n.chain { p.link(0, L_EXIT) }
+    n.chain = false
+}
+/// Adds a link to the stream: the number of its entry and what it is, which `install` turns into an address.
+pub fn Program.link(mut p: Program, entry: u32, what: u32) {
+    p.links.push(p.stream.len().to_u32())
+    p.stream.push(entry)
+    p.stream.push(what)
+}
+pub fn Program.open(mut p: Program, mut n: Machine) {
+    if n.chain { return }
+    p.steps.push(Step { op: S_CHAIN, a: p.stream.len().to_u32(), b: 0, c: 0, rep: REP_EXACT })
+    n.chain = true
+}
+pub fn Program.widen(mut p: Program, mut n: Machine, mut l: Layout, v: u64) {
+    if l.rep[v].form == WIDE { return }
+    p.close(mut n)
+    p.steps.push(Step { op: S_WIDEN, a: l.place[v], b: 0, c: 0, rep: l.rep[v] })
+    l.rep[v] = REP_WIDE
+}
+/// The variables after a fragment: `kept[j]` is the variable it was before, or NONE for a new one. Returns the places of the new ones.
+pub fn Layout.advance(mut l: Layout, kept: [u32], rep: [Rep]) -> Vec<u32> {
+    let place: Vec<u32> = []
+    let reps: Vec<Rep> = []
+    let used: Vec<bool> = Vec.filled(l.place.len(), false)
+    for v in kept { if v != NONE { used[v.to_u64()] = true } }
+    for i in 0..used.len() { if !used[i] { l.free.push(l.place[i]) } }
+    let made: Vec<u32> = []
+    for j in 0..kept.len() {
+        if kept[j] != NONE {
+            place.push(l.place[kept[j].to_u64()])
+            reps.push(l.rep[kept[j].to_u64()])
+        } else {
+            let x = l.fresh()
+            made.push(x)
+            place.push(x)
+            reps.push(rep[j])
+        }
+    }
+    l.place = move place
+    l.rep = move reps
+    made
+}
+pub fn Program.add_instance(mut p: Program, c: Compiler, mut n: Machine, mut l: Layout, id: u32) {
+    let x = c.narrow.instances[id.to_u64()]
+    for v in 0..l.rep.len() {
+        if l.rep[v].form == WIDE {
+            p.close(mut n)
+            p.steps.push(Step { op: S_NARROW, a: l.place[v], b: 0, c: 0, rep: REP_EXACT })
+            l.rep[v] = REP_EXACT
+        }
+    }
+    let from = x.after.to_u64()
+    let to = from + x.count.to_u64()
+    let before = l.place.clone()
+    let made = l.advance(c.narrow.lists[from..to], c.narrow.after.view_of()[from..to])
+    let s = x.shape.to_u64()
+    if n.on && n.shapes[s] != NOT_NATIVE {
+        p.open(mut n)
+        p.link(n.shapes[s], (x.shape << 2) | L_SHAPE)
+        for w in p.shapes[s].code { if w & 255 == H_IN.to_u64() { p.stream.push(offset_of(before[w >> 32]) * 8) } }
+        for m in made { p.stream.push(offset_of(m) * 8) }
+        narrow_constants(p.shapes[s], p.consts[x.at.to_u64()..], mut p.stream)
+        return
+    }
+    p.close(mut n)
+    p.steps.push(Step { op: S_SHAPE, a: x.shape, b: p.binds.len().to_u32(), c: x.at, rep: REP_EXACT })
+    for b in before { p.binds.push(offset_of(b)) }
+    for m in made { p.binds.push(offset_of(m)) }
+}
+pub fn Program.add_kernel(mut p: Program, c: Compiler, mut n: Machine, mut l: Layout, mut known: Vec<u32>, id: u32) {
+    let f = c.frags.get_view(id.to_u64())
+    let .Some(f) = f else { return }
+    for v in 0..l.rep.len() { p.widen(mut n, mut l, v) }
+    let kept: Vec<u32> = []
+    let outs: Vec<u32> = []
+    for o in f.outs {
+        let w = c.code[f.at + 2 * o.to_u64()]
+        if w & 63 == G_IN.to_u64() { kept.push(((w >> 8) & 0xfff_ffff).to_u32()) } else {
+            kept.push(NONE)
+            outs.push(o)
+        }
+    }
+    let before = l.place.clone()
+    let made = l.advance(kept, Vec.filled(kept.len(), REP_WIDE))
+    if made.is_empty() { return }
+    if known[id.to_u64()] == NONE {
+        known[id.to_u64()] = p.kernels.len().to_u32()
+        let k = Kernel.lower(c.code[f.at..f.at + 2 * f.nodes], f.nodes, f.ins, outs)
+        let at = n.a.w.len().to_u32()
+        n.kernels.push(if n.on && n.a.straight(k) { n.entry(at) } else { NOT_NATIVE })
+        p.kernels.push(move k)
+    }
+    let k = known[id.to_u64()].to_u64()
+    if n.on && n.kernels[k] != NOT_NATIVE {
+        p.open(mut n)
+        p.link(n.kernels[k], (k.to_u32() << 2) | L_KERNEL)
+        for i in p.kernels[k].code { if i.op == M_IN { p.stream.push(offset_of(before[i.a.to_u64()]) * 8) } }
+        for m in made { p.stream.push(offset_of(m) * 8) }
+        return
+    }
+    p.close(mut n)
+    p.steps.push(Step { op: S_KERNEL, a: k.to_u32(), b: p.binds.len().to_u32(), c: 0, rep: REP_EXACT })
+    for b in before { p.binds.push(offset_of(b)) }
+    for m in made { p.binds.push(offset_of(m)) }
+}
+pub fn Program.add_loop(mut p: Program, mut c: Compiler, mut n: Machine, mut l: Layout, r: (u64, u64, u64)) {
+    for v in 0..l.rep.len() { p.widen(mut n, mut l, v) }
+    let id = c.fuse(r.0, r.1).to_u64()
+    let f = c.frags.get_view(id)
+    let .Some(f) = f else { return }
+    let x = Loop.of(Kernel.lower(c.code[f.at..f.at + 2 * f.nodes], f.nodes, f.ins, f.outs))
+    p.close(mut n)
+    let at = n.a.w.len().to_u32()
+    if n.on && n.a.looped(mut x) { x.entry = n.entry(at) }
+    p.steps.push(Step { op: S_LOOP, a: p.loops.len().to_u32(), b: p.binds.len().to_u32(), c: std.num.min(r.2, 0xffff_ffff).to_u32(), rep: REP_EXACT })
+    for b in l.place { p.binds.push(offset_of(b)) }
+    p.loops.push(move x)
+}
+/// Fixes the sizes and gives each loop its own chain: its code, the offsets of its working lanes and the way out.
+pub fn Program.finish(mut p: Program, mut n: Machine, l: Layout) {
+    p.regs = l.count
+    p.scratch = HEAD + l.count.to_u64() * STRIDE
+    let most: u64 = 0
+    for x in p.loops { most = std.num.max(most, 2 * loop_rows(x)) }
+    p.temp = p.scratch + most * STRIDE
+    let room: u64 = 0
+    for k in p.kernels { room = std.num.max(room, k.room()) }
+    for x in p.loops { room = std.num.max(room, x.kernel.room()) }
+    for s in p.shapes { room = std.num.max(room, s.regs.to_u64() * STRIP) }
+    p.size = p.temp + room + STRIP
+    if !n.on { return }
+    for i in 0..p.loops.len() {
+        if p.loops[i].lanes == 0 { continue }
+        p.loops[i].chain = p.stream.len()
+        let entry = p.loops[i].entry
+        p.link(entry, L_EXIT)
+        loop_offsets(p.loops[i], p.scratch, mut p.stream)
+        p.link(0, L_EXIT)
+    }
+    if n.entries.len() > 1 && !n.a.failed {
+        p.machine = std.mem.take(mut n.a.w)
+        p.entries = std.mem.take(mut n.entries)
+    }
+}
+/// Installs the native code, if there is any and the system lets it. Until then the program is interpreted.
+pub fn Program.install(mut p: Program) needs { Jit } {
+    if p.native != 0 || p.machine.is_empty() || !Jit.on() { return }
+    let base = Jit.install(p.machine)
+    if base == 0 { return }
+    for x in p.links {
+        let i = x.to_u64()
+        let to = base + p.entries[p.stream[i].to_u64()].to_u64() * 4
+        p.stream[i] = to.to_u32()
+        p.stream[i + 1] = (to >> 32).to_u32()
+    }
+    p.native = base
+    p.machine = []
+    p.links = []
+}
+/// Interprets the chain at word `at` of the stream, which has not been turned into addresses.
+pub fn Program.follow(p: Program, from: u64, n: u64, mut ws: Work) {
+    let at = from
+    let binds: Vec<u32> = []
+    let consts: Vec<i16> = []
+    loop {
+        let what = p.stream[at + 1]
+        let i = (what >> 2).to_u64()
+        at += 2
+        binds.clear()
+        if what & 3 == L_KERNEL {
+            let k = p.kernels.get_view(i)
+            let .Some(k) = k else { return }
+            for _ in 0..k.ins { binds.push(0) }
+            for c in k.code { if c.op == M_IN { binds[c.a.to_u64()] = p.stream[at] / 8; at += 1 } }
+            for _ in k.outs { binds.push(p.stream[at] / 8); at += 1 }
+            k.interpret(mut ws.mem, binds, p.temp, n)
+        } else if what & 3 == L_SHAPE {
+            let s = p.shapes.get_view(i)
+            let .Some(s) = s else { return }
+            for _ in 0..s.ins { binds.push(0) }
+            for w in s.code { if w & 255 == H_IN.to_u64() { binds[w >> 32] = p.stream[at] / 8; at += 1 } }
+            for _ in s.outs { binds.push(p.stream[at] / 8); at += 1 }
+            let elems = s.elems.to_u64()
+            let fulls = s.fulls.to_u64()
+            consts.clear()
+            for j in 0..elems { consts.push((p.stream[at + j / 2] >> (16 * (j % 2)).to_u32()).to_u16().to_i16()) }
+            at += (elems + 7) / 8 * 4
+            for j in 0..fulls { consts.push((p.stream[at + j / 2] >> (16 * (j % 2)).to_u32()).to_u16().to_i16()) }
+            at += (fulls + 1) / 2
+            s.interpret(consts, mut ws.lanes, binds, p.temp, n)
+        } else {
+            return
+        }
+    }
+}
+
+/// Reusable memory for running programs; one per thread.
+pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv keys: Vec<(u64, u64, u32)>, priv point: Vec<f64> }
+pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], keys: [], point: [] } }
+
+/// Is this program run by native code, at least in part?
+pub fn Program.is_native(p: Program) -> bool { p.native != 0 }
+/// Is it long enough to have native code, installed or not?
+pub fn Program.is_long(p: Program) -> bool { p.native != 0 || !p.machine.is_empty() }
+/// Rounds of the longest loop found, for tests and reports; 0 without loops.
+pub fn Program.longest_loop(p: Program) -> u64 {
+    let n: u64 = 0
+    for s in p.steps { if s.op == S_LOOP { n = std.num.max(n, s.c.to_u64()) } }
+    n
+}
+
+/// Evaluates one point, adding `outputs` values to `out`.
+pub fn Program.eval(p: Program, input: [f64], mut out: Vec<f64>) {
+    let ws = Work.new()
+    let xs: Vec<f64> = []
+    for i in 0..p.inputs.to_u64() { xs.push(if i < input.len() { input[i] } else { 0.0 }) }
+    let res: Vec<f64> = []
+    provide { Jit.Off } { p.run(xs, 1, mut ws, mut res) }
+    out.append_copy(res)
+}
+
+/// Evaluates `n` points, at most [[BATCH]]. `xs` has operand 0 of every point, then operand 1, ...; `out` becomes result 0 of
+/// every point, then result 1, ... before /Range. Operands must lie in the domain the program was compiled for.
+pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64>) needs { Jit } {
+    out.clear()
+    if n == 0 || n > BATCH || xs.len() < n * p.inputs.to_u64() { return }
+    if p.tokens is .Some(t) {
+        let m = p.outputs.to_u64()
+        for _ in 0..m * n { out.push(0.0) }
+        let y: Vec<f64> = []
+        for i in 0..n {
+            ws.point.clear()
+            y.clear()
+            for j in 0..p.inputs.to_u64() { ws.point.push(xs[j * n + i]) }
+            direct(t, ws.point, m, mut y)
+            for j in 0..m { out[j * n + i] = y[j] }
+        }
+        return
+    }
+    if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
+    ws.fast = p.native != 0 && Jit.on()
+    // Installed code has no links left to follow.
+    if p.native != 0 && !ws.fast {
+        for _ in 0..n * p.outputs.to_u64() { out.push(0.0) }
+        return
+    }
+    if !ws.fast && !p.shapes.is_empty() && ws.lanes.len() < p.size { ws.lanes = Vec.filled(p.size, 0) }
+    for j in 0..p.inputs.to_u64() {
+        let at = offset_of(j.to_u32()).to_u64()
+        let to = ws.mem.slice_mut(at, at + n)
+        let _ = to.copy_from(xs[j * n..(j + 1) * n])
+    }
+    for s in p.steps {
+        match s.op {
+            S_CHAIN => if ws.fast { p.enter(mut ws.mem, s.a.to_u64(), n) } else { p.follow(s.a.to_u64(), n, mut ws) }
+            S_KERNEL => p.kernels[s.a.to_u64()].interpret(mut ws.mem, p.binds[s.b.to_u64()..], p.temp, n)
+            S_SHAPE => p.shapes[s.a.to_u64()].interpret(p.consts[s.c.to_u64()..], mut ws.lanes, p.binds[s.b.to_u64()..], p.temp, n)
+            S_LOOP => p.run_loop(s, n, mut ws)
+            S_WIDEN => p.widen_lanes(s, n, mut ws)
+            _ => p.narrow_lanes(s, n, mut ws)
+        }
+    }
+    for r in p.results {
+        if r.v == NONE { for _ in 0..n { out.push(r.k) } } else {
+            let at = offset_of(r.v).to_u64()
+            for i in 0..n { out.push(ws.mem[at + i] + 0.0) }
+        }
+    }
+}
+/// Runs a program exactly as it is written, one operator after another, on `n` points laid out as for [[Program.run]]. This is
+/// the meaning that compiled programs must keep, and tests compare them with it.
+pub fn run_as_written(src: [u8], xs: [f64], n: u64, outputs: u32, mut out: Vec<f64>) fails { Error } {
+    let t = lex(src)?
+    out.clear()
+    let m = outputs.to_u64()
+    for _ in 0..m * n { out.push(0.0) }
+    let x: Vec<f64> = []
+    let y: Vec<f64> = []
+    for i in 0..n {
+        x.clear()
+        y.clear()
+        for j in 0..xs.len() / n { x.push(xs[j * n + i]) }
+        direct(t, x, m, mut y)
+        for j in 0..m { out[j * n + i] = y[j] }
+    }
+}
+/// Runs the native chain at word `at` of the stream over `n` lanes.
+pub fn Program.enter(p: Program, mut mem: [f64], at: u64, n: u64) needs { Jit } {
+    mem[HEAD_BYTES] = std.f64.from_bits((n + 1) / 2 * 16)
+    mem[HEAD_NARROW_BYTES] = std.f64.from_bits((n + 7) / 8 * 16)
+    Jit.enter(p.native, mut mem, p.stream[at..])
+}
+@overflow(wrap) pub fn Program.widen_lanes(p: Program, s: Step, n: u64, mut ws: Work) {
+    let at = offset_of(s.a).to_u64()
+    // Backwards, because the lanes widen in place.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v: i32 = if ws.fast { (ws.mem[at + i / 4].to_bits() >> (16 * (i % 4))).to_u16().to_i16().to_i32() } else { ws.lanes[at + i].to_i32() }
+        let x = match s.rep.form {
+            LOW => v & ((1i32 << s.rep.bits.to_i32()) - 1)
+            RESIDUE => {
+                let r = v % s.rep.p
+                if r < 0 { r + s.rep.p } else { r }
+            }
+            _ => v
+        }
+        ws.mem[at + i] = x.to_f64()
+    }
+}
+pub fn Program.narrow_lanes(p: Program, s: Step, n: u64, mut ws: Work) {
+    let at = offset_of(s.a).to_u64()
+    if !ws.fast {
+        for i in 0..n { ws.lanes[at + i] = ws.mem[at + i].to_i16() }
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let w: u64 = 0
+        for j in 0..4u64 { if i + j < n { w |= ws.mem[at + i + j].to_i16().to_u16().to_u64() << (16 * j) } }
+        ws.mem[at + i / 4] = std.f64.from_bits(w)
+        i += 4
+    }
+}
+/// The machine code not yet installed, for tools.
+pub fn Program.machine_code(p: Program) -> [u32] { p.machine }
+/// The steps of a program in words, for tools.
+pub fn Program.outline(p: Program) -> str {
+    let s: str = ""
+    for x in p.steps { s.push("step ${x.op} a ${x.a} b ${x.b} c ${x.c} rep ${x.rep.form} bits ${x.rep.bits} p ${x.rep.p} bound ${x.rep.bound}\n") }
+    for i in 0..p.shapes.len() {
+        s.push("shape $i ins ${p.shapes[i].ins} outs ${p.shapes[i].outs.len()}:")
+        for w in p.shapes[i].code { s.push(" ${w & 255}(${(w >> 8) & 255} ${(w >> 16) & 255} ${(w >> 24) & 255} ${w >> 32})") }
+        s.push("\n")
+    }
+    s
+}

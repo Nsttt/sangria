@@ -1,0 +1,348 @@
+/// Loops: a fragment that repeats with nothing changing but its state. Each round depends only on the state, so when the
+/// state of a lane comes back bit for bit to one it had before, the rest of its rounds are known: they repeat that cycle.
+/// Counters (a variable that only ever gains a constant, under some condition, and that nothing else reads) are left out of
+/// the comparison and worked out from the length of the cycle.
+namespace color
+
+const C_STATE: u8 = 0
+/// The loop reads it but does not change it.
+const C_FIXED: u8 = 1
+const C_COUNTER: u8 = 2
+/// Gains its constant in every round.
+const C_STEADY: u8 = 3
+
+/// A variable of a loop. For counters, `cond` is the step with the condition, `flip` whether it counts when it is false.
+@derive(Copy) pub struct Role { class: u8, cond: u32, flip: bool, gain: f64 }
+
+/// `kernel` has every variable as a result. `lanes` is how many lanes the native code takes
+/// together, 0 without it; `chain` is the place of its links in the stream.
+pub struct Loop { kernel: Kernel, roles: Vec<Role>, lanes: u32, entry: u32, chain: u64, counters: bool }
+
+/// The constant step gains when `x` is input `slot` plus a constant.
+priv fn gain_of(k: Kernel, x: u32, slot: u32) -> Option<f64> {
+    let c = k.code[x.to_u64()]
+    if c.op != M_ADD { return .None }
+    let a = k.code[c.a.to_u64()]
+    let b = k.code[c.b.to_u64()]
+    if a.op == M_IN && a.a == slot && b.op == M_K && !b.flag { return .Some(b.k) }
+    if b.op == M_IN && b.a == slot && a.op == M_K && !a.flag { return .Some(a.k) }
+    .None
+}
+priv fn is_input(k: Kernel, x: u32, slot: u32) -> bool { k.code[x.to_u64()].op == M_IN && k.code[x.to_u64()].a == slot }
+
+pub fn Loop.of(move k: Kernel) -> Loop {
+    // How many times each step is read.
+    let reads: Vec<u32> = []
+    for _ in k.code { reads.push(0) }
+    for c in k.code {
+        let u = uses(c.op)
+        let ops: [u32; 3] = [c.a, c.b, c.c]
+        for j in 0..u.to_u64() { reads[ops[j].to_u64()] += 1 }
+    }
+    for o in k.outs { reads[o.to_u64()] += 1 }
+    let input: Vec<u32> = Vec.filled(k.ins.to_u64(), NONE)
+    for i in 0..k.code.len() { if k.code[i].op == M_IN { input[k.code[i].a.to_u64()] = i.to_u32() } }
+    let roles: Vec<Role> = []
+    let any = false
+    for j in 0..k.outs.len() {
+        let slot = j.to_u32()
+        let o = k.outs[j]
+        let c = k.code[o.to_u64()]
+        let role = Role { class: C_STATE, cond: 0, flip: false, gain: 0.0 }
+        let seen = if input[j] == NONE { 0u32 } else { reads[input[j].to_u64()] }
+        if is_input(k, o, slot) {
+            role.class = C_FIXED
+        } else if c.op == M_SEL && !c.flag && reads[o.to_u64()] == 1 && seen == 2 {
+            let flip = is_input(k, c.b, slot)
+            let sum = if flip { c.c } else { c.b }
+            if (flip || is_input(k, c.c, slot)) && reads[sum.to_u64()] == 1 {
+                if gain_of(k, sum, slot) is .Some(g) {
+                    if whole_number(g) {
+                        role = Role { class: C_COUNTER, cond: c.a, flip: flip, gain: g }
+                        any = true
+                    }
+                }
+            }
+        } else if seen == 1 && reads[o.to_u64()] == 1 {
+            if gain_of(k, o, slot) is .Some(g) { if whole_number(g) { role = Role { class: C_STEADY, cond: 0, flip: false, gain: g } } }
+        }
+        roles.push(role)
+    }
+    Loop { kernel: move k, roles: move roles, lanes: 0, entry: 0, chain: 0, counters: any }
+}
+/// Whole and small enough for sums of these to stay exact.
+@inline priv fn whole_number(v: f64) -> bool { v == std.f64.trunc(v) && std.f64.abs(v) <= 4294967296.0 }
+
+/// Native code for a loop. Stream: for each variable in order, the offset of its lanes (state: current and saved; counter:
+/// its count; fixed: its value; steady: nothing), then the lanes for the period found (0 when none), then those for the
+/// rounds done. The head of the memory has the rounds of a chunk and the number of chunks.
+pub fn Asm.looped(mut a: Asm, mut l: Loop) -> bool {
+    if !l.kernel.native { return false }
+    let start = a.w.len()
+    let tries: [(u32, u64); 11] = [(6, 8), (5, 8), (4, 8), (4, 4), (3, 12), (3, 6), (2, 14), (2, 8), (1, 14), (1, 8), (1, 0)]
+    for t in tries {
+        a.free = 0xffff_ffff
+        a.failed = false
+        a.pool.clear()
+        a.fixes.clear()
+        a.w.truncate(start)
+        if a.try_looped(l, t.0, t.1) && !a.failed {
+            l.lanes = 2 * t.0
+            return true
+        }
+    }
+    a.w.truncate(start)
+    a.pool.clear()
+    a.fixes.clear()
+    a.free = 0xffff_ffff
+    a.failed = false
+    false
+}
+/// Is result `j` "keep the old value unless a condition holds"? Gives the new value, the condition and whether it is inverted.
+priv fn guarded(k: Kernel, j: u64, reads_once: bool) -> Option<(u32, u32, bool)> {
+    let c = k.code[k.outs[j].to_u64()]
+    if c.op != M_SEL || !reads_once { return .None }
+    if is_input(k, c.c, j.to_u32()) { return .Some((c.b, c.a, false)) }
+    if is_input(k, c.b, j.to_u32()) { return .Some((c.c, c.a, true)) }
+    .None
+}
+@inline priv fn add_offset(at: u32, vectors: u32) -> u32 { at | (vectors << 10) }
+
+pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
+    let k = l.kernel
+    let n = k.code.len()
+    let end = n.to_u32()
+    let vars = l.roles.len()
+    let inner: Vec<u32> = Vec.filled(n, 0)
+    for c in k.code {
+        let u = uses(c.op)
+        let ops: [u32; 3] = [c.a, c.b, c.c]
+        for j in 0..u.to_u64() { inner[ops[j].to_u64()] += 1 }
+    }
+    // Steps that the update at the end of the round replaces.
+    let skip: Vec<bool> = Vec.filled(n, false)
+    let guard: Vec<Option<(u32, u32, bool)>> = []
+    for j in 0..vars {
+        let o = k.outs[j].to_u64()
+        let once = inner[o] == 0
+        // The same result kept twice needs its step.
+        for h in 0..vars { if h != j && k.outs[h] == k.outs[j] { once = false } }
+        let g = if l.roles[j].class == C_STATE { guarded(k, j, once) } else { Option<(u32, u32, bool)>.None }
+        if g is .Some(_) { skip[o] = true }
+        if l.roles[j].class == C_COUNTER {
+            skip[o] = true
+            skip[(if l.roles[j].flip { k.code[o].c } else { k.code[o].b }).to_u64()] = true
+        }
+        if l.roles[j].class == C_STEADY { skip[o] = true }
+        guard.push(g)
+    }
+    let r = Alloc.of(k)
+    for i in 0..n { r.last[i] = i.to_u32() }
+    for i in 0..n {
+        if skip[i] { continue }
+        let c = k.code[i]
+        let u = uses(c.op)
+        let ops: [u32; 3] = [c.a, c.b, c.c]
+        for j in 0..u.to_u64() { r.last[ops[j].to_u64()] = i.to_u32() }
+    }
+    for j in 0..vars {
+        match l.roles[j].class {
+            C_STATE => match guard[j] {
+                .Some(g) => {
+                    r.last[g.0.to_u64()] = end
+                    r.last[g.1.to_u64()] = end
+                }
+                .None => { r.last[k.outs[j].to_u64()] = end }
+            }
+            C_COUNTER => { r.last[l.roles[j].cond.to_u64()] = end }
+            _ => ()
+        }
+    }
+    // Booleans are kept as numbers in memory: a state with one is left to the interpreter.
+    for j in 0..vars { if l.roles[j].class == C_STATE && k.code[k.outs[j].to_u64()].flag { return false } }
+    // Pointers.
+    let ptr: u32 = 0
+    let first: Vec<u32> = []
+    for j in 0..vars {
+        first.push(ptr)
+        let m: u32 = match l.roles[j].class { C_STATE => 2, C_STEADY => 0, _ => 1 }
+        for _ in 0..m { a.pointer_from_stream(ptr); ptr += 1 }
+    }
+    let period = pointer(ptr)
+    a.pointer_from_stream(ptr)
+    ptr += 1
+    let rounds = pointer(ptr)
+    a.pointer_from_stream(ptr)
+    if a.failed { return false }
+    // Registers that live through the loop.
+    let home: Vec<u32> = []
+    for _ in 0..vectors { for j in 0..vars { home.push(if l.roles[j].class == C_STATE || l.roles[j].class == C_COUNTER { a.take() } else { NONE }) } }
+    a.keep_constants(k, skip, mut r, room)
+    if a.failed { return false }
+    // From here x5 counts lanes still to do and the pointers move.
+    a.put(0xaa02_03e5)
+    let group = a.w.len()
+    for v in 0..vectors { for j in 0..vars { let h = home[v.to_u64() * vars + j]; if h != NONE { a.rr(add_offset(LDR_Q, v), h, pointer(first[j])) } } }
+    // x3 chunks left, x17 rounds done
+    a.put(0xf940_0c03)
+    a.put(0xd280_0011)
+    let chunk = a.w.len()
+    // x16 rounds of the chunk but the last
+    a.put(0xf940_0810)
+    a.put(0x8b10_0231)
+    a.put(0xf100_0610)
+    let over = a.w.len()
+    a.put(0x5400_0000)
+    let top = a.w.len()
+    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, false, 0, 0) }
+    a.put(0xf100_0610)
+    a.branch_to(B_NE, top)
+    a.patch(over)
+    let live = a.take()
+    a.put(V_ZERO | live)
+    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, true, period, live) }
+    // Done when no lane is still going.
+    a.rrr(V_UMAXP, live, live, live)
+    a.put(0x9e66_0010 | (live << 5))
+    a.give(live)
+    let stop = a.w.len()
+    a.put(CBZ_X | 16)
+    a.put(0xf100_0463)
+    a.branch_to(B_NE, chunk)
+    a.patch(stop)
+    for v in 0..vectors { for j in 0..vars { let h = home[v.to_u64() * vars + j]; if h != NONE { a.rr(add_offset(STR_Q, v), h, pointer(first[j])) } } }
+    let t = a.take()
+    a.put(0x4e08_0c00 | (17 << 5) | t)
+    for v in 0..vectors { a.rr(add_offset(STR_Q, v), t, rounds) }
+    a.give(t)
+    for p in 0..ptr + 1 { a.put(0x9100_0000 | ((16 * vectors) << 10) | (pointer(p) << 5) | pointer(p)) }
+    a.put(0xf100_0000 | ((16 * vectors) << 10) | (5 << 5) | 5)
+    // b.gt
+    a.branch_to(0x5400_000c, group)
+    a.finish()
+    !a.failed
+}
+/// One round for vector `v` of the group. With `check`, also finds the lanes that repeat and notes their period.
+pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool], mut r: Alloc, home: [u32], first: [u32], v: u32, check: bool, period: u32, live: u32) {
+    let k = l.kernel
+    let end = k.code.len().to_u32()
+    for i in 0..k.code.len() {
+        let c = k.code[i]
+        if skip[i] || a.failed { continue }
+        if c.op == M_IN {
+            let j = c.a.to_u64()
+            let class = l.roles[j].class
+            if class == C_STATE {
+                r.reg[i] = home[j]
+                r.fixed[i] = true
+            } else if class == C_FIXED && r.last[i] > i.to_u32() {
+                let d = a.take()
+                a.rr(add_offset(LDR_Q, v), d, pointer(first[j]))
+                if c.flag { a.mask_of(d) }
+                r.reg[i] = d
+            }
+        } else if c.op != M_K {
+            a.step(k, mut r, i)
+        }
+    }
+    r.at = end
+    // New values that are old values of other variables must be read before those change.
+    let fresh: Vec<u32> = []
+    let owned: Vec<u32> = []
+    for j in 0..l.roles.len() {
+        if l.roles[j].class != C_STATE { fresh.push(NONE); continue }
+        let x = match guard[j] { .Some(g) => g.0, .None => k.outs[j] }
+        let c = k.code[x.to_u64()]
+        let from = a.use_value(k, mut r, x)
+        if c.op == M_IN && l.roles[c.a.to_u64()].class == C_STATE {
+            let d = a.take()
+            a.mov(d, from)
+            owned.push(d)
+            fresh.push(d)
+        } else {
+            fresh.push(from)
+        }
+    }
+    let same = NONE
+    if check {
+        // `same`: the round left every variable as it was.
+        for j in 0..fresh.len() {
+            if fresh[j] == NONE { continue }
+            let e = a.take()
+            a.rrr(V_CMEQ, e, fresh[j], home[j])
+            if guard[j] is .Some(g) {
+                let m = a.use_value(k, mut r, g.1)
+                a.rrr(if g.2 { V_ORR } else { V_ORN }, e, e, m)
+            }
+            if same == NONE { same = e } else {
+                a.rrr(V_AND, same, same, e)
+                a.give(e)
+            }
+        }
+        if same == NONE {
+            same = a.take()
+            a.put(V_ONES | same)
+        }
+    }
+    for j in 0..l.roles.len() {
+        let role = l.roles[j]
+        if role.class == C_COUNTER {
+            let m = a.use_value(k, mut r, role.cond)
+            if role.flip {
+                let t = a.take()
+                a.rr(V_MVN, t, m)
+                a.rrr(V_ISUB, home[j], home[j], t)
+                a.give(t)
+            } else {
+                a.rrr(V_ISUB, home[j], home[j], m)
+            }
+        }
+    }
+    for j in 0..l.roles.len() {
+        if fresh[j] == NONE { continue }
+        if guard[j] is .Some(g) {
+            let m = a.use_value(k, mut r, g.1)
+            a.rrr(if g.2 { V_BIF } else { V_BIT }, home[j], fresh[j], m)
+        } else {
+            a.mov(home[j], fresh[j])
+        }
+    }
+    for d in owned { a.give(d) }
+    for i in 0..k.code.len() { a.done(k, mut r, i.to_u32()) }
+    if !check { return }
+    // `back`: every variable is what it was when it was saved.
+    let back = NONE
+    for j in 0..fresh.len() {
+        if fresh[j] == NONE { continue }
+        let e = a.take()
+        a.rr(add_offset(LDR_Q, v), e, pointer(first[j] + 1))
+        a.rrr(V_CMEQ, e, e, home[j])
+        if back == NONE { back = e } else {
+            a.rrr(V_AND, back, back, e)
+            a.give(e)
+        }
+    }
+    if back == NONE {
+        back = a.take()
+        a.put(V_ZERO | back)
+    }
+    let p = a.take()
+    let open = a.take()
+    a.rr(add_offset(LDR_Q, v), p, period)
+    a.rr(V_CMEQ0, open, p)
+    // Lanes without a period yet: 1 if the round changed nothing, or else the rounds since the state was saved.
+    a.rrr(V_BIC, back, back, same)
+    a.rrr(V_AND, back, back, open)
+    a.rrr(V_AND, same, same, open)
+    a.rrr(V_ISUB, p, p, same)
+    a.put(0x4e08_0c00 | (17 << 5) | open)
+    a.rrr(V_AND, back, back, open)
+    a.rrr(V_ORR, p, p, back)
+    a.rr(add_offset(STR_Q, v), p, period)
+    a.rr(V_CMEQ0, open, p)
+    a.rrr(V_ORR, live, live, open)
+    a.give(open)
+    a.give(p)
+    a.give(back)
+    a.give(same)
+}

@@ -1,0 +1,112 @@
+/// Colors of a shading along its parameter, in a table that is only trusted where it follows the function.
+namespace color
+
+const RAMP: u64 = 1024
+/// Largest error accepted between two entries, in 0..1.
+const RAMP_ERROR: f32 = 0.0015
+
+/// sRGB of `func` (through its color space) on `RAMP` + 1 even points of t0..t1. `rough[i]` marks the cells where straight
+/// lines are not good enough; those colors are computed one by one.
+pub struct Ramp { priv t0: f64, priv t1: f64, priv scale: f64, priv rgb: Vec<f32>, priv rough: Vec<bool>, priv any: bool }
+
+/// Places inside (lo, hi) where a function of one input may break: ends of domains, bounds of stitching, samples.
+priv fn knots(f: Func, lo: f64, hi: f64, mut out: Vec<f64>, depth: u32) {
+    if depth > 6 || out.len() > 8192 { return }
+    match f {
+        .Many(funcs) => for g in funcs { knots(g, lo, hi, mut out, depth + 1) }
+        .Expo { domain, .. } => for d in domain { out.push(d) }
+        .Calc { domain, .. } => for d in domain { out.push(d) }
+        .Sampled { domain, size, encode, .. } => {
+            for d in domain { out.push(d) }
+            if size.is_empty() || size[0] < 2 { return }
+            let n = size[0].to_f64() - 1.0
+            let a = at_or(domain, 0, 0.0)
+            let b = at_or(domain, 1, 1.0)
+            let e0 = at_or(encode, 0, 0.0)
+            let e1 = at_or(encode, 1, n)
+            if e0 == e1 || size[0].to_u64() > RAMP { return }
+            for i in 0..size[0] { out.push(a + (i.to_f64() - e0) * (b - a) / (e1 - e0)) }
+        }
+        .Stitch { domain, funcs, bounds, encode, .. } => {
+            for d in domain { out.push(d) }
+            for b in bounds { out.push(b) }
+            for i in 0..funcs.len() {
+                let a = if i == 0 { at_or(domain, 0, 0.0) } else { at_or(bounds, i - 1, 0.0) }
+                let b = if i + 1 == funcs.len() { at_or(domain, 1, 1.0) } else { at_or(bounds, i, 1.0) }
+                let e0 = at_or(encode, 2 * i, 0.0)
+                let e1 = at_or(encode, 2 * i + 1, 1.0)
+                if e0 == e1 || a == b { continue }
+                let inner: Vec<f64> = []
+                knots(funcs[i], e0, e1, mut inner, depth + 1)
+                for k in inner { out.push(a + (k - e0) * (b - a) / (e1 - e0)) }
+            }
+        }
+        .Identity => ()
+    }
+}
+
+/// Colors for `n` values of the parameter: every red, every green, every blue.
+priv fn shade_many(func: Func, space: Space, ts: [f64], n: u64, mut ws: Work, mut out: Vec<f32>) needs { Jit } {
+    let mid: Vec<f32> = []
+    func.eval_points(ts, n, mut ws, mut mid)
+    let want = space.comps().to_u64() * n
+    while mid.len() < want { mid.push(0.0) }
+    space.rgb_many(mid, n, mut out)
+}
+
+pub fn Ramp.new(func: Func, space: Space, t0: f64, t1: f64) -> Ramp {
+    let r = Ramp { t0: t0, t1: t1, scale: if t1 != t0 { RAMP.to_f64() / (t1 - t0) } else { 0.0 }, rgb: [], rough: Vec.filled(RAMP, false), any: false }
+    let n = 4 * RAMP + 1
+    let ts: Vec<f64> = []
+    for i in 0..n { ts.push(t0 + (t1 - t0) * (i.to_f64() / (n - 1).to_f64())) }
+    let c: Vec<f32> = []
+    let ws = Work.new()
+    provide { Jit.Off } { shade_many(func, space, ts, n, mut ws, mut c) }
+    for i in 0..RAMP + 1 { for k in 0..3u64 { r.rgb.push(c[k * n + 4 * i]) } }
+    for i in 0..RAMP {
+        for k in 0..3u64 {
+            let a = c[k * n + 4 * i]
+            let b = c[k * n + 4 * i + 4]
+            for j in 1..4u64 { if (c[k * n + 4 * i + j] - (a + (b - a) * (j.to_f32() * 0.25))).abs() > RAMP_ERROR { r.rough[i] = true } }
+        }
+        if r.rough[i] { r.any = true }
+    }
+    let ks: Vec<f64> = []
+    knots(func, t0, t1, mut ks, 0)
+    for k in ks {
+        let p = (k - t0) * r.scale
+        if !(p >= 0.0 && p <= RAMP.to_f64()) { continue }
+        // Smooth on both sides of the cell means that the function only bends here, or not even that.
+        let i = std.num.min(p.to_u64(), RAMP - 1)
+        if r.jumps(func, space, k) {
+            r.rough[i] = true
+            // A knot on the line between two cells touches both.
+            if p == i.to_f64() && i > 0 { r.rough[i - 1] = true }
+            r.any = true
+        }
+    }
+    r
+}
+/// Does the color change by more than the accepted error in a small fraction of a cell around `k`?
+priv fn Ramp.jumps(r: Ramp, func: Func, space: Space, k: f64) -> bool {
+    let e = (r.t1 - r.t0) / RAMP.to_f64() / 64.0
+    let a = exact_color(func, space, k - e)
+    let b = exact_color(func, space, k)
+    let c = exact_color(func, space, k + e)
+    for i in 0..3u64 { if (a[i] - b[i]).abs() > RAMP_ERROR || (c[i] - b[i]).abs() > RAMP_ERROR { return true } }
+    false
+}
+priv fn exact_color(func: Func, space: Space, t: f64) -> [f32; 3] {
+    let y: Vec<f64> = []
+    func.eval([t], mut y)
+    space.rgb(y)
+}
+@inline pub fn Ramp.color(r: Ramp, func: Func, space: Space, t: f64) -> [f32; 3] {
+    let p = (t - r.t0) * r.scale
+    let q = if p > 0.0 { if p < RAMP.to_f64() { p } else { RAMP.to_f64() } } else { 0.0 }
+    let i = std.num.min(q.to_u64(), RAMP - 1)
+    if r.any && r.rough[i] { return exact_color(func, space, t) }
+    let f = (q - i.to_f64()).to_f32()
+    let v = r.rgb.view_of()[3 * i..3 * i + 6]
+    [v[0] + (v[3] - v[0]) * f, v[1] + (v[4] - v[1]) * f, v[2] + (v[5] - v[2]) * f]
+}

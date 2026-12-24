@@ -1,0 +1,130 @@
+/// /Predictor for whole buffers.
+namespace codec
+
+/// The shape of a row, checked: at most 2^40 bytes and never zero.
+@derive(Copy)
+priv struct Shape { row: u64, bpp: u64, colors: u64, bpc: u64 }
+
+/// `None` when the numbers make no sense. Missing or bad values fall back to the PDF defaults.
+priv fn shape_of(colors: i64, bpc: i64, columns: i64) -> Option<Shape> {
+    let c: u64 = if colors < 1 { 1 } else { colors.to_u64() }
+    let b: u64 = if bpc < 1 { 8 } else { bpc.to_u64() }
+    let w: u64 = if columns < 1 { 1 } else { columns.to_u64() }
+    if c > 4096 || !(b == 1 || b == 2 || b == 4 || b == 8 || b == 16) || w > (1u64 << 32) { return .None }
+    let bits = c * b
+    .Some(Shape { row: (bits * w + 7) / 8, bpp: (bits + 7) / 8, colors: c, bpc: b })
+}
+
+/// Undoes a TIFF (2) or PNG (10..15) predictor in place; a short last row is kept.
+/// `false` leaves the data alone: an unknown predictor or impossible numbers.
+pub fn unpredict(mut data: Vec<u8>, predictor: i64, colors: i64, bpc: i64, columns: i64) -> bool {
+    if predictor <= 1 { return true }
+    let Some(s) = shape_of(colors, bpc, columns) else { return false }
+    if predictor == 2 {
+        tiff_rows(mut data.slice_mut(0, data.len()), s)
+        return true
+    }
+    if predictor < 10 || predictor > 15 { return false }
+    png_all(mut data, s)
+    true
+}
+
+/// Rows undone at a time, so that dropping their filter bytes finds them still in the cache.
+priv const GROUP: u64 = 256u64 << 10
+
+@overflow(wrap)
+priv fn png_all(mut data: Vec<u8>, s: Shape) {
+    let stride = s.row + 1
+    let n = data.len()
+    let short = n % stride
+    let rows = n / stride
+    if short > 0 {
+        // Nothing in a row depends on what is to its right, so the missing end can be anything. A
+        // tiny file may claim a huge row: undo it as a row of its own length instead.
+        if rows == 0 {
+            let _ = std.slice.is_empty(data.view_of())
+            unfilter_rows(mut data.slice_mut(0, n), 0, 1, n - 1, s.bpp, false)
+            let _ = data.copy_within(0, 1, n - 1)
+            data.truncate(n - 1)
+            return
+        }
+        data.resize_u8((rows + 1) * stride, 0)
+        rows += 1
+    }
+    let step = GROUP / stride + 8
+    let done: u64 = 0
+    let packed: u64 = 0
+    while done < rows {
+        let k = if rows - done < step { rows - done } else { step }
+        let d = data.slice_mut(0, rows * stride)
+        unfilter_rows(mut d, done * stride, k, s.row, s.bpp, done > 0)
+        done += k
+        // The last row stays where the next group looks for it.
+        let upto = if done == rows { rows } else { done - 1 }
+        while packed < upto {
+            d.copy_within(packed * s.row, packed * stride + 1, s.row)
+            packed += 1
+        }
+    }
+    data.truncate(if short > 0 { (rows - 1) * s.row + short - 1 } else { rows * s.row })
+}
+
+/// Undoes TIFF horizontal differencing: every component adds the one a pixel to its left.
+@overflow(wrap)
+priv fn tiff_rows(mut d: [u8], s: Shape) {
+    let n = d.len()
+    let at: u64 = 0
+    while at < n {
+        let end = if n - at < s.row { n } else { at + s.row }
+        tiff_row(mut d[at..end], s)
+        at = end
+    }
+}
+
+@overflow(wrap)
+priv fn tiff_row(mut d: [u8], s: Shape) {
+    let n = d.len()
+    if s.bpc == 8 {
+        row_sub(mut d, s.colors)
+    } else if s.bpc == 16 {
+        let gap = s.colors * 2
+        let i = gap
+        while i + 1 < n && i >= gap {
+            let v = (d[i].to_u32() << 8) + d[i + 1].to_u32() + (d[i - gap].to_u32() << 8) + d[i - gap + 1].to_u32()
+            d[i] = (v >> 8).to_u8()
+            d[i + 1] = v.to_u8()
+            i += 2
+        }
+    } else if s.bpc == 1 && s.colors == 1 {
+        // A running XOR.
+        let carry: u8 = 0
+        for i in 0..n {
+            let v = d[i]
+            v = v ^ (v >> 1)
+            v = v ^ (v >> 2)
+            v = v ^ (v >> 4) ^ carry
+            carry = 0 - (v & 1)
+            d[i] = v
+        }
+    } else {
+        tiff_packed(mut d, s)
+    }
+}
+
+/// Components smaller than a byte. The last `colors` values are read back from the row itself.
+@overflow(wrap)
+priv fn tiff_packed(mut d: [u8], s: Shape) {
+    let mask = (1u32 << s.bpc.to_u32()) - 1
+    let count = d.len() * 8 / s.bpc
+    let k = s.colors
+    while k < count {
+        let bit = k * s.bpc
+        let from = (k - s.colors) * s.bpc
+        let sh = (8 - s.bpc - (bit & 7)).to_u32()
+        let left = d[from >> 3].to_u32() >> (8 - s.bpc - (from & 7)).to_u32()
+        let v = d[bit >> 3].to_u32()
+        let sum = ((v >> sh) + left) & mask
+        d[bit >> 3] = ((v & ~(mask << sh)) | (sum << sh)).to_u8()
+        k += 1
+    }
+}

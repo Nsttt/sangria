@@ -1,0 +1,110 @@
+/// Proves that a small path, a letter for instance, never overlaps itself: then its plain signed area is its
+/// coverage and no pixel needs a closer look.
+namespace rast
+
+/// Bigger paths are left alone: their pixels are checked one by one anyway.
+const SIMPLE_MAX: u64 = 192
+const SIMPLE_KEYS: u64 = 48
+
+/// Edges `from..to` share a key; `x0`... are their bounds.
+@derive(Copy) struct Group { from: u64, to: u64, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// True when no two edges touch, other than neighbours at their common end, and every contour separates
+/// winding number 0 from +1 (or 0 from -1, but the same all over). Doubt means false. `starts` holds the first
+/// edge of every contour.
+@overflow(wrap)
+fn is_simple(l: [f32], keys: [u32], starts: [u32]) -> bool {
+    let n = l.len / 4
+    if n > SIMPLE_MAX || keys.len != n || starts.len == 0 { return false }
+    let none = Group { from: 0, to: 0, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let gs: [Group; 48] = [none; 48]
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if count == SIMPLE_KEYS { return false }
+        let g = Group { from: i, to: i, x0: l[i * 4], y0: l[i * 4 + 1], x1: l[i * 4], y1: l[i * 4 + 1] }
+        let key = keys[i]
+        while i < n && keys[i] == key {
+            let x = l[i * 4 + 2]
+            let y = l[i * 4 + 3]
+            if x < g.x0 { g.x0 = x }
+            if x > g.x1 { g.x1 = x }
+            if y < g.y0 { g.y0 = y }
+            if y > g.y1 { g.y1 = y }
+            i += 1
+        }
+        g.to = i
+        gs[count] = g
+        count += 1
+    }
+    for a in 0..count {
+        for b in a + 1..count {
+            if !apart(l, gs[a], gs[b]) { return false }
+        }
+    }
+    // Nothing crosses, so one point tells what is around each contour.
+    let way: i32 = 0
+    for c in 0..starts.len {
+        let from = starts[c].to_u64()
+        let to = if c + 1 < starts.len { starts[c + 1].to_u64() } else { n }
+        if from >= to || to > n { return false }
+        let area: f32 = 0.0
+        let (ox, oy) = (l[from * 4], l[from * 4 + 1])
+        for k in from..to { area += (l[k * 4] - ox) * (l[k * 4 + 3] - oy) - (l[k * 4 + 2] - ox) * (l[k * 4 + 1] - oy) }
+        if area == 0.0 { return false }
+        let turn: i32 = if area > 0.0 { 1 } else { -1 }
+        let around: i32 = 0
+        for k in 0..n {
+            if k >= from && k < to { continue }
+            let y0 = l[k * 4 + 1]
+            let y1 = l[k * 4 + 3]
+            if (y0 <= oy) == (y1 <= oy) { continue }
+            if l[k * 4] + (oy - y0) / (y1 - y0) * (l[k * 4 + 2] - l[k * 4]) < ox { around += if y1 > y0 { 1 } else { -1 } }
+        }
+        // Down edges add 1 to their right, so a contour of positive area (clockwise on the page) holds -1.
+        for w in [around, around - turn] {
+            if w == 0 { continue }
+            if way == 0 { way = w }
+            if w != way || w > 1 || w < -1 { return false }
+        }
+    }
+    true
+}
+
+/// Do the edges of two groups stay clear of each other?
+@overflow(wrap)
+priv fn apart(l: [f32], a: Group, b: Group) -> bool {
+    if a.x1 < b.x0 || b.x1 < a.x0 || a.y1 < b.y0 || b.y1 < a.y0 { return true }
+    for i in a.from..a.to {
+        let v = std.simd.f32x4.load_slice(l, i * 4)
+        let (px, py, qx, qy) = (v.lane(0), v.lane(1), v.lane(2), v.lane(3))
+        let (x0, x1) = if px < qx { (px, qx) } else { (qx, px) }
+        let (y0, y1) = if py < qy { (py, qy) } else { (qy, py) }
+        if x1 < b.x0 || x0 > b.x1 || y1 < b.y0 || y0 > b.y1 { continue }
+        for k in b.from..b.to {
+            let u = std.simd.f32x4.load_slice(l, k * 4)
+            let (rx, ry, sx, sy) = (u.lane(0), u.lane(1), u.lane(2), u.lane(3))
+            if (rx < x0 && sx < x0) || (rx > x1 && sx > x1) || (ry < y0 && sy < y0) || (ry > y1 && sy > y1) { continue }
+            if !clear_of(px, py, qx, qy, rx, ry, sx, sy) { return false }
+        }
+    }
+    true
+}
+
+/// Two edges whose boxes meet: neighbours that do not fold back, or edges strictly apart.
+priv fn clear_of(px: f32, py: f32, qx: f32, qy: f32, rx: f32, ry: f32, sx: f32, sy: f32) -> bool {
+    let (dx, dy) = (qx - px, qy - py)
+    let (ex, ey) = (sx - rx, sy - ry)
+    let after = qx == rx && qy == ry
+    let before = sx == px && sy == py
+    if after && before { return false }
+    // Rounding of the products below, for coordinates that are exact.
+    let slack = 1.0e-4 * (std.f32.abs(dx) + std.f32.abs(dy) + std.f32.abs(ex) + std.f32.abs(ey))
+    if after || before { return dx * ex + dy * ey > 0.0 || std.f32.abs(dx * ey - dy * ex) > slack * 0.01 }
+    let a = dx * (ry - py) - dy * (rx - px)
+    let b = dx * (sy - py) - dy * (sx - px)
+    if (a > slack && b > slack) || (a < -slack && b < -slack) { return true }
+    let c = ex * (py - ry) - ey * (px - rx)
+    let d = ex * (qy - ry) - ey * (qx - rx)
+    (c > slack && d > slack) || (c < -slack && d < -slack)
+}

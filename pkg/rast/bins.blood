@@ -1,0 +1,86 @@
+/// Sorts the edges of big paths by height, so that a band only visits the ones near it.
+namespace rast
+
+/// Paths with fewer edges are cheaper to scan whole.
+const BIN_MIN: u64 = 192
+/// Rows are solved in groups of 16, aligned to the device grid so that banding cannot change a pixel.
+const TILE: i32 = 16
+
+/// Puts every edge in the smallest bin that holds it: bins are 16, 64, 256... rows tall, so an edge is
+/// stored once and a band visits the few bins that meet it. The order inside a bin is the path's.
+@overflow(wrap)
+fn Edges.sort_bins(mut e: Edges) {
+    let n = e.lines.len() / 4
+    if n == 0 || n > 0x3fff_ffff || e.keys.len() != n { return }
+    let y0 = e.box.y0 >> 4
+    let tiles = ((e.box.y1 - 1) >> 4) - y0 + 1
+    if tiles <= 0 { return }
+    // First bin of each level.
+    let level: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let count: u32 = 0
+    let levels: u64 = 0
+    let w = tiles.to_u32()
+    while levels < 16 {
+        level[levels] = count
+        count += w
+        levels += 1
+        if w == 1 { break }
+        w = (w + 3) >> 2
+    }
+    let bins = Vec.filled(count.to_u64(), Bin { y0: 0, y1: 0, from: 0, to: 0 })
+    let home = Vec.filled(n, 0u32)
+    {
+        let l: [f32] = e.lines
+        let hs = home.slice_mut(0, n)
+        let bs = bins.slice_mut(0, count.to_u64())
+        let last = tiles - 1
+        for i in 0..n {
+            let a = l[i * 4 + 1]
+            let b = l[i * 4 + 3]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let t0 = clamp_i32((std.f32.floor(lo).to_i32() >> 4) - y0, 0, last).to_u32()
+            let t1 = clamp_i32((std.f32.floor(hi).to_i32() >> 4) - y0, 0, last).to_u32()
+            let diff = t0 ^ t1
+            // Levels to climb until both ends share a bin.
+            let up = if diff == 0 { 0u32 } else { (33 - diff.leading_zeros()) >> 1 }
+            let k = level[up.to_u64() & 15] + (t0 >> (up * 2))
+            hs[i] = k
+            bs[k.to_u64()].to += 1
+        }
+        let at: u32 = 0
+        let lv: u64 = 0
+        for k in 0..bs.len {
+            while lv + 1 < levels && k.to_u32() >= level[lv + 1] { lv += 1 }
+            let sh = (4 + lv * 2).to_i32()
+            let j = (k.to_u32() - level[lv]).to_i32()
+            let c = bs[k].to
+            let top = y0 << 4
+            bs[k] = Bin { y0: top + (j << sh), y1: top + ((j + 1) << sh), from: at, to: at }
+            at += c
+        }
+    }
+    let lines = Vec.filled(n * 4, 0.0f32)
+    let keys = Vec.filled(n, 0u32)
+    {
+        let l: [f32] = e.lines
+        let ks: [u32] = e.keys
+        let hs: [u32] = home
+        let dl = lines.slice_mut(0, n * 4)
+        let dk = keys.slice_mut(0, n)
+        let bs = bins.slice_mut(0, count.to_u64())
+        for i in 0..n {
+            let k = hs[i].to_u64()
+            let at = bs[k].to.to_u64()
+            bs[k].to += 1
+            std.simd.f32x4.load_slice(l, i * 4).store_slice(mut dl, at * 4)
+            dk[at] = ks[i]
+        }
+    }
+    bins.retain { b => b.to > b.from }
+    e.lines = lines
+    e.keys = keys
+    e.bins = bins
+}
+
+@inline fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }

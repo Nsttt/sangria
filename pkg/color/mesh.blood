@@ -1,0 +1,293 @@
+/// Reading of shadings of types 4 to 7 (ISO 32000-2, 8.7.4.5.5 to 8.7.4.5.8).
+namespace color
+
+/// Triangles of shading types 4 to 7. Free triangles (`cols` = 0) have three vertices each. Otherwise the vertices form a
+/// lattice of rows of `cols`, and each cell is two triangles; with `gap` > 0 every `gap` rows make a lattice of their own (one
+/// per patch). `xy` has the position and `c` the `comps` color values of each vertex. Later triangles paint over earlier ones.
+pub struct Mesh {
+    pub xy: Vec<f32>, pub c: Vec<f32>, pub comps: u32, pub cols: u32, pub box: geo.Rect
+    pub gap: u32 = 0
+    /// Big lattices with 16-bit coordinates and 8-bit colors stay as they are in the file: `stride` bytes per vertex, and
+    /// `decode` as in the file. `xy` and `c` are empty then.
+    priv raw: Vec<u8> = [], priv stride: u32 = 0, priv decode: Vec<f64> = []
+}
+@derive(Copy)
+pub struct MeshInfo { pub kind: u32, pub bits_coord: u32, pub bits_comp: u32, pub bits_flag: u32, pub cols: u32, pub comps: u32 }
+
+/// Lattices with at least this many vertices are left undecoded when their format allows it.
+const RAW_VERTICES: u64 = 4096
+/// Patches are cut into at most this many cells per side, and all of them together into at most MAX_CELLS.
+const MAX_CUTS: u64 = 64
+const MAX_CELLS: u64 = 4_000_000
+
+/// Big-endian bit fields. Past the end everything is 0 and `ended` is set.
+priv struct Bits { at: u64, ended: bool }
+priv fn read_bits(d: [u8], mut b: Bits, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let end = b.at + n.to_u64()
+    if end > d.len() * 8 {
+        b.ended = true
+        return 0
+    }
+    let v: u64 = 0
+    let i = b.at / 8
+    let last = (end - 1) / 8
+    while i <= last {
+        v = (v << 8) | d[i].to_u64()
+        i += 1
+    }
+    let r = (v >> ((last + 1) * 8 - end)) & ((1u64 << n) - 1)
+    b.at = end
+    r.to_u32()
+}
+@inline priv fn align(mut b: Bits) { b.at = (b.at + 7) / 8 * 8 }
+
+/// Turns fields into coordinates and colors.
+priv struct Scale { lo: Vec<f64>, step: Vec<f64> }
+priv fn Scale.of(i: MeshInfo, decode: [f64]) -> Scale {
+    let s = Scale { lo: [], step: [] }
+    for k in 0..2 + i.comps.to_u64() {
+        let bits = if k < 2 { i.bits_coord } else { i.bits_comp }
+        let a = at_or(decode, 2 * k, 0.0)
+        let b = at_or(decode, 2 * k + 1, 1.0)
+        s.lo.push(a)
+        s.step.push((b - a) / ((1u64 << bits) - 1).to_f64())
+    }
+    s
+}
+@inline priv fn Scale.value(s: Scale, k: u64, v: u32) -> f32 { (s.lo[k] + v.to_f64() * s.step[k]).to_f32() }
+
+priv fn empty_mesh(comps: u32) -> Mesh { Mesh { xy: [], c: [], comps: comps, cols: 0, box: geo.Rect {} } }
+priv fn good_info(i: MeshInfo) -> bool {
+    let coord = i.bits_coord == 1 || i.bits_coord == 2 || i.bits_coord == 4 || i.bits_coord == 8 || i.bits_coord == 12 || i.bits_coord == 16 || i.bits_coord == 24 || i.bits_coord == 32
+    let comp = i.bits_comp == 1 || i.bits_comp == 2 || i.bits_comp == 4 || i.bits_comp == 8 || i.bits_comp == 12 || i.bits_comp == 16
+    coord && comp && i.comps >= 1 && i.comps <= MAX_COMPS && i.kind >= 4 && i.kind <= 7 && (i.kind == 5 || i.bits_flag <= 32)
+}
+priv fn can_stay_raw(i: MeshInfo, bytes: u64) -> bool { i.kind == 5 && i.bits_coord == 16 && i.bits_comp == 8 && i.cols >= 2 && bytes / (4 + i.comps.to_u64()) >= RAW_VERTICES }
+
+/// Reads a type 4, 5, 6 or 7 stream; patches are subdivided to `tol` in shading units. Keeps what decoded before any damage.
+pub fn Mesh.parse(data: [u8], i: MeshInfo, decode: [f64], tol: f64) -> Mesh {
+    if !good_info(i) { return empty_mesh(i.comps) }
+    if can_stay_raw(i, data.len()) { return Mesh.parse_owned(data.to_vec(), i, decode, tol) }
+    match i.kind {
+        4 => free_triangles(data, i, decode)
+        5 => lattice(data, i, decode)
+        _ => patches(data, i, decode, tol)
+    }
+}
+/// The same from data that is no longer needed, which saves a copy of big lattices.
+pub fn Mesh.parse_owned(move data: Vec<u8>, i: MeshInfo, decode: [f64], tol: f64) -> Mesh {
+    if !good_info(i) || !can_stay_raw(i, data.len()) { return Mesh.parse(data, i, decode, tol) }
+    let x0 = at_or(decode, 0, 0.0)
+    let x1 = at_or(decode, 1, 1.0)
+    let y0 = at_or(decode, 2, 0.0)
+    let y1 = at_or(decode, 3, 1.0)
+    let box = geo.Rect { x0: std.f64.min(x0, x1), y0: std.f64.min(y0, y1), x1: std.f64.max(x0, x1), y1: std.f64.max(y0, y1) }
+    Mesh { xy: [], c: [], comps: i.comps, cols: i.cols, box: box, raw: move data, stride: 4 + i.comps, decode: decode.to_vec() }
+}
+
+pub fn Mesh.vertices(m: Mesh) -> u64 { if m.stride > 0 { m.raw.len() / m.stride.to_u64() } else { m.xy.len() / 2 } }
+/// Rows of a lattice that are whole.
+pub fn Mesh.rows(m: Mesh) -> u64 { if m.cols == 0 { 0 } else { m.vertices() / m.cols.to_u64() } }
+pub fn Mesh.triangles(m: Mesh) -> u64 {
+    if m.cols == 0 { return m.xy.len() / 6 }
+    let rows = m.rows()
+    if rows < 2 || m.cols < 2 { return 0 }
+    let bands = if m.gap > 0 { rows - rows / m.gap.to_u64() } else { rows - 1 }
+    2 * bands * (m.cols.to_u64() - 1)
+}
+
+priv fn bounds(xy: [f32]) -> geo.Rect {
+    if xy.len() < 2 { return geo.Rect {} }
+    let r = geo.Rect { x0: xy[0].to_f64(), y0: xy[1].to_f64(), x1: xy[0].to_f64(), y1: xy[1].to_f64() }
+    for i in 0..xy.len() / 2 {
+        let x = xy[2 * i].to_f64()
+        let y = xy[2 * i + 1].to_f64()
+        r.x0 = std.f64.min(r.x0, x)
+        r.x1 = std.f64.max(r.x1, x)
+        r.y0 = std.f64.min(r.y0, y)
+        r.y1 = std.f64.max(r.y1, y)
+    }
+    r
+}
+
+/// One vertex: position and then colors, into `v`.
+priv fn read_vertex(d: [u8], mut b: Bits, i: MeshInfo, s: Scale, mut v: Vec<f32>) {
+    v.clear()
+    for k in 0..2u64 { v.push(s.value(k, read_bits(d, mut b, i.bits_coord))) }
+    for k in 0..i.comps.to_u64() { v.push(s.value(2 + k, read_bits(d, mut b, i.bits_comp))) }
+    align(mut b)
+}
+priv fn add_vertex(mut m: Mesh, v: [f32]) {
+    m.xy.push(v[0])
+    m.xy.push(v[1])
+    for k in 2..v.len() { m.c.push(v[k]) }
+}
+
+priv fn free_triangles(d: [u8], i: MeshInfo, decode: [f64]) -> Mesh {
+    let m = empty_mesh(i.comps)
+    let s = Scale.of(i, decode)
+    let b = Bits { at: 0, ended: false }
+    // The last triangle.
+    let t: [Vec<f32>; 3] = [[], [], []]
+    let have = false
+    loop {
+        let flag = read_bits(d, mut b, i.bits_flag) & 3
+        let v: Vec<f32> = []
+        read_vertex(d, mut b, i, s, mut v)
+        if b.ended { break }
+        if flag == 0 || !have {
+            let w: Vec<f32> = []
+            let u: Vec<f32> = []
+            let _ = read_bits(d, mut b, i.bits_flag)
+            read_vertex(d, mut b, i, s, mut w)
+            let _ = read_bits(d, mut b, i.bits_flag)
+            read_vertex(d, mut b, i, s, mut u)
+            if b.ended { break }
+            t[0] = move v
+            t[1] = move w
+            t[2] = move u
+            have = true
+        } else {
+            // 1 keeps the side bc, 2 (and the undefined 3) the side ac.
+            if flag == 1 { t[0] = t[1].clone() }
+            t[1] = t[2].clone()
+            t[2] = move v
+        }
+        for k in 0..3u64 { add_vertex(mut m, t[k]) }
+    }
+    m.box = bounds(m.xy)
+    m
+}
+
+priv fn lattice(d: [u8], i: MeshInfo, decode: [f64]) -> Mesh {
+    let m = empty_mesh(i.comps)
+    if i.cols < 2 { return m }
+    let s = Scale.of(i, decode)
+    let b = Bits { at: 0, ended: false }
+    let v: Vec<f32> = []
+    loop {
+        read_vertex(d, mut b, i, s, mut v)
+        if b.ended { break }
+        add_vertex(mut m, v)
+    }
+    m.cols = i.cols
+    let whole = m.rows() * i.cols.to_u64()
+    m.xy.truncate(whole * 2)
+    m.c.truncate(whole * i.comps.to_u64())
+    m.box = bounds(m.xy)
+    m
+}
+
+/// A patch: control points p[column][row] as 4 column + row (u goes along columns, v along rows) and the colors of the
+/// corners (0, 0), (0, 1), (1, 1) and (1, 0).
+priv struct Patch { x: [f64; 16], y: [f64; 16], c: Vec<f32> }
+/// Where each point of the stream goes: around the edge from (0, 0), and then the inside.
+const PATCH_ORDER: [u8; 16] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9]
+
+/// The inner points that make a tensor patch out of a Coons patch.
+priv fn coons_inside(mut p: [f64; 16]) {
+    p[5] = (-4.0 * p[0] + 6.0 * (p[1] + p[4]) - 2.0 * (p[3] + p[12]) + 3.0 * (p[13] + p[7]) - p[15]) / 9.0
+    p[6] = (-4.0 * p[3] + 6.0 * (p[2] + p[7]) - 2.0 * (p[0] + p[15]) + 3.0 * (p[14] + p[4]) - p[12]) / 9.0
+    p[9] = (-4.0 * p[12] + 6.0 * (p[13] + p[8]) - 2.0 * (p[15] + p[0]) + 3.0 * (p[1] + p[11]) - p[3]) / 9.0
+    p[10] = (-4.0 * p[15] + 6.0 * (p[14] + p[11]) - 2.0 * (p[12] + p[3]) + 3.0 * (p[2] + p[8]) - p[0]) / 9.0
+}
+priv fn bend(p: [f64; 16]) -> f64 {
+    let most = 0.0
+    for a in 0..4u64 {
+        for k in 0..2u64 {
+            most = std.f64.max(most, std.f64.abs(p[4 * a + k] - 2.0 * p[4 * a + k + 1] + p[4 * a + k + 2]))
+            most = std.f64.max(most, std.f64.abs(p[4 * k + a] - 2.0 * p[4 * k + 4 + a] + p[4 * k + 8 + a]))
+        }
+    }
+    most
+}
+
+priv fn patches(d: [u8], i: MeshInfo, decode: [f64], tol: f64) -> Mesh {
+    let s = Scale.of(i, decode)
+    let b = Bits { at: 0, ended: false }
+    let n = i.comps.to_u64()
+    let list: Vec<Patch> = []
+    let points: u64 = if i.kind == 6 { 12 } else { 16 }
+    let curve = 0.0
+    let twist = 0.0
+    while list.len() < MAX_CELLS {
+        let flag = read_bits(d, mut b, i.bits_flag) & 3
+        if list.is_empty() { flag = 0 }
+        let p = Patch { x: [0.0; 16], y: [0.0; 16], c: Vec.filled(4 * n, 0.0) }
+        let from: u64 = 0
+        let corner: u64 = 0
+        if flag != 0 {
+            // The side of the last patch that starts where its corner `flag` is.
+            let o = list[list.len() - 1]
+            for k in 0..4u64 {
+                let q = PATCH_ORDER[(3 * flag.to_u64() + k) % 12].to_u64()
+                p.x[k] = o.x[q]
+                p.y[k] = o.y[q]
+            }
+            for k in 0..n {
+                p.c[k] = o.c[flag.to_u64() * n + k]
+                p.c[n + k] = o.c[(flag.to_u64() + 1) % 4 * n + k]
+            }
+            from = 4
+            corner = 2
+        }
+        for k in from..points {
+            let q = PATCH_ORDER[k].to_u64()
+            p.x[q] = s.value(0, read_bits(d, mut b, i.bits_coord)).to_f64()
+            p.y[q] = s.value(1, read_bits(d, mut b, i.bits_coord)).to_f64()
+        }
+        for h in corner..4 { for k in 0..n { p.c[h * n + k] = s.value(2 + k, read_bits(d, mut b, i.bits_comp)) } }
+        align(mut b)
+        if b.ended { break }
+        if i.kind == 6 {
+            coons_inside(mut p.x)
+            coons_inside(mut p.y)
+        }
+        curve = std.f64.max(curve, std.f64.max(bend(p.x), bend(p.y)))
+        for k in 0..n {
+            let span = std.f64.abs(s.step[2 + k]) * ((1u64 << i.bits_comp) - 1).to_f64()
+            if span > 0.0 { twist = std.f64.max(twist, std.f64.abs((p.c[k] - p.c[n + k] + p.c[2 * n + k] - p.c[3 * n + k]).to_f64()) / span) }
+        }
+        list.push(move p)
+    }
+    let m = empty_mesh(i.comps)
+    if list.is_empty() { return m }
+    // The same cuts for every patch, so that neighbours meet at the same points.
+    let want = std.f64.sqrt(0.75 * curve / (if tol > 0.0 { tol } else { 1.0e-3 }))
+    let cuts = std.f64.ceil(std.f64.max(want, std.f64.sqrt(64.0 * twist))).to_u64()
+    cuts = std.num.clamp(cuts, 1, MAX_CUTS)
+    while cuts > 1 && cuts * cuts * list.len() > MAX_CELLS { cuts -= 1 }
+    // Bernstein weights, exactly symmetric.
+    let w: Vec<[f64; 4]> = []
+    for k in 0..cuts + 1 {
+        let t = k.to_f64() / cuts.to_f64()
+        let r = (cuts - k).to_f64() / cuts.to_f64()
+        w.push([r * r * r, 3.0 * t * (r * r), 3.0 * r * (t * t), t * t * t])
+    }
+    m.cols = (cuts + 1).to_u32()
+    m.gap = m.cols
+    m.xy.reserve(list.len() * (cuts + 1) * (cuts + 1) * 2)
+    m.c.reserve(list.len() * (cuts + 1) * (cuts + 1) * n)
+    for p in list {
+        for v in 0..cuts + 1 {
+            for u in 0..cuts + 1 {
+                m.xy.push(tensor(p.x, w[u], w[v]).to_f32())
+                m.xy.push(tensor(p.y, w[u], w[v]).to_f32())
+                let a = (u.to_f64() / cuts.to_f64()).to_f32()
+                let e = (v.to_f64() / cuts.to_f64()).to_f32()
+                for k in 0..n {
+                    let low = p.c[k] + (p.c[3 * n + k] - p.c[k]) * a
+                    let top = p.c[n + k] + (p.c[2 * n + k] - p.c[n + k]) * a
+                    m.c.push(low + (top - low) * e)
+                }
+            }
+        }
+    }
+    m.box = bounds(m.xy)
+    m
+}
+@inline priv fn four(a: f64, b: f64, c: f64, d: f64, w: [f64; 4]) -> f64 { (a * w[0] + d * w[3]) + (b * w[1] + c * w[2]) }
+@inline priv fn tensor(p: [f64; 16], u: [f64; 4], v: [f64; 4]) -> f64 {
+    four(four(p[0], p[1], p[2], p[3], v), four(p[4], p[5], p[6], p[7], v), four(p[8], p[9], p[10], p[11], v), four(p[12], p[13], p[14], p[15], v), u)
+}

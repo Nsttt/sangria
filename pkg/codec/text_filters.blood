@@ -1,0 +1,174 @@
+/// The small filters: ASCII85, ASCIIHex and RunLength.
+namespace codec
+
+priv const SPACE: u8 = 254
+priv const BAD: u8 = 255
+
+priv fn build_hex() -> [u8; 256] {
+    let t = [BAD; 256]
+    for i in 0..10u64 { t[48 + i] = i.to_u8() }
+    for i in 0..6u64 {
+        t[65 + i] = (10 + i).to_u8()
+        t[97 + i] = (10 + i).to_u8()
+    }
+    for c in [0u64, 9, 10, 12, 13, 32] { t[c] = SPACE }
+    t
+}
+priv const HEX: [u8; 256] = build_hex()
+
+/// ASCIIHexDecode. White space is skipped, `>` ends the data and an odd last digit counts as if a 0 followed. Anything
+/// else is skipped too, but the result is `false`, as it is without a `>`.
+@overflow(wrap)
+pub fn ascii_hex(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool {
+    let limit = cap_of(max_out)
+    let made: u64 = 0
+    let clean = true
+    let half: u8 = BAD
+    let i: u64 = 0
+    let n = input.len()
+    let room = n / 2 + 1
+    out.reserve_u8(if room < limit { room } else { limit })
+    while i < n {
+        if half == BAD {
+            while i + 1 < n && made < limit {
+                let h = HEX[input[i].to_u64()]
+                let l = HEX[input[i + 1].to_u64()]
+                if (h | l) > 15 { break }
+                out.push((h << 4) | l)
+                made += 1
+                i += 2
+            }
+            if i >= n { break }
+        }
+        let c = input[i]
+        i += 1
+        if c == '>' {
+            if half != BAD {
+                if made == limit { return false }
+                out.push(half << 4)
+            }
+            return clean
+        }
+        let v = HEX[c.to_u64()]
+        if v == SPACE { continue }
+        if v == BAD {
+            clean = false
+            continue
+        }
+        if half == BAD {
+            half = v
+        } else {
+            if made == limit { return false }
+            out.push((half << 4) | v)
+            made += 1
+            half = BAD
+        }
+    }
+    if half != BAD && made < limit { out.push(half << 4) }
+    false
+}
+
+/// ASCII85Decode. White space and a leading `<~` are skipped and `~` ends the data. Other characters are skipped, but
+/// the result is `false`, as it is without a `~`, after a lone last digit, or for a group above 2^32.
+@overflow(wrap)
+pub fn ascii85(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool {
+    let limit = cap_of(max_out)
+    let base = out.len()
+    let clean = true
+    let ended = false
+    let group: u64 = 0
+    let count: u64 = 0
+    let n = input.len()
+    let i: u64 = 0
+    while i < n && HEX[input[i].to_u64()] == SPACE { i += 1 }
+    if i + 1 < n && input[i] == '<' && input[i + 1] == '~' { i += 2 }
+    let room = n / 5 * 4 + 4
+    out.reserve_u8(if room < limit { room } else { limit })
+    while i < n && out.len() - base < limit {
+        if count == 0 {
+            while n >= 8 && i <= n - 8 {
+                // Five digits at once: subtracting '!' leaves 0..=84 in every byte.
+                let w = std.bytes.load_u64_le(input, i) & 0xff_ffff_ffff
+                let low = (w | 0x80_8080_8080) - 0x21_2121_2121
+                let high = (w & 0x7f_7f7f_7f7f) + 0x0a_0a0a_0a0a
+                if ((low & ~high & ~w) & 0x80_8080_8080) != 0x80_8080_8080 { break }
+                let d = low & 0x7f_7f7f_7f7f
+                let v = ((((d & 255) * 85 + ((d >> 8) & 255)) * 85 + ((d >> 16) & 255)) * 85 + ((d >> 24) & 255)) * 85 + (d >> 32)
+                if v > 0xffff_ffff { clean = false }
+                push_be(mut out, v.to_u32(), 4)
+                i += 5
+            }
+            if i >= n { break }
+        }
+        let c = input[i]
+        i += 1
+        if c == '~' {
+            ended = true
+            break
+        }
+        if c == 'z' && count == 0 {
+            push_be(mut out, 0, 4)
+            continue
+        }
+        if c < '!' || c > 'u' {
+            if HEX[c.to_u64()] != SPACE { clean = false }
+            continue
+        }
+        group = group * 85 + (c - '!').to_u64()
+        count += 1
+        if count == 5 {
+            if group > 0xffff_ffff { clean = false }
+            push_be(mut out, group.to_u32(), 4)
+            group = 0
+            count = 0
+        }
+    }
+    if count == 1 { clean = false }
+    if count > 1 {
+        // A short group is padded with the highest digit, and only the bytes it fixes are kept.
+        for _ in count..5 { group = group * 85 + 84 }
+        push_be(mut out, group.to_u32(), count - 1)
+    }
+    if out.len() - base > limit {
+        out.truncate(base + limit)
+        return false
+    }
+    clean && ended
+}
+
+@inline
+@overflow(wrap)
+priv fn push_be(mut out: Vec<u8>, v: u32, bytes: u64) {
+    for k in 0..bytes { out.push((v >> (24 - k.to_u32() * 8)).to_u8()) }
+}
+
+/// RunLengthDecode: 0..=127 copies that many bytes plus one, 129..=255 repeats the next byte 257 minus that many times, 128
+/// ends the data.
+@overflow(wrap)
+pub fn run_length(input: [u8], max_out: u64, mut out: Vec<u8>) -> bool {
+    let left = cap_of(max_out)
+    let i: u64 = 0
+    let n = input.len()
+    while i < n {
+        let c = input[i].to_u64()
+        i += 1
+        if c == 128 { return true }
+        let want = if c < 128 { c + 1 } else { 257 - c }
+        let run = if want < left { want } else { left }
+        if c < 128 {
+            let have = if run < n - i { run } else { n - i }
+            out.push_bytes(input[i..i + have])
+            i += want
+            left -= have
+            if have < want { return false }
+        } else {
+            if i >= n { return false }
+            let len = out.len()
+            out.resize_u8(len + run, input[i])
+            i += 1
+            left -= run
+            if run < want { return false }
+        }
+    }
+    false
+}

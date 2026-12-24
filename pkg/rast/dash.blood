@@ -1,0 +1,218 @@
+/// Dash patterns: cutting lines into dashes, and patterns too fine to be cut.
+namespace rast
+
+/// A pattern of dashes and gaps, in user space units.
+struct Dash {
+    on: bool = false
+    // Even places are dashes, odd ones gaps.
+    parts: Vec<f64> = []
+    period: f64 = 0.0
+    // Where the pattern starts: its part and how much of it is left.
+    first: u64 = 0
+    left: f64 = 0.0
+}
+
+/// Patterns with a period under this many pixels are never cut.
+const FINE: f64 = 0.0078125
+/// Those under this many are not when there would be too many dashes.
+const FINE_MANY: f64 = 0.125
+const MANY_DASHES: f64 = 1.0e6
+/// Dashes cut before giving up and drawing the rest solid, a guard against hostile files.
+const MAX_DASHES: u64 = 8_000_000
+
+/// Reads a dash array. Arrays that ISO 32000 does not allow (negative numbers, all zeros) mean a solid line.
+fn Dash.new(s: Stroke, pen: Pen, m: geo.Mat) -> Dash {
+    let d = Dash {}
+    let n = s.dash.len()
+    if n == 0 || n > 65536 || !pen.exact { return d }
+    let sum: f64 = 0.0
+    for v in s.dash {
+        if !(v >= 0.0) || !std.f64.is_finite(v) { return d }
+        sum += v
+    }
+    if !(sum > 0.0) || !std.f64.is_finite(sum * 2.0) { return d }
+    for v in s.dash { d.parts.push(v) }
+    if n % 2 == 1 {
+        // An odd array swaps dashes and gaps every time round.
+        for v in s.dash { d.parts.push(v) }
+        sum *= 2.0
+    }
+    d.period = sum
+    let phase = if std.f64.is_finite(s.phase) { s.phase } else { 0.0 }
+    phase = phase - std.f64.floor(phase / sum) * sum
+    if !(phase >= 0.0 && phase < sum) { phase = 0.0 }
+    let i: u64 = 0
+    while i + 1 < d.parts.len() && phase >= d.parts[i] {
+        phase -= d.parts[i]
+        i += 1
+    }
+    d.first = i
+    d.left = std.f64.max(d.parts[i] - phase, 0.0)
+    d.on = true
+    d
+}
+
+/// The share of the solid stroke that the pattern covers and the largest error of saying so, or (1, 0) when
+/// the dashes have to be cut.
+///
+/// A line inside a pixel sees whole periods, which have exactly that share, and a piece of one at each end.
+/// A piece of length x is off by at most r (1 - r) times the period, so both are off by half a period at most.
+fn Dash.blur(d: Dash, p: geo.Path, m: geo.Mat, pen: Pen, s: Stroke, view: Sink) -> (f64, f64) {
+    // The longest a user space unit can be on the page.
+    let q = ((m.a + m.d) * (m.a + m.d) + (m.b - m.c) * (m.b - m.c)).sqrt() * 0.5
+    let r = ((m.a - m.d) * (m.a - m.d) + (m.b + m.c) * (m.b + m.c)).sqrt() * 0.5
+    let px = d.period * (q + r)
+    if px > FINE_MANY { return (1.0, 0.0) }
+    if px > FINE && visible_length(p, m, view, pen.reach + 2.0) / px * (d.parts.len() / 2).to_f64() <= MANY_DASHES { return (1.0, 0.0) }
+    let half = std.f64.abs(s.width) * 0.5
+    let ink: f64 = 0.0
+    let i: u64 = 0
+    // Caps reach into the gap that follows from both sides, whatever the order, as gaps this fine are
+    // either wide against the pen or covered whole.
+    while i + 1 < d.parts.len() {
+        let gap = d.parts[i + 1]
+        ink += d.parts[i]
+        if s.cap == .Square { ink += std.f64.min(gap, 2.0 * half) }
+        if s.cap == .Round {
+            let sum: f64 = 0.0
+            for k in 0..64 {
+                let y = (k.to_f64() + 0.5) / 64.0
+                sum += std.f64.min(gap, 2.0 * half * (1.0 - y * y).sqrt())
+            }
+            ink += sum / 64.0
+        }
+        i += 2
+    }
+    (std.f64.min(ink / d.period, 1.0), px * 0.5)
+}
+
+/// Length on the page of what the path (its control polygon) has within `far` of the view.
+priv fn visible_length(p: geo.Path, m: geo.Mat, v: Sink, far: f64) -> f64 {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    let (ax, ay): (f64, f64) = (0.0, 0.0)
+    while i + 1 < p.pts.len() {
+        let (x, y) = m.apply(p.pts[i], p.pts[i + 1])
+        x = tame(x, ax)
+        y = tame(y, ay)
+        if i > 0 {
+            let (a, b) = seen_part(ax, ay, x, y, v, far)
+            if b > a { sum += (b - a) * ((x - ax) * (x - ax) + (y - ay) * (y - ay)).sqrt() }
+        }
+        ax = x
+        ay = y
+        i += 2
+    }
+    sum
+}
+
+/// The part (from 0 to 1) of a segment that lies within `far` of the view.
+priv fn seen_part(ax: f64, ay: f64, bx: f64, by: f64, v: Sink, far: f64) -> (f64, f64) {
+    let (a, b): (f64, f64) = (0.0, 1.0)
+    for side in 0..2 {
+        let (p, q, lo, hi) = if side == 0 { (ax, bx, v.x0 - far, v.x1 + far) } else { (ay, by, v.y0 - far, v.y1 + far) }
+        let d = q - p
+        if d == 0.0 {
+            if p < lo || p > hi { return (1.0, 0.0) }
+            continue
+        }
+        let s = (lo - p) / d
+        let e = (hi - p) / d
+        a = std.f64.max(a, std.f64.min(s, e))
+        b = std.f64.min(b, std.f64.max(s, e))
+    }
+    (a, b)
+}
+
+/// Cuts the line in `t.nodes` and strokes its dashes.
+fn Stroker.dashes(mut t: Stroker, closed: bool, d: Dash) {
+    let nodes = std.mem.take(mut t.nodes)
+    let n = nodes.len()
+    let segs = if closed { n } else { n - 1 }
+    let parts = d.parts.len()
+    let k = d.first
+    let left = d.left
+    let inked = k % 2 == 0
+    let cur: Vec<Node> = []
+    // A closed line that starts and ends inside a dash has one dash there, not two.
+    let head: Vec<Node> = []
+    let heading = closed && inked
+    if inked { cur.push(nodes[0]) }
+    let far = t.pen.reach + 2.0
+    let cuts: u64 = 0
+    for i in 0..segs {
+        let a = nodes[i]
+        let b = nodes[if i + 1 < n { i + 1 } else { 0 }]
+        let len = t.pen.length(b.x - a.x, b.y - a.y)
+        if !(len > 0.0) || !std.f64.is_finite(len) { continue }
+        let (pax, pay) = t.pen.page(a.x, a.y)
+        let (pbx, pby) = t.pen.page(b.x, b.y)
+        let (s, e) = seen_part(pax + t.sink.ox, pay + t.sink.oy, pbx + t.sink.ox, pby + t.sink.oy, t.sink, far)
+        let (from, to) = if e > s { (s * len, e * len) } else { (len, len) }
+        let seg = leg(a, b)
+        let x: f64 = 0.0
+        while left <= len - x && cuts < MAX_DASHES {
+            // At the end of a part. Whole periods out of sight are jumped over.
+            if x + left == x && left > 0.0 { break }
+            x += left
+            let f = x / len
+            let q = Node { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, smooth: false }
+            if inked {
+                if heading {
+                    cur.push(q)
+                    std.mem.swap(mut head, mut cur)
+                    heading = false
+                } else {
+                    t.dash_end(mut cur, q, seg)
+                }
+                cur.clear()
+            }
+            k = if k + 1 < parts { k + 1 } else { 0 }
+            left = d.parts[k]
+            inked = k % 2 == 0
+            let goal = if x < from { from } else if x > to { len } else { x }
+            let skip = std.f64.floor((goal - x) / d.period) - 1.0
+            if skip > 0.0 {
+                x += skip * d.period
+                f = x / len
+                q = Node { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, smooth: false }
+            }
+            if inked { cur.push(q) }
+            cuts += 1
+        }
+        left = std.f64.max(left - (len - x), 0.0)
+        if inked { cur.push(b) }
+    }
+    if inked && !cur.is_empty() {
+        if heading {
+            // One dash all the way round.
+            t.outline(nodes, true)
+        } else {
+            if !head.is_empty() {
+                for i in 1..head.len() { cur.push(head[i]) }
+                head.clear()
+            }
+            if cur.len() > 1 { t.outline(cur, false) }
+        }
+    }
+    if head.len() > 1 {
+        let (p, q) = (head[0], head[1])
+        if head.len() == 2 && p.x == q.x && p.y == q.y {
+            let g = leg(nodes[0], nodes[1])
+            t.dot(p.x, p.y, g.dx, g.dy)
+        } else {
+            t.outline(head, false)
+        }
+    }
+    t.nodes = nodes
+}
+
+/// Strokes a dash that ends at `q`, on the segment `seg`.
+@inline
+priv fn Stroker.dash_end(mut t: Stroker, mut cur: Vec<Node>, q: Node, seg: Leg) {
+    if cur.is_empty() { return }
+    let p = cur[cur.len() - 1]
+    let (dx, dy) = t.pen.page(q.x - p.x, q.y - p.y)
+    if std.f64.abs(dx) + std.f64.abs(dy) > 1.0e-9 { cur.push(q) }
+    if cur.len() > 1 { t.outline(cur, false) } else { t.dot(q.x, q.y, seg.dx, seg.dy) }
+}

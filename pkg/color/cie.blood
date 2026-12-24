@@ -1,0 +1,66 @@
+/// CIE-based colors: Lab, CalRGB and CalGray to sRGB (ISO 32000-2, 8.6.5), and the sRGB transfer curve.
+namespace color
+
+const D65: [f64; 3] = [0.95047, 1.0, 1.08883]
+
+/// Linear light to an sRGB value, both in 0..1. NaN gives 0.
+priv fn srgb_encode(v: f64) -> f64 {
+    if !(v > 0.0) { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+priv fn srgb_decode(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+@inline priv fn unit(v: f64) -> f64 { if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 } }
+@inline priv fn at_or(v: [f64], i: u64, other: f64) -> f64 { if i < v.len() && std.f64.is_finite(v[i]) { v[i] } else { other } }
+
+/// XYZ (relative to `white`) to sRGB, adapting the white point to D65 with the Bradford transform.
+priv fn xyz_to_srgb(x: f64, y: f64, z: f64, white: [f64; 3]) -> [f32; 3] {
+    let (r, g, b) = xyz_to_linear(x, y, z, white)
+    [srgb_encode(r).to_f32(), srgb_encode(g).to_f32(), srgb_encode(b).to_f32()]
+}
+priv fn cone(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    (0.8951 * x + 0.2664 * y - 0.1614 * z, -0.7502 * x + 1.7135 * y + 0.0367 * z, 0.0389 * x - 0.0685 * y + 1.0296 * z)
+}
+priv fn xyz_to_linear(x: f64, y: f64, z: f64, white: [f64; 3]) -> (f64, f64, f64) {
+    let (l, m, s) = cone(x, y, z)
+    let (lw, mw, sw) = cone(white[0], white[1], white[2])
+    let (ld, md, sd) = cone(D65[0], D65[1], D65[2])
+    let l2 = if lw > 1.0e-9 { l * ld / lw } else { l }
+    let m2 = if mw > 1.0e-9 { m * md / mw } else { m }
+    let s2 = if sw > 1.0e-9 { s * sd / sw } else { s }
+    let xx = 0.9869929 * l2 - 0.1470543 * m2 + 0.1599627 * s2
+    let yy = 0.4323053 * l2 + 0.5183603 * m2 + 0.0492912 * s2
+    let zz = -0.0085287 * l2 + 0.0400428 * m2 + 0.9684867 * s2
+    (
+        3.2404542 * xx - 1.5371385 * yy - 0.4985314 * zz,
+        -0.9692660 * xx + 1.8760108 * yy + 0.0415560 * zz,
+        0.0556434 * xx - 0.2040259 * yy + 1.0572252 * zz,
+    )
+}
+/// A usable /WhitePoint: positive with Y = 1; anything else is D65.
+priv fn white_of(w: [f64]) -> [f64; 3] {
+    let x = at_or(w, 0, 0.0)
+    let y = at_or(w, 1, 0.0)
+    let z = at_or(w, 2, 0.0)
+    if x > 0.0 && y > 0.0 && z > 0.0 { [x / y, 1.0, z / y] } else { D65 }
+}
+priv fn lab_inverse(t: f64) -> f64 { if t >= 6.0 / 29.0 { t * t * t } else { 108.0 / 841.0 * (t - 4.0 / 29.0) } }
+priv fn lab_to_srgb(l: f64, a: f64, b: f64, white: [f64; 3]) -> [f32; 3] {
+    let m = (std.num.clamp(l, 0.0, 100.0) + 16.0) / 116.0
+    let x = white[0] * lab_inverse(m + a / 500.0)
+    let y = white[1] * lab_inverse(m)
+    let z = white[2] * lab_inverse(m - b / 200.0)
+    xyz_to_srgb(x, y, z, white)
+}
+priv fn cal_rgb_to_srgb(c: [f64], gamma: [f64], matrix: [f64], white: [f64]) -> [f32; 3] {
+    let a = std.f64.pow(unit(at_or(c, 0, 0.0)), at_or(gamma, 0, 1.0))
+    let b = std.f64.pow(unit(at_or(c, 1, 0.0)), at_or(gamma, 1, 1.0))
+    let d = std.f64.pow(unit(at_or(c, 2, 0.0)), at_or(gamma, 2, 1.0))
+    if matrix.len() < 9 { return xyz_to_srgb(a, b, d, white_of(white)) }
+    let x = at_or(matrix, 0, 0.0) * a + at_or(matrix, 3, 0.0) * b + at_or(matrix, 6, 0.0) * d
+    let y = at_or(matrix, 1, 0.0) * a + at_or(matrix, 4, 0.0) * b + at_or(matrix, 7, 0.0) * d
+    let z = at_or(matrix, 2, 0.0) * a + at_or(matrix, 5, 0.0) * b + at_or(matrix, 8, 0.0) * d
+    xyz_to_srgb(x, y, z, white_of(white))
+}

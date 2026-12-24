@@ -1,0 +1,210 @@
+namespace rast
+
+/// The reference builds a stroke the slow way: one polygon per segment, join and cap, all turned the same way.
+struct Pile { lines: Vec<f32>, m: geo.Mat }
+
+/// Adds a user space polygon, oriented so that its area is positive.
+fn Pile.add(mut p: Pile, q: Vec<f64>) {
+    let n = q.len() / 2
+    let v: Vec<f64> = []
+    for i in 0..n {
+        let (x, y) = p.m.apply(q[i * 2], q[i * 2 + 1])
+        v.push(x); v.push(y)
+    }
+    let area: f64 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        area += v[i * 2] * v[j * 2 + 1] - v[j * 2] * v[i * 2 + 1]
+    }
+    for k in 0..n {
+        let i = if area >= 0.0 { k } else { n - 1 - k }
+        let j = if area >= 0.0 { (k + 1) % n } else { (n - 1 - k + n - 1) % n }
+        p.lines.push(v[i * 2].to_f32()); p.lines.push(v[i * 2 + 1].to_f32())
+        p.lines.push(v[j * 2].to_f32()); p.lines.push(v[j * 2 + 1].to_f32())
+    }
+}
+
+fn Pile.disc(mut p: Pile, x: f64, y: f64, r: f64) {
+    let q: Vec<f64> = []
+    for i in 0..90 {
+        let (s, c) = std.f64.sin_cos(i.to_f64() * std.f64.PI / 45.0)
+        q.push(x + r * c * 1.0004); q.push(y + r * s * 1.0004)
+    }
+    p.add(q)
+}
+
+/// The half of a disc on the side of the radius (`u`, `v`).
+fn Pile.half(mut p: Pile, x: f64, y: f64, u: f64, v: f64) {
+    let q: Vec<f64> = []
+    for i in 0..49 {
+        let (s, c) = std.f64.sin_cos((i.to_f64() / 48.0 - 0.5) * std.f64.PI)
+        q.push(x + u * c - v * s); q.push(y + u * s + v * c)
+    }
+    p.add(q)
+}
+
+fn unit(ax: f64, ay: f64, bx: f64, by: f64) -> (f64, f64) {
+    let l = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+    ((bx - ax) / l, (by - ay) / l)
+}
+
+fn Pile.line(mut p: Pile, v: Vec<f64>, st: Stroke, closed: bool) {
+    let r = st.width * 0.5
+    let n = v.len() / 2
+    let segs = if closed { n } else { n - 1 }
+    for i in 0..segs {
+        let j = (i + 1) % n
+        let (ax, ay, bx, by) = (v[i * 2], v[i * 2 + 1], v[j * 2], v[j * 2 + 1])
+        let (dx, dy) = unit(ax, ay, bx, by)
+        if st.cap == .Square && !closed && i == 0 { ax -= dx * r; ay -= dy * r }
+        if st.cap == .Square && !closed && i == segs - 1 { bx += dx * r; by += dy * r }
+        p.add([ax - dy * r, ay + dx * r, bx - dy * r, by + dx * r, bx + dy * r, by - dx * r, ax + dy * r, ay - dx * r])
+    }
+    if st.cap == .Round && !closed {
+        let (dx, dy) = unit(v[0], v[1], v[2], v[3])
+        p.half(v[0], v[1], -dx * r, -dy * r)
+        let (ex, ey) = unit(v[n * 2 - 4], v[n * 2 - 3], v[n * 2 - 2], v[n * 2 - 1])
+        p.half(v[n * 2 - 2], v[n * 2 - 1], ex * r, ey * r)
+    }
+    for i in 0..segs {
+        if !closed && i + 1 == segs { continue }
+        let j = (i + 1) % n
+        let k = (i + 2) % n
+        let (dx, dy) = unit(v[i * 2], v[i * 2 + 1], v[j * 2], v[j * 2 + 1])
+        let (ex, ey) = unit(v[j * 2], v[j * 2 + 1], v[k * 2], v[k * 2 + 1])
+        let (x, y) = (v[j * 2], v[j * 2 + 1])
+        let cross = dx * ey - dy * ex
+        let dot = dx * ex + dy * ey
+        let s = if cross > 0.0 { -r } else { r }
+        let (ax, ay, bx, by) = (x - dy * s, y + dx * s, x - ey * s, y + ex * s)
+        if st.join == .Round {
+            // The slice of the disc between the outer borders.
+            let q: Vec<f64> = [x, y, ax, ay]
+            let turn = std.f64.atan2(cross, dot)
+            for g in 1..24 {
+                let (sn, cs) = std.f64.sin_cos(turn * g.to_f64() / 24.0)
+                q.push(x + (ax - x) * cs - (ay - y) * sn); q.push(y + (ax - x) * sn + (ay - y) * cs)
+            }
+            q.push(bx); q.push(by)
+            p.add(q)
+            continue
+        }
+        if st.join == .Miter && 1.0 / ((1.0 + dot) * 0.5).sqrt() <= st.miter {
+            p.add([x, y, ax, ay, x + (ax + bx - 2.0 * x) / (1.0 + dot), y + (ay + by - 2.0 * y) / (1.0 + dot), bx, by])
+        } else {
+            p.add([x, y, ax, ay, bx, by])
+        }
+    }
+}
+
+fn style(mut s: u64) -> Stroke {
+    let c = (rnd(mut s) * 3.0).to_u64()
+    let j = (rnd(mut s) * 3.0).to_u64()
+    Stroke {
+        width: 0.3 + rnd(mut s) * rnd(mut s) * 12.0,
+        cap: if c == 0 { .Butt } else if c == 1 { .Round } else { .Square },
+        join: if j == 0 { .Miter } else if j == 1 { .Round } else { .Bevel },
+        miter: 1.0 + rnd(mut s) * 9.0,
+    }
+}
+
+fn matrix(mut s: u64) -> geo.Mat {
+    if rnd(mut s) < 0.4 { return geo.Mat.identity() }
+    geo.Mat { a: 0.6 + rnd(mut s), b: rnd(mut s) - 0.5, c: rnd(mut s) - 0.5, d: (0.4 + rnd(mut s)) * (if rnd(mut s) < 0.5 { -1.0 } else { 1.0 }), e: rnd(mut s) * 8.0, f: 24.0 + rnd(mut s) * 8.0 }
+}
+
+const SIDE: i32 = 56
+
+fn compare(got: Edges, want: [f32], lim: f64, mean_lim: f64, what: str) {
+    let t = truth(want, .NonZero, SIDE.to_u64(), SIDE.to_u64(), 64)
+    let a = banded(got, .NonZero, SIDE, SIDE, 16)
+    let (top, mean) = worst(a, t)
+    if top > lim || mean > mean_lim { dbg("$what: worst $top mean $mean") }
+    assert top <= lim && mean <= mean_lim
+}
+
+test "strokes match one polygon per piece" (seed: u64) {
+    let s = seed * 991 + 3
+    for _ in 0..12 {
+        let st = style(mut s)
+        let m = matrix(mut s)
+        let n = 2 + (rnd(mut s) * 5.0).to_u64()
+        let v: Vec<f64> = []
+        let p = geo.Path.new()
+        // Some lines have segments shorter than the pen is wide.
+        let size = if rnd(mut s) < 0.3 { 4.0 } else { 34.0 }
+        for i in 0..n {
+            let x = 8.0 + rnd(mut s) * size
+            let y = 8.0 + rnd(mut s) * size
+            v.push(x); v.push(y)
+            if i == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
+        }
+        let closed = n > 2 && rnd(mut s) < 0.4
+        if closed { p.close() }
+        let pile = Pile { lines: [], m }
+        pile.line(v, st, closed)
+        compare(stroke(p, st, m, 0.01, 0.0), pile.lines, 5.0, 0.12, "w ${st.width} n $n closed $closed")
+    }
+}
+
+test "dashes match one polygon per piece" (seed: u64) {
+    let s = seed * 131 + 9
+    for _ in 0..8 {
+        let st = style(mut s)
+        st.width = 0.5 + rnd(mut s) * 4.0
+        let k = 1 + (rnd(mut s) * 4.0).to_u64()
+        for i in 0..k { st.dash.push(if rnd(mut s) < 0.15 && k > 1 { 0.0 } else { rnd(mut s) * 9.0 + 0.4 }) }
+        st.phase = rnd(mut s) * 30.0 - 8.0
+        let m = matrix(mut s)
+        let n = 2 + (rnd(mut s) * 4.0).to_u64()
+        let v: Vec<f64> = []
+        let p = geo.Path.new()
+        for i in 0..n {
+            let x = 4.0 + rnd(mut s) * 40.0
+            let y = 4.0 + rnd(mut s) * 40.0
+            v.push(x); v.push(y)
+            if i == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
+        }
+        let pile = Pile { lines: [], m }
+        let sum: f64 = 0.0
+        for d in st.dash { sum += d }
+        // Position in the endless pattern, part by part.
+        let pos = std.f64.rem_euclid(st.phase, sum * 2.0)
+        let i: u64 = 0
+        while pos >= st.dash[i % k] { pos -= st.dash[i % k]; i += 1 }
+        let left = st.dash[i % k] - pos
+        let cur: Vec<f64> = []
+        if i % 2 == 0 { cur.push(v[0]); cur.push(v[1]) }
+        for g in 0..n - 1 {
+            let (ax, ay, bx, by) = (v[g * 2], v[g * 2 + 1], v[g * 2 + 2], v[g * 2 + 3])
+            let len = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+            let (dx, dy) = unit(ax, ay, bx, by)
+            let x: f64 = 0.0
+            while left <= len - x {
+                x += left
+                let (qx, qy) = (ax + dx * x, ay + dy * x)
+                if i % 2 == 0 {
+                    if left == 0.0 {
+                        let r = st.width * 0.5
+                        if st.cap == .Round { pile.disc(qx, qy, r) }
+                        if st.cap == .Square {
+                            pile.line([qx - dx * r * 0.5, qy - dy * r * 0.5, qx + dx * r * 0.5, qy + dy * r * 0.5], Stroke { width: st.width, cap: .Butt }, false)
+                            pile.line([qx - dx * r, qy - dy * r, qx + dx * r, qy + dy * r], Stroke { width: st.width, cap: .Butt }, false)
+                        }
+                    } else {
+                        cur.push(qx); cur.push(qy)
+                        pile.line(cur, st, false)
+                    }
+                    cur.clear()
+                }
+                i += 1
+                left = st.dash[i % k]
+                if i % 2 == 0 { cur.push(qx); cur.push(qy) }
+            }
+            left -= len - x
+            if i % 2 == 0 { cur.push(bx); cur.push(by) }
+        }
+        if cur.len() > 2 { pile.line(cur, st, false) }
+        compare(stroke(p, st, m, 0.01, 0.0), pile.lines, 6.0, 0.15, "k $k n $n")
+    }
+}

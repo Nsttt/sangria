@@ -1,0 +1,255 @@
+/// Adds edges to a grid of signed-area cells.
+///
+/// The running sum of a row's cells up to column i is the average winding number of pixel i. Everything
+/// here is computed from the edge's own ends and absolute row numbers, never from the top of the band, so
+/// a pixel comes out the same whichever band draws it.
+namespace rast
+
+/// The pixels being solved: `w` x `h` from (`x0`, `y0`). Cells are `stride` = w + 2 apart.
+@derive(Copy)
+struct Sheet {
+    x0: i32, y0: i32, w: u64, h: u64, stride: u64
+    /// Words of touched-block bits per row; 0 when rows are too short to be worth it.
+    words: u64
+    /// Only edges that enter from the left count there: the winding of the left border is known (dense.blood).
+    seam: bool = false
+    /// Depth inside every row where that winding number was taken.
+    line: f32 = 0.0
+}
+
+/// Tag of a pixel touched by edges of different keys.
+const MANY: u32 = 0xffff_ffff
+
+/// Adds `lines[from..to]` (in edges). With `tagged`, records which key touches each pixel and answers
+/// whether some pixel saw two.
+@overflow(wrap)
+fn add_edges(
+    lines: [f32], keys: [u32], from: u64, to: u64, sh: Sheet,
+    mut acc: [f32], mut tags: [u32], mut bits: [u64], mut rows: [u8],
+) -> bool {
+    let any = false
+    let i = from
+    while i < to {
+        if add_edge(lines, i, sh, true, keys[i] + 1, mut acc, mut tags, mut bits, mut rows) { any = true }
+        i += 1
+    }
+    any
+}
+
+@overflow(wrap)
+fn add_edges_plain(lines: [f32], from: u64, to: u64, sh: Sheet, mut acc: [f32], mut bits: [u64]) {
+    let none: [u32; 1] = [0]
+    let rows: [u8; 1] = [0]
+    let i = from
+    while i < to {
+        let _ = add_edge(lines, i, sh, false, 0, mut acc, mut none, mut bits, mut rows)
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn add_edge(
+    lines: [f32], i: u64, sh: Sheet, tagged: bool, key: u32,
+    mut acc: [f32], mut tags: [u32], mut bits: [u64], mut rows: [u8],
+) -> bool {
+    let v = std.simd.f32x4.load_slice(lines, i * 4)
+    let down = v.lane(1) < v.lane(3)
+    let (x0, y0, x1, y1) = if down { (v.lane(0), v.lane(1), v.lane(2), v.lane(3)) } else { (v.lane(2), v.lane(3), v.lane(0), v.lane(1)) }
+    let top = sh.y0.to_f32()
+    let bot = (sh.y0 + sh.h.to_i32()).to_f32()
+    if !(y1 > top) || !(y0 < bot) { return false }
+    let left = sh.x0.to_f32()
+    if y0 == y1 {
+        if !tagged { return false }
+        // No area, but the winding number changes inside the pixels it crosses.
+        let r = std.f32.floor(y0)
+        if r == y0 { return false }
+        let a = if x0 < x1 { x0 } else { x1 }
+        let b = if x0 < x1 { x1 } else { x0 }
+        if b < left || a - left >= sh.w.to_i32().to_f32() { return false }
+        let k = (r - top).to_i32().to_u64()
+        if sh.seam && (x0 < left) != (x1 < left) {
+            let c = y0 - r
+            let step: f32 = if v.lane(0) < left { -1.0 } else { 1.0 }
+            acc[k * sh.stride] += step * (if c <= sh.line { -c } else { 1.0 - c })
+        }
+        let j = (b - left).to_i32().to_u64()
+        mark(mut bits, sh, k, if a > left { (a - left).to_i32().to_u64() } else { 0 }, if j < sh.w { j } else { sh.w })
+        return tag_span(mut tags, mut rows, k, a - left, b - left, sh.w, key)
+    }
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let slope = (x1 - x0) / (y1 - y0)
+    let ya = if y0 > top { y0 } else { top }
+    let xa = if y0 > top { x0 } else { x0 + (top - y0) * slope }
+    let row = std.f32.floor(ya)
+    let r = (row - top).to_i32().to_u64()
+    let any = false
+    while r < sh.h {
+        let next = row + 1.0
+        let last = y1 <= next
+        let yb = if last { y1 } else { next }
+        let xb = if last { x1 } else { x0 + (next - y0) * slope }
+        let d = (yb - ya) * sign
+        if sh.seam && (xa < left) != (xb < left) {
+            // Crossing the border changes its winding number, which is known on the first line of the row
+            // (dense.blood): from there down, or from there up when the line comes later.
+            let c = ya - row + (left - xa) / (xb - xa) * (yb - ya)
+            let line = row + sh.line
+            let before = line >= yb || (line >= ya && (x0 + (line - y0) * slope < left) == (xb < left))
+            acc[r * sh.stride] += (if xa < left { -sign } else { sign }) * (if before { -c } else { 1.0 - c })
+            mark(mut bits, sh, r, 0, 0)
+        }
+        if tagged {
+            if add_row(mut acc, mut bits, r, xa - left, xb - left, d, sh) {
+                let a = if xa < xb { xa } else { xb }
+                let b = if xa < xb { xb } else { xa }
+                // On a pixel border all the way down, it separates pixels and splits none.
+                if !(a == b && yb - ya == 1.0 && std.f32.floor(a) == a) {
+                    if tag_span(mut tags, mut rows, r, a - left, b - left, sh.w, key) { any = true }
+                }
+            }
+        } else {
+            let _ = add_row(mut acc, mut bits, r, xa - left, xb - left, d, sh)
+        }
+        if last { break }
+        ya = yb
+        xa = xb
+        row = next
+        r += 1
+    }
+    any
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tag_span(mut tags: [u32], mut rows: [u8], r: u64, a: f32, b: f32, w: u64, key: u32) -> bool {
+    if b < 0.0 { return false }
+    let i = if a > 0.0 { a.to_i32().to_u64() } else { 0u64 }
+    let j = b.to_i32().to_u64()
+    if i >= w { return false }
+    if j >= w { j = w - 1 }
+    let o = r * w
+    let any = false
+    while i <= j {
+        let t = tags[o + i]
+        if t == 0 {
+            tags[o + i] = key
+        } else if t != key {
+            tags[o + i] = MANY
+            any = true
+        }
+        i += 1
+    }
+    if any { rows[r] = 1 }
+    any
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mark(mut bits: [u64], sh: Sheet, r: u64, i: u64, j: u64) {
+    if sh.words == 0 { return }
+    let a = i >> 3
+    let b = j >> 3
+    let o = r * sh.words
+    bits[o + (a >> 6)] |= 1u64 << (a & 63)
+    if a != b {
+        while a < b {
+            a += 1
+            bits[o + (a >> 6)] |= 1u64 << (a & 63)
+        }
+    }
+}
+
+/// Adds the piece of an edge that goes from `p` to `q` (columns from the sheet's left) inside row `r`,
+/// `d` tall with its sign. Answers whether it touches the row's pixels.
+@inline(always)
+@overflow(wrap)
+priv fn add_row(mut acc: [f32], mut bits: [u64], r: u64, p: f32, q: f32, d: f32, sh: Sheet) -> bool {
+    let a = if p < q { p } else { q }
+    let b = if p < q { q } else { p }
+    let wf = sh.w.to_i32().to_f32()
+    let o = r * sh.stride
+    if a >= 0.0 && b < wf {
+        let i = a.to_i32()
+        let fi = i.to_f32()
+        let k = i.to_u64()
+        if b <= fi + 1.0 {
+            // Inside one column.
+            let t = d * ((a + b) * 0.5 - fi)
+            acc[o + k] += d - t
+            acc[o + k + 1] += t
+            mark(mut bits, sh, r, k, k + 1)
+        } else {
+            add_wide(mut acc, o, a, b, d)
+            mark(mut bits, sh, r, k, b.to_i32().to_u64() + 1)
+        }
+        return true
+    }
+    if b < 0.0 || (b == 0.0 && !sh.seam) {
+        if !sh.seam {
+            acc[o] += d
+            mark(mut bits, sh, r, 0, 0)
+        }
+        return b == 0.0
+    }
+    if a >= wf { return false }
+    // Crosses the left or the right border.
+    let s = d / (b - a)
+    let d = d
+    if a < 0.0 {
+        let part = -a * s
+        // Behind a seam, the part outside is already in the border's winding number.
+        if !sh.seam { acc[o] += part }
+        d -= part
+        a = 0.0
+    }
+    if b > wf {
+        d -= (b - wf) * s
+        b = wf
+    }
+    if b > a {
+        let k = a.to_i32().to_u64()
+        if b <= k.to_i32().to_f32() + 1.0 {
+            let t = d * ((a + b) * 0.5 - k.to_i32().to_f32())
+            acc[o + k] += d - t
+            acc[o + k + 1] += t
+            mark(mut bits, sh, r, k, k + 1)
+        } else {
+            add_wide(mut acc, o, a, b, d)
+            mark(mut bits, sh, r, k, b.to_i32().to_u64() + 1)
+        }
+    }
+    mark(mut bits, sh, r, 0, 0)
+    true
+}
+
+/// `a` and `b` lie in different columns: the area right of the edge, column by column, as differences.
+@inline
+@overflow(wrap)
+priv fn add_wide(mut acc: [f32], o: u64, a: f32, b: f32, d: f32) {
+    let s = d / (b - a)
+    let i = a.to_i32()
+    let j = b.to_i32()
+    let fi = i.to_f32()
+    let fj = j.to_f32()
+    let u = fi + 1.0 - a
+    let g = b - fj
+    let first = 0.5 * s * u * u
+    let tail = 0.5 * s * g * g
+    let k = o + i.to_u64()
+    let e = o + j.to_u64()
+    acc[k] += first
+    if e == k + 1 {
+        acc[e] += d - tail - first
+    } else {
+        acc[k + 1] += s * (u + 0.5) - first
+        let c = k + 2
+        while c < e {
+            acc[c] += s
+            c += 1
+        }
+        acc[e] += d - tail - s * (fj - 0.5 - a)
+    }
+    acc[e + 1] += tail
+}

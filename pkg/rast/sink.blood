@@ -1,0 +1,257 @@
+/// Collects contours in device space (f64), clips them to the view and stores them as f32 edges with keys.
+namespace rast
+
+/// How far from the origin device coordinates are kept when the caller gives no view: f32 still resolves
+/// 1/500 of a pixel there. What lies further out is folded onto this frame, which keeps winding numbers.
+pub const REACH: i32 = 32768
+priv const HUGE: f64 = 1.0e60
+
+struct Sink {
+    e: Edges
+    pts: Vec<f64> = []
+    tmp: Vec<f64> = []
+    x0: f64, y0: f64, x1: f64, y1: f64
+    key: u32 = 0
+    // Where the stroker's coordinates start.
+    ox: f64 = 0.0, oy: f64 = 0.0
+    // Pixel boxes of the first contours, while each is a single key and they are disjoint.
+    boxes: Vec<geo.IRect> = []
+    apart: bool = true
+    // First edge of each contour, while they are few.
+    starts: Vec<u32> = []
+    // Bounds of everything stored.
+    bx0: f32 = 3.0e9, by0: f32 = 3.0e9, bx1: f32 = -3.0e9, by1: f32 = -3.0e9
+}
+
+fn Sink.new(view: geo.IRect) -> Sink {
+    let v = view.meet(geo.IRect { x0: -REACH * 8, y0: -REACH * 8, x1: REACH * 8, y1: REACH * 8 })
+    Sink { e: Edges.new(), x0: v.x0.to_f64(), y0: v.y0.to_f64(), x1: v.x1.to_f64(), y1: v.y1.to_f64() }
+}
+
+/// NaN becomes `old`; the rest is kept inside +-1e60, where products still fit.
+@inline fn tame(v: f64, old: f64) -> f64 {
+    if v > -HUGE && v < HUGE { v } else if v >= HUGE { HUGE } else if v <= -HUGE { -HUGE } else { old }
+}
+
+@inline(always) fn Sink.pt(mut s: Sink, x: f64, y: f64) {
+    s.pts.push(x)
+    s.pts.push(y)
+}
+
+/// Closes the contour collected so far and stores its edges.
+fn Sink.end(mut s: Sink) {
+    let n = s.pts.len()
+    if n < 6 {
+        s.pts.clear()
+        return
+    }
+    let p: [f64] = s.pts
+    let (lx, ly, hx, hy) = (p[0], p[1], p[0], p[1])
+    let i: u64 = 2
+    while i + 1 < n {
+        let x = p[i]
+        let y = p[i + 1]
+        if x < lx { lx = x }
+        if x > hx { hx = x }
+        if y < ly { ly = y }
+        if y > hy { hy = y }
+        i += 2
+    }
+    if hx > s.x0 && lx < s.x1 && hy > s.y0 && ly < s.y1 {
+        if lx < s.x0 || hx > s.x1 || ly < s.y0 || hy > s.y1 { s.clip() }
+        s.store()
+    }
+    s.pts.clear()
+}
+
+/// Folds the contour onto the view: what lies outside slides to the nearest point of its frame, so the
+/// winding number of every point inside stays the same.
+fn Sink.clip(mut s: Sink) {
+    let src: [f64] = s.pts
+    let n = src.len
+    let (x0, y0, x1, y1) = (s.x0, s.y0, s.x1, s.y1)
+    let out: Vec<f64> = std.mem.take(mut s.tmp)
+    out.clear()
+    let ax = src[n - 2]
+    let ay = src[n - 1]
+    let i: u64 = 0
+    while i + 1 < n {
+        let bx = src[i]
+        let by = src[i + 1]
+        let dx = bx - ax
+        let dy = by - ay
+        // Where the segment crosses the four lines of the frame, in order, and which line each one is. Seen from very far
+        // away both sides of the frame round to the same parameter: ties keep the order of travel, and the coordinate of the
+        // crossed line is taken from the line itself.
+        let t: [f64; 4] = [2.0, 2.0, 2.0, 2.0]
+        let which: [u8; 4] = [0, 0, 0, 0]
+        let k: u64 = 0
+        if dx < 0.0 && (ax > x1) != (bx > x1) { k = put_sorted(mut t, mut which, k, (x1 - ax) / dx, 1) }
+        if (ax < x0) != (bx < x0) { k = put_sorted(mut t, mut which, k, (x0 - ax) / dx, 0) }
+        if dx >= 0.0 && (ax > x1) != (bx > x1) { k = put_sorted(mut t, mut which, k, (x1 - ax) / dx, 1) }
+        if dy < 0.0 && (ay > y1) != (by > y1) { k = put_sorted(mut t, mut which, k, (y1 - ay) / dy, 3) }
+        if (ay < y0) != (by < y0) { k = put_sorted(mut t, mut which, k, (y0 - ay) / dy, 2) }
+        if dy >= 0.0 && (ay > y1) != (by > y1) { k = put_sorted(mut t, mut which, k, (y1 - ay) / dy, 3) }
+        for j in 0..k {
+            // From the nearer end, which keeps the precision of long segments.
+            let u = t[j]
+            let px = if u < 0.5 { ax + dx * u } else { bx - dx * (1.0 - u) }
+            let py = if u < 0.5 { ay + dy * u } else { by - dy * (1.0 - u) }
+            let l = which[j]
+            if l == 0 { px = x0 } else if l == 1 { px = x1 } else if l == 2 { py = y0 } else { py = y1 }
+            out.push(limit(px, x0, x1))
+            out.push(limit(py, y0, y1))
+        }
+        out.push(limit(bx, x0, x1))
+        out.push(limit(by, y0, y1))
+        ax = bx
+        ay = by
+        i += 2
+    }
+    s.tmp = std.mem.replace(mut s.pts, move out)
+}
+
+@inline fn limit(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@inline priv fn put_sorted(mut t: [f64; 4], mut which: [u8; 4], n: u64, v: f64, line: u8) -> u64 {
+    let i = n
+    while i > 0 && t[i - 1] > v {
+        t[i] = t[i - 1]
+        which[i] = which[i - 1]
+        i -= 1
+    }
+    t[i] = v
+    which[i] = line
+    n + 1
+}
+
+/// Which half planes an edge's direction lies in: right, left, down, up.
+@inline fn heading(dx: f32, dy: f32) -> u32 {
+    let m: u32 = 0
+    if dx >= 0.0 { m |= 1 }
+    if dx <= 0.0 { m |= 2 }
+    if dy >= 0.0 { m |= 4 }
+    if dy <= 0.0 { m |= 8 }
+    m
+}
+
+@overflow(wrap)
+fn Sink.store(mut s: Sink) {
+    let src: [f64] = s.pts
+    let n = src.len
+    let first = s.e.lines.len()
+    let ax = src[n - 2].to_f32()
+    let ay = src[n - 1].to_f32()
+    let (lx, ly, hx, hy): (f32, f32, f32, f32) = (ax, ay, ax, ay)
+    // Convex test: turns one way only, and heads down once and up once.
+    let pdx: f32 = 0.0
+    let pdy: f32 = 0.0
+    let left = false
+    let right = false
+    let flips: u32 = 0
+    let going: i32 = 0
+    let started: i32 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        let bx = src[i].to_f32()
+        let by = src[i + 1].to_f32()
+        i += 2
+        let dx = bx - ax
+        let dy = by - ay
+        if dx == 0.0 && dy == 0.0 { continue }
+        s.e.lines.push(ax); s.e.lines.push(ay); s.e.lines.push(bx); s.e.lines.push(by)
+        let c = pdx * dy - pdy * dx
+        let slack = 5.0e-5 * (std.f32.abs(dx) + std.f32.abs(dy) + std.f32.abs(pdx) + std.f32.abs(pdy))
+        if c > slack { left = true }
+        if c < -slack { right = true }
+        let g: i32 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+        if g != 0 {
+            if going == 0 { started = g } else if g != going { flips += 1 }
+            going = g
+        }
+        pdx = dx
+        pdy = dy
+        ax = bx
+        ay = by
+        if ax < lx { lx = ax }
+        if ax > hx { hx = ax }
+        if ay < ly { ly = ay }
+        if ay > hy { hy = ay }
+    }
+    let lines: [f32] = s.e.lines
+    let edges = (lines.len - first) / 4
+    if edges < 2 || !(hx > lx) || !(hy > ly) {
+        // No area.
+        s.e.lines.truncate(first)
+        return
+    }
+    if going != started { flips += 1 }
+    // The turn at the closing vertex.
+    let c = pdx * (lines[first + 3] - lines[first + 1]) - pdy * (lines[first + 2] - lines[first])
+    let slack = 5.0e-5 * (hx - lx + hy - ly)
+    if c > slack { left = true }
+    if c < -slack { right = true }
+    let from = s.key
+    if flips <= 2 && !(left && right) {
+        for _ in 0..edges { s.e.keys.push(from) }
+        s.key += 1
+    } else {
+        // Runs of edges that head into one half plane cannot meet themselves.
+        let m: u32 = 15
+        for k in 0..edges {
+            let at = first + k * 4
+            let h = heading(lines[at + 2] - lines[at], lines[at + 3] - lines[at + 1])
+            m &= h
+            if m == 0 {
+                s.key += 1
+                m = h
+            }
+            s.e.keys.push(s.key)
+        }
+        s.key += 1
+    }
+    if lx < s.bx0 { s.bx0 = lx }
+    if ly < s.by0 { s.by0 = ly }
+    if hx > s.bx1 { s.bx1 = hx }
+    if hy > s.by1 { s.by1 = hy }
+    if first < SIMPLE_MAX * 4 { s.starts.push((first / 4).to_u32()) }
+    if s.apart {
+        let b = pixel_box(lx, ly, hx, hy)
+        if s.key != from + 1 || s.boxes.len() >= 8 {
+            s.apart = false
+        } else {
+            for o in s.boxes {
+                if !o.meet(b).is_empty() { s.apart = false }
+            }
+            s.boxes.push(b)
+        }
+    }
+}
+
+@inline fn pixel_box(x0: f32, y0: f32, x1: f32, y1: f32) -> geo.IRect {
+    geo.IRect { x0: std.f32.floor(x0).to_i32(), y0: std.f32.floor(y0).to_i32(), x1: std.f32.ceil(x1).to_i32(), y1: std.f32.ceil(y1).to_i32() }
+}
+
+/// Finishes the edges: box, shortcuts and, for big paths, the sort into bins.
+fn Sink.finish(move s: Sink) -> Edges {
+    let safe = s.apart
+    let e = std.mem.replace(mut s.e, Edges.new())
+    if e.lines.is_empty() { return e }
+    e.box = pixel_box(s.bx0, s.by0, s.bx1, s.by1)
+    e.safe = safe || is_simple(e.lines, e.keys, s.starts)
+    e.rect = e.lines.len() == 16 && is_rect(e.lines)
+    if e.lines.len() >= BIN_MIN * 4 { e.sort_bins() }
+    e
+}
+
+priv fn is_rect(l: [f32]) -> bool {
+    for i in 0..4 {
+        let k = i * 4
+        let flat = l[k + 1] == l[k + 3]
+        let up = l[k] == l[k + 2]
+        if flat == up { return false }
+        if i > 0 && flat == (l[k - 3] == l[k - 1]) { return false }
+    }
+    // Opposite sides run opposite ways, so it is one lap and not a fold.
+    (l[2] - l[0]) + (l[10] - l[8]) == 0.0 && (l[3] - l[1]) + (l[11] - l[9]) == 0.0
+}

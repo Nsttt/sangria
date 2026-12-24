@@ -1,0 +1,438 @@
+/// From tokens to a runnable program. The operand stack is followed symbolically, so stack operators cost nothing at run time,
+/// and both sides of an `if` become selections. Long programs are cut into fragments; equal fragments in a row become a loop.
+namespace color
+
+/// Programs with fewer tokens than this are one fragment.
+const SHORT: u64 = 400
+/// Nodes after which a fragment may end at the end of an `if`, and at any operator.
+const CUT_IF: u64 = 6
+const CUT_ANY: u64 = 64
+/// Integer rounds are cut every so many nodes, where every value on the stack is small.
+const CUT_INT: u64 = 16
+/// Hard limits against hostile programs.
+const MAX_NODES: u64 = 4_000_000
+/// Integers on both sides of this fit in 16 bits.
+const NARROW: f64 = 32767.0
+
+/// What is known of a value that lives between fragments.
+@derive(Copy) pub struct Var { kind: u8, lo: f64, hi: f64 }
+/// A place of the operand stack: variable `v`, or the constant `k` when `v` is NONE.
+@derive(Copy) pub struct Entry { v: u32, kind: u8, k: f64 }
+const NONE: u32 = 0xffff_ffff
+pub struct State { vars: Vec<Var>, stack: Vec<Entry>, ranged: bool }
+
+/// Fragment `frag` (or integer kernel instance `frag` when `narrow`) runs once; it comes from tokens `from..to`.
+@derive(Copy) pub struct Item { frag: u32, narrow: bool, from: u32, to: u32 }
+/// A fragment seen before: tokens `from..from + len` starting in state `state` give `frag` and lead to state `next`.
+@derive(Copy) pub struct Memo { state: u32, from: u32, len: u32, frag: u32, next: u32 }
+
+/// Where a fragment lies in `Compiler.code`, and what its values are after it.
+pub struct Frag { at: u64, len: u64, nodes: u64, hash: u64, ins: u32, outs: Vec<u32>, state: u32, before: u32 }
+
+pub struct Compiler {
+    t: Tokens
+    g: Graph
+    stack: Vec<u32>
+    /// Canonical text of every fragment: two words per node, then the stack before and after.
+    code: Vec<u64>
+    frags: Vec<Frag>
+    index: Map<u64, u32>
+    states: Vec<State>
+    state_index: Map<u64, u32>
+    items: Vec<Item>
+    memo: Vec<Memo>
+    narrow: Narrow
+    /// The stack depends on operands: run it with [[direct]].
+    complex: bool
+    /// A certain underflow or overflow of the stack.
+    broken: bool
+    final: u32
+    marks: Vec<u32>
+    work: Vec<u32>
+}
+
+/// Runs tokens `from..to` (no unpaired braces) on the graph.
+pub fn Compiler.block(mut c: Compiler, from: u64, to: u64, depth: u64) {
+    let at = from
+    while at < to && !c.complex && !c.broken {
+        at = c.step(at, depth)
+        if c.g.nodes.len() > MAX_NODES { c.complex = true }
+    }
+}
+/// Runs the token (or whole `if`) at `at` and returns the next one.
+pub fn Compiler.step(mut c: Compiler, at: u64, depth: u64) -> u64 {
+    let op = c.t.op[at]
+    let n = c.stack.len()
+    if op <= T_REAL {
+        if n >= MAX_STACK { c.fault(depth); return at + 1 }
+        let v = c.g.number(c.t.val[at])
+        c.stack.push(v)
+        return at + 1
+    }
+    if op == T_OPEN { return c.branch(at, depth) }
+    if op >= T_ADD {
+        if n < 2 { c.fault(depth); return at + 1 }
+        let v = c.g.apply(op, c.stack[n - 2], c.stack[n - 1])
+        c.stack[n - 2] = v
+        c.stack.truncate(n - 1)
+        return at + 1
+    }
+    if op >= T_ABS {
+        if n < 1 { c.fault(depth); return at + 1 }
+        let v = c.g.apply_one(op, c.stack[n - 1])
+        c.stack[n - 1] = v
+        return at + 1
+    }
+    match op {
+        T_TRUE | T_FALSE => {
+            if n >= MAX_STACK { c.fault(depth); return at + 1 }
+            let v = c.g.boolean(op == T_TRUE)
+            c.stack.push(v)
+        }
+        T_DUP => if n < 1 || n >= MAX_STACK { c.fault(depth) } else { c.stack.push(c.stack[n - 1]) }
+        T_POP => if n < 1 { c.fault(depth) } else { c.stack.truncate(n - 1) }
+        T_EXCH => if n < 2 { c.fault(depth) } else { c.stack.swap(n - 1, n - 2) }
+        T_COPY | T_INDEX => {
+            if n < 1 { c.fault(depth); return at + 1 }
+            let k = c.g.node(c.stack[n - 1])
+            if k.op != G_K { c.complex = true; return at + 1 }
+            if !(k.k >= 0.0) || k.k >= MAX_STACK.to_f64() { c.fault(depth); return at + 1 }
+            let m = k.k.to_u64()
+            c.stack.truncate(n - 1)
+            if op == T_INDEX {
+                if m + 2 > n { c.fault(depth); return at + 1 }
+                c.stack.push(c.stack[n - 2 - m])
+            } else {
+                if m + 1 > n || n - 1 + m > MAX_STACK { c.fault(depth); return at + 1 }
+                for i in 0..m { c.stack.push(c.stack[n - 1 - m + i]) }
+            }
+        }
+        _ => {
+            if n < 2 { c.fault(depth); return at + 1 }
+            let k = c.g.node(c.stack[n - 2])
+            let j = c.g.node(c.stack[n - 1])
+            if k.op != G_K || j.op != G_K { c.complex = true; return at + 1 }
+            c.stack.truncate(n - 2)
+            if !(k.k >= 0.0) || k.k > (n - 2).to_f64() { c.fault(depth); return at + 1 }
+            let m = k.k.to_u64()
+            let by = roll_amount(k.k, j.k)
+            if by == 0 { return at + 1 }
+            let low = n - 2 - m
+            if m == 3 {
+                let x = c.stack[low]
+                let y = c.stack[low + 1]
+                let z = c.stack[low + 2]
+                c.stack[low] = if by == 1 { z } else { y }
+                c.stack[low + 1] = if by == 1 { x } else { z }
+                c.stack[low + 2] = if by == 1 { y } else { x }
+            } else {
+                let old = c.stack.slice(low, n - 2)
+                for i in 0..m { c.stack[low + (i + by) % m] = old[i] }
+            }
+        }
+    }
+    at + 1
+}
+/// A stack fault that always happens condemns the program; one inside an `if` only matters when that side runs.
+pub fn Compiler.fault(mut c: Compiler, depth: u64) { if depth == 0 { c.broken = true } else { c.complex = true } }
+
+pub fn Compiler.branch(mut c: Compiler, at: u64, depth: u64) -> u64 {
+    let close = at + c.t.val[at].to_u64()
+    let two = c.t.op[close + 1] == T_OPEN
+    let last = if two { close + 1 + c.t.val[close + 1].to_u64() } else { close }
+    let next = last + 2
+    let n = c.stack.len()
+    if n < 1 {
+        c.fault(depth)
+        return next
+    }
+    let cond = c.g.condition(c.stack[n - 1])
+    c.stack.truncate(n - 1)
+    let known = c.g.node(cond)
+    if known.op == G_K {
+        if known.k != 0.0 { c.block(at + 1, close, depth) } else if two { c.block(close + 2, last, depth) }
+        return next
+    }
+    let before = c.stack.clone()
+    c.block(at + 1, close, depth + 1)
+    if c.complex || c.broken { return next }
+    let yes = std.mem.replace(mut c.stack, move before)
+    if two { c.block(close + 2, last, depth + 1) }
+    if c.complex || c.broken { return next }
+    if yes.len() != c.stack.len() {
+        c.complex = true
+        return next
+    }
+    for i in 0..yes.len() {
+        if yes[i] != c.stack[i] {
+            if (c.g.node(yes[i]).kind == BOOL) != (c.g.node(c.stack[i]).kind == BOOL) {
+                c.complex = true
+                return next
+            }
+            c.stack[i] = c.g.select(cond, yes[i], c.stack[i])
+        }
+    }
+    next
+}
+
+/// Starts a fragment in state `s`.
+pub fn Compiler.enter(mut c: Compiler, s: u32) {
+    c.g.clear()
+    c.stack.clear()
+    let i = s.to_u64()
+    for j in 0..c.states[i].stack.len() {
+        let e = c.states[i].stack[j]
+        let id = if e.v == NONE { if e.kind == BOOL { c.g.boolean(e.k != 0.0) } else { c.g.number(e.k) } } else {
+            let v = c.states[i].vars[e.v.to_u64()]
+            c.g.input(e.v, v.kind, v.lo, v.hi)
+        }
+        c.stack.push(id)
+    }
+}
+
+/// The state after the current fragment, and the nodes its new variables come from.
+pub fn Compiler.leave(mut c: Compiler, mut outs: Vec<u32>) -> State {
+    let s = State { vars: [], stack: [], ranged: true }
+    outs.clear()
+    for id in c.stack {
+        let n = c.g.node(id)
+        if n.op == G_K {
+            s.stack.push(Entry { v: NONE, kind: n.kind, k: n.k })
+        } else {
+            let v: u64 = 0
+            while v < outs.len() && outs[v] != id { v += 1 }
+            if v == outs.len() {
+                outs.push(id)
+                s.vars.push(Var { kind: n.kind, lo: n.lo, hi: n.hi })
+                if !is_narrow(n) { s.ranged = false }
+            }
+            s.stack.push(Entry { v: v.to_u32(), kind: n.kind, k: 0.0 })
+        }
+    }
+    if s.vars.is_empty() { s.ranged = false }
+    // Bounds that change in every round would hide equal fragments, so they only survive in integer code.
+    if !s.ranged { for v in mut s.vars { v = Var { kind: v.kind, lo: std.f64.NEG_INFINITY, hi: std.f64.INFINITY } } }
+    s
+}
+@inline priv fn is_narrow(n: Node) -> bool { n.kind == INT && n.lo >= -NARROW && n.hi <= NARROW }
+
+pub fn State.words(s: State, mut out: Vec<u64>) {
+    out.push(s.stack.len())
+    for e in s.stack {
+        out.push((e.v.to_u64() << 8) | e.kind.to_u64())
+        out.push(e.k.to_bits())
+    }
+}
+priv fn hash_words(w: [u64]) -> u64 {
+    let h: u64 = 0x1234_5678_9abc_def1
+    for x in w { h = stir(h, x) }
+    h
+}
+pub fn Compiler.state_id(mut c: Compiler, move s: State) -> u32 {
+    let w: Vec<u64> = []
+    s.words(mut w)
+    let h = stir(hash_words(w), if s.ranged { c.states.len() + 1 } else { 0 })
+    if !s.ranged {
+        if c.state_index.lookup(h) is .Some(at) {
+            let o: Vec<u64> = []
+            c.states[at.to_u64()].words(mut o)
+            if o.view_of().eq(w) && !c.states[at.to_u64()].ranged { return at }
+        }
+        c.state_index.insert(h, c.states.len().to_u32())
+    }
+    c.states.push(move s)
+    (c.states.len() - 1).to_u32()
+}
+
+/// Writes the current graph in canonical order (operands first, from the bottom of the stack up) and finds or makes its fragment.
+pub fn Compiler.fragment(mut c: Compiler, before: u32, outs: Vec<u32>, move after: State) -> u32 {
+    let at = c.code.len()
+    c.marks.clear()
+    for _ in 0..c.g.nodes.len() { c.marks.push(NONE) }
+    let count: u32 = 0
+    for o in outs {
+        c.work.clear()
+        c.work.push(o)
+        while !c.work.is_empty() {
+            let id = c.work[c.work.len() - 1]
+            let i = id.to_u64()
+            if c.marks[i] != NONE {
+                c.work.truncate(c.work.len() - 1)
+                continue
+            }
+            let n = c.g.nodes[i]
+            let ready = true
+            if n.op != G_IN && n.op != G_K {
+                if n.op == G_SEL && c.marks[n.c.to_u64()] == NONE { c.work.push(n.c); ready = false }
+                if c.marks[n.b.to_u64()] == NONE { c.work.push(n.b); ready = false }
+                if c.marks[n.a.to_u64()] == NONE { c.work.push(n.a); ready = false }
+            }
+            if !ready { continue }
+            c.work.truncate(c.work.len() - 1)
+            c.marks[i] = count
+            count += 1
+            if n.op == G_IN {
+                c.code.push(pack(n.op, n.kind, n.a, 0))
+                c.code.push(0)
+            } else if n.op == G_K {
+                c.code.push(pack(n.op, n.kind, 0, 0))
+                c.code.push(n.k.to_bits())
+            } else {
+                c.code.push(pack(n.op, n.kind, c.marks[n.a.to_u64()], c.marks[n.b.to_u64()]))
+                c.code.push(if n.op == G_SEL { c.marks[n.c.to_u64()].to_u64() } else { 0 })
+            }
+        }
+    }
+    let ins = c.states[before.to_u64()].vars.len().to_u32()
+    let list: Vec<u32> = []
+    for o in outs { list.push(c.marks[o.to_u64()]) }
+    // What is known after a fragment depends on what was known before it, so the state is part of its text.
+    c.code.push(before.to_u64())
+    c.states[before.to_u64()].words(mut c.code)
+    after.words(mut c.code)
+    for o in list { c.code.push(o.to_u64()) }
+    let len = c.code.len() - at
+    let h = hash_words(c.code[at..at + len])
+    if c.index.lookup(h) is .Some(f) {
+        let o = c.frags[f.to_u64()].at
+        if c.frags[f.to_u64()].len == len && c.code[o..o + len].eq(c.code[at..at + len]) {
+            c.code.truncate(at)
+            return f
+        }
+    }
+    let id = c.frags.len().to_u32()
+    c.index.insert(h, id)
+    let next = c.state_id(move after)
+    c.frags.push(Frag { at: at, len: len, nodes: count.to_u64(), hash: h, ins: ins, outs: move list, state: next, before: before })
+    id
+}
+@inline priv fn pack(op: u8, kind: u8, a: u32, b: u32) -> u64 { op.to_u64() | (kind.to_u64() << 6) | (a.to_u64() << 8) | (b.to_u64() << 36) }
+
+/// Cuts the program into fragments. Leaves the number of the last state in `last`.
+pub fn Compiler.run(mut c: Compiler, move first: State) {
+    let end = c.t.op.len() - 1
+    let short = end < SHORT
+    // Never found again by `state_id`: its bounds come from /Domain.
+    c.states.push(move first)
+    let state = (c.states.len() - 1).to_u32()
+    c.final = state
+    let at: u64 = 1
+    let outs: Vec<u32> = []
+    while at < end && !c.complex && !c.broken {
+        let ranged = c.states[state.to_u64()].ranged
+        if !ranged && c.recall(state, at, end) is .Some(m) {
+            c.items.push(Item { frag: m.frag, narrow: false, from: at.to_u32(), to: at.to_u32() + m.len })
+            at += m.len.to_u64()
+            state = m.next
+            c.final = state
+            continue
+        }
+        let from = at
+        c.enter(state)
+        let depth = c.stack.len()
+        while at < end && !c.complex && !c.broken {
+            let op = c.t.op[at]
+            at = c.step(at, 0)
+            if short { continue }
+            let size = c.g.nodes.len()
+            if size > MAX_NODES { c.complex = true }
+            if op == T_OPEN && size >= CUT_IF + depth { break }
+            if size >= CUT_ANY && (c.stack.len() <= depth + 4 || size >= 2 * CUT_ANY) { break }
+            if op >= T_ADD && c.stack.len() <= depth && (size >= CUT_INT || !ranged) && c.all_narrow() && (!ranged || c.cost() >= CUT_INT) { break }
+        }
+        if c.complex || c.broken { return }
+        let after = c.leave(mut outs)
+        if ranged && !short && c.lower_narrow(state, outs) {
+            c.items.push(Item { frag: (c.narrow.instances.len() - 1).to_u32(), narrow: true, from: from.to_u32(), to: at.to_u32() })
+            state = c.state_id(move after)
+            c.final = state
+            continue
+        }
+        c.narrow.valid = false
+        let f = c.fragment(state, outs, move after)
+        c.items.push(Item { frag: f, narrow: false, from: from.to_u32(), to: at.to_u32() })
+        let next = c.frags[f.to_u64()].state
+        if !ranged && c.memo.len() < 4096 { c.memo.push(Memo { state: state, from: from.to_u32(), len: (at - from).to_u32(), frag: f, next: next }) }
+        state = next
+        c.final = state
+    }
+}
+/// Operators in the current graph.
+pub fn Compiler.cost(c: Compiler) -> u64 {
+    let n: u64 = 0
+    for x in c.g.nodes { if x.op > G_K { n += 1 } }
+    n
+}
+pub fn Compiler.all_narrow(c: Compiler) -> bool {
+    for id in c.stack { if !is_narrow(c.g.node(id)) { return false } }
+    !c.stack.is_empty()
+}
+/// The latest fragments that began with the same tokens in the same state.
+pub fn Compiler.recall(c: Compiler, state: u32, at: u64, end: u64) -> Option<Memo> {
+    let i = c.memo.len()
+    let tries: u64 = 0
+    let least = if i > 64 { i - 64 } else { 0 }
+    while i > least && tries < 24 {
+        i -= 1
+        let m = c.memo[i]
+        if m.state != state { continue }
+        tries += 1
+        let len = m.len.to_u64()
+        let from = m.from.to_u64()
+        if at + len > end { continue }
+        if c.t.op[from] == c.t.op[at] && c.t.op[from..from + len].eq(c.t.op[at..at + len]) && c.t.val.view_of()[from..from + len].eq(c.t.val.view_of()[at..at + len]) { return .Some(m) }
+    }
+    .None
+}
+
+/// Longest period, in fragments, that is looked for.
+const MAX_PERIOD: u64 = 8
+/// Fewest rounds that make a loop.
+const MIN_ROUNDS: u64 = 4
+
+/// Runs of repeated fragments as (first item, period, rounds); every item outside a run has period and rounds 1.
+pub fn Compiler.runs(c: Compiler) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let n = c.items.len()
+    let i: u64 = 0
+    while i < n {
+        let best: u64 = 1
+        let rounds: u64 = 1
+        if !c.items[i].narrow {
+            for q in 1..MAX_PERIOD + 1 {
+                let r = i + q
+                while r < n && !c.items[r].narrow && c.items[r].frag == c.items[r - q].frag { r += 1 }
+                let k = (r - i) / q
+                if k >= MIN_ROUNDS && k * q > best * rounds + q && k * q > 1 {
+                    // A longer period only helps when it covers more.
+                    best = q
+                    rounds = k
+                }
+            }
+        }
+        // The state must come back to where it began.
+        if rounds > 1 {
+            let a = c.frags[c.items[i].frag.to_u64()].before
+            let b = c.frags[c.items[i + best - 1].frag.to_u64()].state
+            if a != b || c.states[a.to_u64()].ranged {
+                best = 1
+                rounds = 1
+            }
+        }
+        out.push((i, best, rounds))
+        i += best * rounds
+    }
+    out
+}
+/// One fragment for the tokens of `q` consecutive ones.
+pub fn Compiler.fuse(mut c: Compiler, first: u64, q: u64) -> u32 {
+    if q == 1 { return c.items[first].frag }
+    let before = c.frags[c.items[first].frag.to_u64()].before
+    c.enter(before)
+    let from = c.items[first].from.to_u64()
+    let to = c.items[first + q - 1].to.to_u64()
+    c.block(from, to, 0)
+    let outs: Vec<u32> = []
+    let after = c.leave(mut outs)
+    c.fragment(before, outs, move after)
+}

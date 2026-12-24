@@ -1,0 +1,327 @@
+/// The DEFLATE symbol loops. One body serves both forms of output: bytes, and 16-bit cells whose
+/// values from `MARK` up stand for "byte `v - MARK` of the 32 KiB window I do not know yet".
+namespace codec
+
+/// Bytes past the last position a loop may start a step from.
+priv const SLACK: u64 = 2048
+priv const MARK: u64 = 0x8000
+
+priv fn build_repeat() -> [u8; 256] {
+    let t = [0u8; 256]
+    for d in 1..16u64 {
+        for i in 0..16u64 { t[d * 16 + i] = (i % d).to_u8() }
+    }
+    t
+}
+/// For each period 1..=15, the shuffle that repeats it over 16 bytes.
+priv const REPEAT: [u8; 256] = build_repeat()
+
+/// Copies `len` bytes from `dist` bytes back, writing up to 63 bytes past the end.
+@inline(always)
+@overflow(wrap)
+priv fn copy_back(mut dst: [u8], at: u64, dist: u64, len: u64) {
+    let to = at
+    let end = at + len
+    let from = at - dist
+    if dist >= 32 {
+        while to < end && from < end {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from), mut dst, to)
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 32), mut dst, to + 32)
+            from += 64
+            to += 64
+        }
+    } else if dist >= 16 {
+        while to < end && from < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, from), mut dst, to)
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, from + 16), mut dst, to + 16)
+            from += 32
+            to += 32
+        }
+    } else {
+        let lane = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, from), std.simd.u8x16.load(REPEAT, (dist & 15) * 16))
+        let step = 16 - (PERIOD_REST[dist & 15].to_u64() & 7)
+        while to < end {
+            std.simd.u8x16.store(lane, mut dst, to)
+            std.simd.u8x16.store(lane, mut dst, to + step)
+            to += step * 2
+        }
+    }
+}
+/// `16 % d`.
+priv const PERIOD_REST: [u8; 16] = [0, 0, 0, 1, 0, 1, 4, 2, 0, 7, 6, 5, 4, 3, 2, 1]
+
+/// Spreads two literal bytes over two 16-bit cells.
+@inline(always)
+@overflow(wrap)
+priv fn spread(lits: u64) -> u32 { ((lits & 0xff) | ((lits & 0xff00) << 8)).to_u32() }
+
+/// Decodes bytes until `dst` has less than `SLACK` left, the input runs short, or a code needs
+/// `step_slow`. The state it leaves is always between two symbols. Limits are spelled as plain
+/// numbers and every call gets `dst[0..dlen]`: that is what lets the compiler prove away every
+/// bounds check in the loop.
+@inline(never)
+@overflow(wrap)
+priv fn fast_bytes(input: [u8], mut bits: Bits, take: [u8], plan: [u64], dist: [u64], mask: u64, dmask: u64, mut dst: [u8], mut pos_io: u64) {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if in_len < 8 || in_len > (1u64 << 60) || dlen < 2048 || dlen > (1u64 << 60) { return }
+    if mask >= 4096 || dmask >= 1024 || take.len() <= mask || plan.len() <= mask || dist.len() <= dmask { return }
+    let in_safe = in_len - 8
+    let safe = dlen - 2048
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = pos_io
+    if at > in_safe || pos > safe || count > 63 { return }
+    buffer |= std.bytes.load_u64_le(input, at) << count
+    at += (63 ^ count) >> 3
+    count |= 56
+    let t = take[buffer & mask].to_u64()
+    while pos <= safe && at <= in_safe {
+        // The whole of `word` is the stream's next 64 bits: two steps take at most 50, so the
+        // index of the following entry is always real.
+        let word = buffer | (std.bytes.load_u64_le(input, at) << (count & 63))
+        at += (63 ^ (count & 63)) >> 3
+        count |= 56
+        let p = plan[buffer & mask]
+        let x = ((p >> 14) & 0x7fff) + ((word >> (p & 63)) & (p >> 51))
+        let p1 = pos + ((p >> 12) & 3)
+        let w2 = word >> (t & 63)
+        if t < 128 {
+            let t2 = take[w2 & mask].to_u64()
+            if x > p1 {
+                if (p & 0xfc0) != 0 { buffer = word; break }
+                // Literals at the very start, with nothing behind them to copy idly.
+                std.bytes.store_u16_le_slice(mut dst, pos, (p >> 29).to_u16())
+                pos = p1
+                count -= t
+                buffer = w2
+                t = t2
+                continue
+            }
+            // Literals first: the match may start among them.
+            std.bytes.store_u16_le_slice(mut dst, pos, (p >> 29).to_u16())
+            let a1 = std.simd.u8x32.load(dst, p1 - x)
+            std.simd.u8x32.store(a1, mut dst, p1)
+            pos = p1 + ((p >> 6) & 63)
+            count -= t
+            if t2 < 128 {
+                let q = plan[w2 & mask]
+                let w3 = w2 >> (t2 & 63)
+                let t3 = take[w3 & mask].to_u64()
+                let y = ((q >> 14) & 0x7fff) + ((w2 >> (q & 63)) & (q >> 51))
+                let p2 = pos + ((q >> 12) & 3)
+                if y > p2 {
+                    buffer = w2
+                    t = t2
+                    continue
+                }
+                std.bytes.store_u16_le_slice(mut dst, pos, (q >> 29).to_u16())
+                let a2 = std.simd.u8x32.load(dst, p2 - y)
+                std.simd.u8x32.store(a2, mut dst, p2)
+                pos = p2 + ((q >> 6) & 63)
+                count -= t2
+                buffer = w3
+                t = t3
+            } else {
+                buffer = w2
+                t = t2
+            }
+            continue
+        }
+        if t >= 192 { buffer = word; break }
+        let d = dist[w2 & dmask]
+        if (d & 0x1000) != 0 { buffer = word; break }
+        let len = x & 511
+        let back = ((d >> 14) & 0x7fff) + ((w2 >> (d & 63)) & (d >> 51))
+        if back > p1 { buffer = word; break }
+        std.bytes.store_u16_le_slice(mut dst, pos, (p >> 29).to_u16())
+        buffer = w2 >> ((d >> 6) & 63)
+        count -= t + (d >> 6)
+        t = take[buffer & mask].to_u64()
+        if back >= 32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, p1 - back), mut dst, p1)
+            if len > 32 { copy_long(mut dst[0..dlen], p1 + 32, back, len - 32) }
+        } else {
+            copy_near(mut dst[0..dlen], p1, back, len)
+        }
+        pos = p1 + len
+    }
+    bits = Bits { at, buffer, count: count & 63 }
+    pos_io = pos
+}
+
+/// The same loop over 16-bit cells. Positions count bytes of `dst`.
+@inline(never)
+@overflow(wrap)
+priv fn fast_cells(input: [u8], mut bits: Bits, take: [u8], plan: [u64], dist: [u64], mask: u64, dmask: u64, mut dst: [u8], mut pos_io: u64) {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if in_len < 8 || in_len > (1u64 << 60) || dlen < 2048 || dlen > (1u64 << 60) { return }
+    if mask >= 4096 || dmask >= 1024 || take.len() <= mask || plan.len() <= mask || dist.len() <= dmask { return }
+    let in_safe = in_len - 8
+    let safe = dlen - 2048
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = pos_io * 2
+    if at > in_safe || pos > safe || count > 63 { return }
+    buffer |= std.bytes.load_u64_le(input, at) << count
+    at += (63 ^ count) >> 3
+    count |= 56
+    let t = take[buffer & mask].to_u64()
+    while pos <= safe && at <= in_safe {
+        let word = buffer | (std.bytes.load_u64_le(input, at) << (count & 63))
+        at += (63 ^ (count & 63)) >> 3
+        count |= 56
+        let p = plan[buffer & mask]
+        let x = ((p >> 14) & 0x7fff) + ((word >> (p & 63)) & (p >> 51))
+        let p1 = pos + ((p >> 12) & 3) * 2
+        let w2 = word >> (t & 63)
+        if t < 128 {
+            if x * 2 > p1 { buffer = word; break }
+            let from = p1 - x * 2
+            std.bytes.store_u32_le_slice(mut dst, pos, spread(p >> 29))
+            let a = std.simd.u8x32.load(dst, from)
+            std.simd.u8x32.store(a, mut dst, p1)
+            if (p & 0xfc0) > 0x400 { std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 32), mut dst, p1 + 32) }
+            pos = p1 + ((p >> 6) & 63) * 2
+            count -= t
+            t = take[w2 & mask].to_u64()
+            if t < 128 {
+                let q = plan[w2 & mask]
+                let w3 = w2 >> (t & 63)
+                let y = ((q >> 14) & 0x7fff) + ((w2 >> (q & 63)) & (q >> 51))
+                let p2 = pos + ((q >> 12) & 3) * 2
+                if y * 2 > p2 { buffer = w2; break }
+                let from2 = p2 - y * 2
+                std.bytes.store_u32_le_slice(mut dst, pos, spread(q >> 29))
+                let a2 = std.simd.u8x32.load(dst, from2)
+                std.simd.u8x32.store(a2, mut dst, p2)
+                if (q & 0xfc0) > 0x400 { std.simd.u8x32.store(std.simd.u8x32.load(dst, from2 + 32), mut dst, p2 + 32) }
+                pos = p2 + ((q >> 6) & 63) * 2
+                count -= t
+                buffer = w3
+                t = take[w3 & mask].to_u64()
+            } else {
+                buffer = w2
+            }
+            continue
+        }
+        if t >= 192 { buffer = word; break }
+        let d = dist[w2 & dmask]
+        if (d & 0x1000) != 0 { buffer = word; break }
+        let len = (x & 511) * 2
+        let back = (((d >> 14) & 0x7fff) + ((w2 >> (d & 63)) & (d >> 51))) * 2
+        if back > p1 { buffer = word; break }
+        std.bytes.store_u32_le_slice(mut dst, pos, spread(p >> 29))
+        buffer = w2 >> ((d >> 6) & 63)
+        count -= t + (d >> 6)
+        t = take[buffer & mask].to_u64()
+        if back >= 32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, p1 - back), mut dst, p1)
+            if len > 32 { copy_long(mut dst[0..dlen], p1 + 32, back, len - 32) }
+        } else {
+            copy_near(mut dst[0..dlen], p1, back, len)
+        }
+        pos = p1 + len
+    }
+    bits = Bits { at, buffer, count: count & 63 }
+    pos_io = pos >> 1
+}
+
+/// The rest of a match at least 32 bytes back.
+@inline(never)
+@overflow(wrap)
+priv fn copy_long(mut dst: [u8], at: u64, dist: u64, len: u64) {
+    copy_back(mut dst, at, dist, len)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn copy_near(mut dst: [u8], at: u64, dist: u64, len: u64) {
+    copy_back(mut dst, at, dist, len)
+}
+
+@derive(Copy, Eq)
+priv enum Step { Going, BlockEnd, Bad }
+
+/// Decodes one symbol, or one table entry, with every check: near the ends, for wide codes, and for the end of block.
+@overflow(wrap)
+priv fn step_slow(input: [u8], mut bits: Bits, take: [u8], plan: [u64], mask: u64, lits: Canon, dists: Canon, mut dst: [u8], mut pos: u64, wide: bool) -> Step {
+    let sh: u64 = if wide { 1 } else { 0 }
+    let b = bits
+    refill(input, mut b)
+    let slot = b.buffer & mask
+    let whole = take[slot].to_u64()
+    if whole > 0 && whole < 128 && whole <= b.count {
+        // A table entry that is all there: up to two literals, then perhaps a short match.
+        let p = plan[slot]
+        let n = (p >> 12) & 3
+        let run = (p >> 6) & 63
+        let back = ((p >> 14) & 0x7fff) + ((b.buffer >> (p & 63)) & (p >> 51))
+        if run == 0 || back <= pos + n {
+            if n > 0 { put_literal(mut dst, pos, (p >> LITS_AT).to_u8(), wide) }
+            if n > 1 { put_literal(mut dst, pos + 1, (p >> (LITS_AT + 8)).to_u8(), wide) }
+            pos += n
+            if run > 0 { copy_exact(mut dst, pos << sh, back << sh, run << sh) }
+            pos += run
+            bits = Bits { at: b.at, buffer: b.buffer >> whole, count: b.count - whole }
+            return .Going
+        }
+    }
+    let hit = canon_find(lits, b.buffer)
+    let used = hit & 15
+    let sym = hit >> 8
+    if hit == 0 || used > b.count { return .Bad }
+    if sym <= 256 {
+        if sym < 256 {
+            put_literal(mut dst, pos, sym.to_u8(), wide)
+            pos += 1
+        }
+        bits = Bits { at: b.at, buffer: b.buffer >> used, count: b.count - used }
+        return if sym == 256 { .BlockEnd } else { .Going }
+    }
+    if sym > 285 { return .Bad }
+    let extra = LEN_EXTRA[sym - 257].to_u64()
+    let len = LEN_BASE[sym - 257].to_u64()
+    if used + extra > b.count { return .Bad }
+    len += (b.buffer >> used) & ((1u64 << extra) - 1)
+    b.buffer >>= used + extra
+    b.count -= used + extra
+    let far = canon_find(dists, b.buffer)
+    let dsym = far >> 8
+    if far == 0 || dsym > 29 { return .Bad }
+    let dused = far & 15
+    let dextra = DIST_EXTRA[dsym].to_u64()
+    let back = DIST_BASE[dsym].to_u64()
+    if dused + dextra > b.count { return .Bad }
+    back += (b.buffer >> dused) & ((1u64 << dextra) - 1)
+    if back > pos { return .Bad }
+    b.buffer >>= dused + dextra
+    b.count -= dused + dextra
+    copy_exact(mut dst, pos << sh, back << sh, len << sh)
+    pos += len
+    bits = b
+    .Going
+}
+
+@inline
+@overflow(wrap)
+priv fn put_literal(mut dst: [u8], pos: u64, v: u8, wide: bool) {
+    if wide {
+        std.bytes.store_u16_le_slice(mut dst, pos * 2, v.to_u16())
+    } else {
+        dst[pos] = v
+    }
+}
+
+/// Like `copy_back`, but reads only what the match names, so it can sit at the very start.
+@overflow(wrap)
+priv fn copy_exact(mut dst: [u8], at: u64, dist: u64, len: u64) {
+    if at >= 32 && at + 1024 <= dst.len() {
+        copy_back(mut dst, at, dist, len)
+        return
+    }
+    for i in at..at + len { dst[i] = dst[i - dist] }
+}

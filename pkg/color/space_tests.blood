@@ -1,0 +1,140 @@
+namespace color
+
+priv fn near(a: [f32; 3], r: f32, g: f32, b: f32, levels: f32) -> bool {
+    (a[0] * 255.0 - r).abs() <= levels && (a[1] * 255.0 - g).abs() <= levels && (a[2] * 255.0 - b).abs() <= levels
+}
+priv fn linear(move from: Vec<f64>, move to: Vec<f64>) -> Func { .Expo { domain: [0.0, 1.0], range: [], c0: from, c1: to, n: 1.0 } }
+
+test "Lab grays do not depend on the white point and colors come out right" {
+    let whites: [[f64; 3]; 3] = [[0.9505, 1.0, 1.089], [0.9642, 1.0, 0.8249], [1.0, 1.0, 1.0]]
+    for w in whites {
+        let s = Space.Lab { white: w.to_vec(), range: [-128.0, 127.0, -128.0, 127.0] }
+        assert near(s.rgb([60.0, 0.0, 0.0]), 145.0, 145.0, 145.0, 1.0)
+        assert near(s.rgb([100.0, 0.0, 0.0]), 255.0, 255.0, 255.0, 1.0)
+        assert near(s.rgb([0.0, 0.0, 0.0]), 0.0, 0.0, 0.0, 1.0)
+    }
+    // sRGB red is Lab (54.29, 80.81, 69.89) under D50.
+    let d50 = Space.Lab { white: [0.9642, 1.0, 0.8249], range: [-128.0, 127.0, -128.0, 127.0] }
+    assert near(d50.rgb([54.29, 80.81, 69.89]), 255.0, 0.0, 0.0, 3.0)
+    assert d50.decode(8).view_of().eq([0.0, 100.0, -128.0, 127.0, -128.0, 127.0])
+    assert d50.initial().view_of().eq([0.0, 0.0, 0.0])
+}
+test "CalRGB with the primaries of sRGB is close to sRGB, and CalGray follows its gamma" {
+    let s = Space.CalRgb { gamma: [2.2, 2.2, 2.2], matrix: [0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505], white: [0.9505, 1.0, 1.089] }
+    assert near(s.rgb([1.0, 0.5, 0.25]), 255.0, 127.0, 63.0, 5.0)
+    assert near(s.rgb([1.0, 1.0, 1.0]), 255.0, 255.0, 255.0, 1.0)
+    let g = Space.CalGray { gamma: 1.0 }
+    assert near(g.rgb([0.2140]), 127.5, 127.5, 127.5, 1.0)
+}
+test "DeviceCMYK looks like ink on paper" {
+    let s = Space.Cmyk
+    assert near(s.rgb([0.0, 0.0, 0.0, 0.0]), 255.0, 255.0, 255.0, 0.5)
+    assert near(s.rgb([1.0, 1.0, 1.0, 1.0]), 0.0, 0.0, 0.0, 0.5)
+    assert near(s.rgb([0.0, 0.0, 0.0, 1.0]), 35.0, 31.0, 32.0, 1.0)
+    assert near(s.rgb([1.0, 0.0, 0.0, 0.0]), 0.0, 174.0, 239.0, 1.0)
+    assert near(s.rgb([0.0, 1.0, 1.0, 0.0]), 237.0, 28.0, 36.0, 1.0)
+    assert s.initial().view_of().eq([0.0, 0.0, 0.0, 1.0])
+}
+test "bulk conversion gives the same colors as one at a time" {
+    let spaces: Vec<Space> = [
+        .Gray, .Rgb, .Cmyk, .CalGray { gamma: 1.8 }, .Lab { white: [0.95, 1.0, 1.09], range: [-100.0, 100.0, -100.0, 100.0] }
+        .CalRgb { gamma: [1.8, 1.8, 1.8], matrix: [0.45, 0.24, 0.03, 0.3, 0.7, 0.1, 0.2, 0.06, 0.96], white: [0.95, 1.0, 1.09] }
+        .Tint { n: 1, alt: Box.new(Space.Rgb), func: Box.new(linear([1.0, 1.0, 1.0], [1.0, 0.5, 0.0])), none: false }
+        .Tint {
+            n: 2, alt: Box.new(Space.Cmyk)
+            func: Box.new(Func.Calc { domain: [0.0, 1.0, 0.0, 1.0], range: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], prog: Program.compile_in("{ 2 copy mul 3 1 roll 0 }", [0.0, 1.0, 0.0, 1.0], 4)? })
+            none: false
+        }
+        .Icc { n: 4, alt: Box.new(Space.Cmyk), profile: [] }
+    ]
+    let r = std.rand.seeded(5)
+    for s in spaces {
+        let n = s.comps().to_u64()
+        let src: Vec<u8> = []
+        for i in 0..3000u64 { src.push(if i < n * 40 { 200 } else { r.below(256).to_u8() }) }
+        let count = 3000 / n
+        let out: Vec<u8> = []
+        s.rgb8(src, count, mut out)
+        assert out.len() == 3 * count
+        let d = s.decode(8)
+        let worst: i32 = 0
+        for i in 0..count {
+            let c: Vec<f64> = []
+            for k in 0..n { c.push(d[2 * k] + (d[2 * k + 1] - d[2 * k]) * src[i * n + k].to_f64() / 255.0) }
+            let v = s.rgb(c)
+            for k in 0..3u64 { worst = std.num.max(worst, (level(v[k]).to_i32() - out[3 * i + k].to_i32()).abs()) }
+        }
+        assert worst <= 1
+    }
+}
+test "Indexed clamps its index and survives a short table" {
+    let s = Space.Indexed { base: Box.new(Space.Rgb), hival: 1, table: [255, 0, 0, 0, 0, 255] }
+    assert near(s.rgb([-3.0]), 255.0, 0.0, 0.0, 0.0)
+    assert near(s.rgb([7.0]), 0.0, 0.0, 255.0, 0.0)
+    let out: Vec<u8> = []
+    s.rgb8([0, 1, 200], 3, mut out)
+    assert out.view_of().eq([255, 0, 0, 0, 0, 255, 0, 0, 255])
+    assert s.decode(4).view_of().eq([0.0, 15.0])
+    let short = Space.Indexed { base: Box.new(Space.Cmyk), hival: 255, table: [0, 0] }
+    assert near(short.rgb([90.0]), 255.0, 255.0, 255.0, 1.0)
+    // Too few samples do not trap.
+    s.rgb8([1], 4, mut out)
+    assert out.len() == 12
+}
+priv fn put32(mut v: Vec<u8>, x: u32) { v.push_u32_be(x) }
+/// A matrix profile with one gamma and the given columns (D50).
+priv fn profile(space: u32, gamma: f64, cols: [[f64; 3]; 3]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(128, 0)
+    v.put_u32_be(16, space)
+    v.put_u32_be(20, SIG_XYZ)
+    v.put_u32_be(36, 0x61637370)
+    let tags: [u32; 7] = [0x7258595a, 0x6758595a, 0x6258595a, 0x72545243, 0x67545243, 0x62545243, 0x6b545243]
+    put32(mut v, 7)
+    for i in 0..7u64 {
+        put32(mut v, tags[i])
+        put32(mut v, (216 + i * 20).to_u32())
+        put32(mut v, 20)
+    }
+    for i in 0..3u64 {
+        put32(mut v, SIG_XYZ)
+        put32(mut v, 0)
+        for k in 0..3u64 { put32(mut v, (cols[i][k] * 65536.0).to_i32().to_u32()) }
+    }
+    for _ in 0..4 {
+        put32(mut v, 0x63757276)
+        put32(mut v, 0)
+        put32(mut v, 1)
+        put32(mut v, (gamma * 256.0).to_u32() << 16)
+        put32(mut v, 0)
+    }
+    v
+}
+test "ICC: sRGB-like profiles are device RGB, wide ones are converted, gray and Lab are noticed" {
+    let srgb: [[f64; 3]; 3] = [[0.4361, 0.2225, 0.0139], [0.3851, 0.7169, 0.0971], [0.1431, 0.0606, 0.7141]]
+    let adobe: [[f64; 3]; 3] = [[0.6097, 0.3111, 0.0195], [0.2053, 0.6257, 0.0609], [0.1492, 0.0632, 0.7446]]
+    assert icc_model(profile(SIG_RGB, 2.2, srgb), 3) is .Device
+    let wide = Space.Icc { n: 3, alt: Box.new(Space.Rgb), profile: profile(SIG_RGB, 2.2, adobe) }
+    assert near(wide.rgb([1.0, 1.0, 1.0]), 255.0, 255.0, 255.0, 2.0)
+    assert near(wide.rgb([0.5, 0.5, 0.5]), 127.0, 127.0, 127.0, 3.0)
+    // Adobe RGB (0.5, 0.25, 0.25) is more saturated in sRGB.
+    let c = wide.rgb([0.5, 0.25, 0.25])
+    assert c[0] > 0.55 && c[1] < 0.25
+    let out: Vec<u8> = []
+    wide.rgb8([128, 64, 64, 255, 255, 255], 2, mut out)
+    assert (out[0].to_i32() - level(c[0]).to_i32()).abs() <= 2 && out[3] >= 253
+    let linear = Space.Icc { n: 1, alt: Box.new(Space.Gray), profile: profile(SIG_GRAY, 1.0, srgb) }
+    assert near(linear.rgb([0.2140]), 127.5, 127.5, 127.5, 1.5)
+    let lab = Space.Icc { n: 3, alt: Box.new(Space.Rgb), profile: profile(SIG_LAB, 1.0, srgb) }
+    assert near(lab.rgb([60.0, 0.0, 0.0]), 145.0, 145.0, 145.0, 1.0) && lab.decode(8)[1] == 100.0
+    // Damage: every truncation and some noise.
+    let whole = profile(SIG_RGB, 2.2, adobe)
+    for n in 0..whole.len() { let _ = icc_model(whole.view_of()[0..n], 3) }
+    let r = std.rand.seeded(9)
+    for _ in 0..300 {
+        let bad = whole.clone()
+        for _ in 0..6 { bad[128 + r.below(bad.len() - 128)] = r.below(256).to_u8() }
+        let s = Space.Icc { n: 3, alt: Box.new(Space.Rgb), profile: bad }
+        let _ = s.rgb([0.3, 0.6, 0.9])
+    }
+    assert whole.len() > 200
+}
