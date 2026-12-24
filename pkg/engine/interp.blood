@@ -1070,7 +1070,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
 
 /// BI ... ID data EI. Returns the position after EI.
 fn Ctx.inline_image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], at: u64, s: State, depth: u32) -> u64 needs { std.tasks.Tasks, std.sys.Fs } {
-    let (o, p) = d.parse_inline(src, at)
+    let (o, p) = d.parse_image_dict(src, at)
     if !is_dict(o) { return std.num.max(p, at) }
     let i = p
     if i < src.len() && CLASS[src[i].to_u64()] == 1 { if src[i] == 13 && i + 1 < src.len() && src[i + 1] == 10 { i += 1 }; i += 1 }
