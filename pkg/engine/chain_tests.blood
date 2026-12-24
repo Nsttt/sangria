@@ -1,0 +1,171 @@
+namespace engine
+
+fn arcs(x: f64, y: f64, r: f64, n: u64, squash: f64, turn: f64) -> geo.Path {
+    let p = geo.Path.new()
+    let k = 4.0 / 3.0 * std.f64.tan(1.5707963267948966 / n.to_f64())
+    let step = 6.283185307179586 / n.to_f64()
+    p.move_to(x + r * squash * std.f64.cos(turn), y + r * std.f64.sin(turn))
+    for i in 0..n {
+        let a = turn + step * i.to_f64()
+        let b = a + step
+        let (c0, s0, c1, s1) = (std.f64.cos(a), std.f64.sin(a), std.f64.cos(b), std.f64.sin(b))
+        p.cubic_to(x + r * squash * (c0 - k * s0), y + r * (s0 + k * c0), x + r * squash * (c1 + k * s1), y + r * (s1 - k * c1), x + r * squash * c1, y + r * s1)
+    }
+    p.close()
+    p
+}
+fn spikes(x: f64, y: f64, r: f64, n: u64, deep: f64, turn: f64, back: bool) -> geo.Path {
+    let p = geo.Path.new()
+    for i in 0..n * 2 {
+        let a = turn + 3.141592653589793 / n.to_f64() * (if back { (n * 2 - i).to_f64() } else { i.to_f64() })
+        let q = if i % 2 == 0 { r } else { r * deep }
+        if i == 0 { p.move_to(x + q * std.f64.cos(a), y + q * std.f64.sin(a)) } else { p.line_to(x + q * std.f64.cos(a), y + q * std.f64.sin(a)) }
+    }
+    p.close()
+    p
+}
+const VIEW: geo.IRect = geo.IRect { x0: -500, y0: -500, x1: 1500, y1: 1500 }
+fn kind_of(p: geo.Path, even_odd: bool) -> Kind { let e: Vec<f32> = []; ring_of(p, geo.Mat.identity(), even_odd, VIEW, mut e).kind }
+
+test "only outlines that stay on a circle and go round it are discs" {
+    assert kind_of(arcs(100.0, 90.0, 80.0, 8, 1.0, 0.3), false) is .Disc
+    assert kind_of(arcs(100.0, 90.0, 80.0, 8, 1.0, 0.3), true) is .Disc
+    // Four arcs are off by 27 parts in 100,000: a disc while small.
+    assert kind_of(arcs(100.0, 90.0, 20.0, 4, 1.0, 0.3), false) is .Disc
+    assert kind_of(arcs(100.0, 90.0, 400.0, 4, 1.0, 0.3), false) is .Star
+    assert kind_of(arcs(100.0, 90.0, 80.0, 8, 0.999, 0.3), false) is .Star
+    // A circle whose last quarter is missing, closed by its chord, and one with a dent.
+    let q = arcs(100.0, 90.0, 80.0, 8, 1.0, 0.0)
+    q.ops.truncate(7)
+    q.pts.truncate(38)
+    assert !(kind_of(q, false) is .Disc)
+    let d = arcs(100.0, 90.0, 80.0, 8, 1.0, 0.0)
+    d.pts[8] += 0.2
+    assert !(kind_of(d, false) is .Disc)
+    // Twice round: nothing by the even-odd rule.
+    let two = arcs(100.0, 90.0, 80.0, 8, 1.0, 0.0)
+    let again = arcs(100.0, 90.0, 80.0, 8, 1.0, 0.0)
+    let _ = two.ops.try_pop()
+    for i in 1..again.ops.len() { two.ops.push(again.ops[i]) }
+    for i in 2..again.pts.len() { two.pts.push(again.pts[i]) }
+    assert kind_of(two, false) is .Disc
+    assert !(kind_of(two, true) is .Disc)
+}
+
+test "stars turn once around their center" {
+    assert kind_of(spikes(50.0, 50.0, 40.0, 8, 0.8, 0.1, false), false) is .Star
+    assert kind_of(spikes(50.0, 50.0, 40.0, 8, 0.8, 0.1, true), true) is .Star
+    // A pentagram goes round twice.
+    let p = geo.Path.new()
+    for i in 0..5u64 { let a = 2.5132741228718345 * i.to_f64(); if i == 0 { p.move_to(50.0 + 40.0 * std.f64.cos(a), 50.0) } else { p.line_to(50.0 + 40.0 * std.f64.cos(a), 50.0 + 40.0 * std.f64.sin(a)) } }
+    p.close()
+    assert kind_of(p, false) is .Any
+    // An L: from its middle, some edges turn the other way.
+    let l = geo.Path.new()
+    for (i, x, y) in [(0u64, 0.0f64, 0.0f64), (1, 90.0, 0.0), (2, 90.0, 10.0), (3, 10.0, 10.0), (4, 10.0, 90.0), (5, 0.0, 90.0)] { if i == 0 { l.move_to(x, y) } else { l.line_to(x, y) } }
+    l.close()
+    assert kind_of(l, false) is .Any
+}
+
+/// The same chain with every clip solved by counting windings.
+fn blunt(paths: [geo.Path], rgb: [Step], even_odd: bool) -> Chain {
+    let p = Part { rings: [], steps: [], edges: [], cores: [], drift: [], tables: [], cuts: [] }
+    for i in 0..paths.len() {
+        let from = p.edges.len()
+        for v in rast.flatten_in(paths[i], geo.Mat.identity(), 0.002, VIEW).lines { p.edges.push(v) }
+        p.rings.push(Ring { kind: .Any, even_odd: even_odd, from: from, to: p.edges.len() })
+        p.steps.push(rgb[i])
+        p.cuts.push(geo.IRect {})
+    }
+    p.gather()
+    Chain { flow: .None, parts: [move p], last: [0.2, 0.4, 0.6] }
+}
+fn sharp(paths: [geo.Path], rgb: [Step], even_odd: bool) -> Chain {
+    let p = Part { rings: [], steps: [], edges: [], cores: [], drift: [], tables: [], cuts: [] }
+    for i in 0..paths.len() {
+        p.rings.push(ring_of(paths[i], geo.Mat.identity(), even_odd, VIEW, mut p.edges))
+        p.steps.push(rgb[i])
+        p.cuts.push(geo.IRect {})
+    }
+    p.gather()
+    Chain { flow: .None, parts: [move p], last: [0.2, 0.4, 0.6] }
+}
+
+test "discs and stars cut like any other outline, and bands do not change a pixel" {
+    let box = geo.IRect { x1: 90, y1: 64 }
+    for kind in 0u64..6 {
+        let paths: Vec<geo.Path> = []
+        let steps: Vec<Step> = []
+        for i in 0..150u64 {
+            let t = i.to_f64()
+            let x = 45.0 + 5.0 * std.f64.cos(t * 0.21)
+            let y = 32.0 + 5.0 * std.f64.sin(t * 0.21)
+            let r = 44.0 - t * 0.2
+            let k = if kind == 5 { (i / 7) % 5 } else { kind }
+            paths.push(match k {
+                0 => arcs(x, y, r, 8, 1.0, t * 0.1), 1 => spikes(x, y, r * 1.2, 8, 0.8, t * 0.004, i % 2 == 0), 2 => spikes(x, y, r * 1.6, 5, 0.4, t * 0.01, false),
+                3 => arcs(x, y, r, 6, 1.3, 0.0), _ => spikes(x, y, r * 1.5, 2, 1.0, t * 0.003, false),
+            })
+            let h = (i % 11).to_f32() / 10.0f32
+            steps.push(Step { clip: NONE, rgb: [h, 1.0f32 - h, 0.5f32], a: if i == 0 { 0.0 } else { 1.0 } })
+        }
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        let fast = sharp(paths, steps, false)
+        chain_rows(fast, box, mut a)
+        chain_rows(blunt(paths, steps, false), box, mut b)
+        let worst = 0.0f32
+        let sum = 0.0f32
+        for i in 0..a.len() { let d = std.f32.abs(a[i] - b[i]); worst = std.f32.max(worst, d); sum += d }
+        assert worst < 0.06
+        assert sum / a.len().to_f32() < 0.004
+        // By bands and tiles of any size.
+        let c: Vec<f32> = []
+        for tile in [geo.IRect { y0: 0, x1: 90, y1: 7 }, geo.IRect { y0: 7, x1: 90, y1: 40 }, geo.IRect { x0: 33, y0: 20, x1: 61, y1: 45 }] {
+            chain_rows(fast, tile, mut c)
+            for y in tile.y0..tile.y1 {
+                for x in tile.x0..tile.x1 {
+                    let p = ((y * 90 + x) * 4).to_u64()
+                    let q = (((y - tile.y0) * tile.w() + x - tile.x0) * 4).to_u64()
+                    for z in 0..4u64 { assert std.f32.abs(a[p + z] - c[q + z]) < 0.002 }
+                }
+            }
+        }
+        // What is left at the end, as a mask.
+        let m = rast.Mask.new()
+        chain_mask(fast, 1, box, mut m)
+        assert m.data.len() == 90 * 64
+        let left = 0.0
+        for v in m.data { left += v.to_f64() / 255.0 }
+        assert left > 1.0 && left < 90.0 * 64.0
+    }
+}
+
+fn letters_of(t: Vec<Tape>) -> (u64, u64) {
+    let runs: u64 = 0
+    let n: u64 = 0
+    for q in t { for r in q.peel_runs { runs += 1; n += r.n } }
+    (runs, n)
+}
+test "a clip and a fill of everything under it fold whatever harmless operators are around, and nothing else does" {
+    provide { std.tasks.PoolTasks } {
+        let one = "5 5 m 90 5 l 90 90 l h W n 1 0 0 rg 0 0 100 100 re f "
+        let two = "q Q /Span <</Lang (es)>> BDC EMC 5 5 m 90 5 90 60 v 90 90 l h W* n /DeviceRGB cs .5 .2 0 scn 0 0 m 100 0 l 100 100 l 0 100 l f* 1 0 0 1 0 0 cm "
+        let s = std.bytes.Bytes.new()
+        for i in 0..20u64 { s.push_str(if i % 3 == 0 { two } else { one }) }
+        let v = tapes(s, 1_000_000)
+        assert letters_of(v) == (1, 20)
+        assert v[0].ops.len() == 1 && v[0].slow.is_empty()
+        let p = geo.Path.new()
+        v[0].peels[0].path(v[0], mut p)
+        assert p.ops.len() == 4 && p.pts.len() == 2 + 6 + 2
+        // The curve takes its first control point from where the path is.
+        assert p.pts[2] == 5.0 && p.pts[3] == 5.0 && p.pts[4] == 90.0
+        assert v[0].peel_runs[0].meet[0] == 5.0 && v[0].peel_runs[0].cover[2] == 100.0
+        // No color of its own, a rectangle at a slant, a color space that needs the document, a stroke in between.
+        for bad in ["5 5 m 90 5 l 90 90 l h W n 0 0 100 100 re f ", "5 5 m 90 5 l 90 90 l h W n 1 0 0 rg 0 0 m 100 1 l 100 100 l 0 100 l f ",
+            "5 5 m 90 5 l 90 90 l h W n /CS0 cs 1 0 0 sc 0 0 100 100 re f ", "5 5 m 90 5 l 90 90 l h W n 1 0 0 rg 1 1 m 2 2 l S 0 0 100 100 re f "] {
+            assert letters_of(tapes(std.bytes.of_str(bad), 1000)) == (0, 0)
+        }
+    }
+}

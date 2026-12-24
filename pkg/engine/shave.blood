@@ -55,8 +55,10 @@ fn lay(mut row: [f32], a: f32, b: f32, v: simd<f32, 4>) {
     drop4(mut row, e, v * std.simd.f32x4.splat(b - e.to_f32()))
 }
 
-@inline fn sum_at(s: [f32], n: u64, k: u64) -> simd<f32, 4> { std.simd.f32x4.from_array([s[k], s[n + k], s[n * 2 + k], s[n * 3 + k]]) }
-@inline fn sum_set(mut s: [f32], n: u64, k: u64, v: simd<f32, 4>) { let a = std.simd.f32x4.to_array(v); s[k] = a[0]; s[n + k] = a[1]; s[n * 2 + k] = a[2]; s[n * 3 + k] = a[3] }
+@inline @overflow(wrap)
+fn sum_at(s: [f32], n: u64, k: u64) -> simd<f32, 4> { std.simd.f32x4.from_array([s[k], s[n + k], s[n * 2 + k], s[n * 3 + k]]) }
+@inline @overflow(wrap)
+fn sum_set(mut s: [f32], n: u64, k: u64, v: simd<f32, 4>) { let a = std.simd.f32x4.to_array(v); s[k] = a[0]; s[n + k] = a[1]; s[n * 2 + k] = a[2]; s[n * 3 + k] = a[3] }
 
 /// Row `k` begins at `b` instead of `a`: what is in between gets `v`.
 @overflow(wrap)

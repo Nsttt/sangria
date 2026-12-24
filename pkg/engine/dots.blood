@@ -6,17 +6,17 @@
 /// figures that overlap or touch count once.
 namespace engine
 
-struct Stamps {
+struct Dabs {
     mats: Vec<geo.Mat>,
-    list: Vec<Stamp>,
-    /// Pixel box of every `PILE` consecutive stamps.
+    list: Vec<Dab>,
+    /// Pixel box of every `PILE` consecutive dabs.
     piles: Vec<geo.IRect> = [],
 }
 
 /// Up to `BLOCK` figures of a run, or one march. `at` is where their numbers begin in the tape, `size` where the sizes of
 /// polygons do. Discs have radius `r` in pixels.
 @derive(Copy)
-struct Stamp { tape: u32, mat: u32, disc: bool, march: bool, points: u64, at: u64, size: u64 = 0, n: u64, r: f64 = 0.0, box: geo.IRect }
+struct Dab { tape: u32, mat: u32, disc: bool, march: bool, points: u64, at: u64, size: u64 = 0, n: u64, r: f64 = 0.0, box: geo.IRect }
 
 const BLOCK: u64 = 512
 const PILE: u64 = 64
@@ -33,29 +33,29 @@ fn similar(k: geo.Mat) -> bool {
     !(std.f64.abs(std.f64.abs(k.a) - std.f64.abs(k.d)) > size * 1.0e-6 || std.f64.abs(std.f64.abs(k.b) - std.f64.abs(k.c)) > size * 1.0e-6)
 }
 
-/// The item that stamps in color `rgb` can join: the last one, when nothing has changed since.
+/// The item that dabs in color `rgb` can join: the last one, when nothing has changed since.
 fn Ctx.pile(mut c: Ctx, s: State, rgb: [f32; 3], n: u64) -> bool {
     if c.items.len() > 0 {
         let it = c.items[c.items.len() - 1]
-        if it.op is .Stamps && it.clip == s.clip && it.rgb == rgb && it.shape.to_u64() + 1 == c.book.stamps.len() && c.pile_box == s.clip_box { return true }
+        if it.op is .Dabs && it.clip == s.clip && it.rgb == rgb && it.shape.to_u64() + 1 == c.book.dabs.len() && c.pile_box == s.clip_box { return true }
     }
     if n < FEW || c.items.len() >= MAX_ITEMS || c.hidden > 0 || s.clip_box.is_empty() { return false }
-    c.book.stamps.push(Stamps { mats: [], list: [] })
+    c.book.dabs.push(Dabs { mats: [], list: [] })
     c.pile_box = s.clip_box
-    c.items.push(Item { op: .Stamps, clip: s.clip, rgb: rgb, box: geo.IRect {}, shape: (c.book.stamps.len() - 1).to_u32() })
+    c.items.push(Item { op: .Dabs, clip: s.clip, rgb: rgb, box: geo.IRect {}, shape: (c.book.dabs.len() - 1).to_u32() })
     true
 }
-fn Ctx.stamp(mut c: Ctx, m: geo.Mat, s: Stamp, box: geo.IRect) {
+fn Ctx.dab(mut c: Ctx, m: geo.Mat, s: Dab, box: geo.IRect) {
     let k = c.items.len() - 1
     let b = box.meet(c.pile_box)
     if b.is_empty() { return }
     c.items[k].box = if c.items[k].box.is_empty() { b } else { join_box(c.items[k].box, b) }
     let q = c.items[k].shape.to_u64()
-    let z = c.book.stamps[q].mats.len()
-    if z == 0 || c.book.stamps[q].mats[z - 1] != m { c.book.stamps[q].mats.push(m); z += 1 }
+    let z = c.book.dabs[q].mats.len()
+    if z == 0 || c.book.dabs[q].mats[z - 1] != m { c.book.dabs[q].mats.push(m); z += 1 }
     let t = s
     t.mat = (z - 1).to_u32()
-    c.book.stamps[q].list.push(t)
+    c.book.dabs[q].list.push(t)
 }
 
 /// A figure of a run or of a march, from the tape.
@@ -79,10 +79,10 @@ fn Ctx.dot_run(mut c: Ctx, f: Frame, q: Figures) -> bool {
     if !(q.bounds[4] * (k.a * k.a + k.b * k.b + k.c * k.c + k.d * k.d) <= POINT * POINT) { return false }
     if s.line.none || s.clip_box.is_empty() { return true }
     if !c.pile(s, s.line.rgb, q.n) { return false }
-    c.stamp_all(k, q, [], r, true)
+    c.dab_all(k, q, [], r, true)
     true
 }
-/// Takes a march as stamps: its first figure decides for all.
+/// Takes a march as dabs: its first figure decides for all.
 fn Ctx.march(mut c: Ctx, f: Frame, m: March, v: [f64], tape: u32, at: u64) -> bool {
     let k = m.points * 2
     let b = box_of(v[0..k])
@@ -94,10 +94,10 @@ fn Ctx.march(mut c: Ctx, f: Frame, m: March, v: [f64], tape: u32, at: u64) -> bo
     let dy = v[3] - v[1]
     c.dot_run(f, Figures { tape: tape, march: true, points: 2, at: at, n: m.n, bounds: [q[0], q[1], q[2], q[3], dx * dx + dy * dy, 0.0] })
 }
-fn Ctx.stamp_all(mut c: Ctx, k: geo.Mat, q: Figures, sizes: [u8], r: f64, disc: bool) {
+fn Ctx.dab_all(mut c: Ctx, k: geo.Mat, q: Figures, sizes: [u8], r: f64, disc: bool) {
     let by = if disc { r + POINT } else { 0.0 }
     if q.march || q.n <= BLOCK {
-        c.stamp(k, Stamp { tape: q.tape, mat: 0, disc: disc, march: q.march, points: q.points, at: q.at, size: q.size, n: q.n, r: r, box: grown(q.bounds, k, by) }, grown(q.bounds, k, by))
+        c.dab(k, Dab { tape: q.tape, mat: 0, disc: disc, march: q.march, points: q.points, at: q.at, size: q.size, n: q.n, r: r, box: grown(q.bounds, k, by) }, grown(q.bounds, k, by))
         return
     }
     // Boxes of the pieces of a run are worked out later, by every worker.
@@ -106,7 +106,7 @@ fn Ctx.stamp_all(mut c: Ctx, k: geo.Mat, q: Figures, sizes: [u8], r: f64, disc: 
     let whole_ = grown(q.bounds, k, by)
     while i < q.n {
         let n = std.num.min(BLOCK, q.n - i)
-        c.stamp(k, Stamp { tape: q.tape, mat: 0, disc: disc, march: false, points: q.points, at: at, size: q.size + i, n: n, r: r, box: whole_ }, whole_)
+        c.dab(k, Dab { tape: q.tape, mat: 0, disc: disc, march: false, points: q.points, at: at, size: q.size + i, n: n, r: r, box: whole_ }, whole_)
         if disc { at += n * 4 } else { for z in q.size + i..q.size + i + n { at += sizes[z].to_u64() * 2 } }
         i += n
     }
@@ -122,24 +122,24 @@ fn Ctx.polygon_run(mut c: Ctx, f: Frame, q: Figures, sizes: [u8]) -> bool {
     let h = q.bounds[5]
     if !(std.f64.abs(k.a) * w + std.f64.abs(k.c) * h <= SMALL) || !(std.f64.abs(k.b) * w + std.f64.abs(k.d) * h <= SMALL) { return false }
     if !c.pile(s, s.fill.rgb, q.n) { return false }
-    c.stamp_all(k, q, sizes, 0.0, false)
+    c.dab_all(k, q, sizes, 0.0, false)
     true
 }
 
 // ---- before drawing ----
 
 /// Works out the boxes of the pieces of long runs, then those of the piles.
-fn Ctx.measure_stamps(mut c: Ctx) needs { std.tasks.Tasks } {
+fn Ctx.measure_dabs(mut c: Ctx) needs { std.tasks.Tasks } {
     let from = c.measured
-    c.measured = c.book.stamps.len()
-    for k in from..c.book.stamps.len() {
-        let q = std.mem.replace(mut c.book.stamps[k], Stamps { mats: [], list: [] })
+    c.measured = c.book.dabs.len()
+    for k in from..c.book.dabs.len() {
+        let q = std.mem.replace(mut c.book.dabs[k], Dabs { mats: [], list: [] })
         let n = q.list.len()
         let idx: Vec<u64> = [i for i in 0..(n + PILE - 1) / PILE]
         let book: view Book = c.book
-        let all: Stamps = move q
+        let all: Dabs = move q
         let boxes = std.tasks.par_map_dynamic(idx, 8) { i => pile_boxes(book, all, i * PILE, std.num.min(n, (i + 1) * PILE)) }
-        let list: Vec<Stamp> = Vec.with_capacity(n)
+        let list: Vec<Dab> = Vec.with_capacity(n)
         let piles: Vec<geo.IRect> = []
         let i: u64 = 0
         for b in boxes {
@@ -147,10 +147,10 @@ fn Ctx.measure_stamps(mut c: Ctx) needs { std.tasks.Tasks } {
             for r in b { let s = all.list[i]; s.box = r; list.push(s); if !r.is_empty() { whole_ = if whole_.is_empty() { r } else { join_box(whole_, r) } }; i += 1 }
             piles.push(whole_)
         }
-        c.book.stamps[k] = Stamps { mats: all.mats.clone(), list: move list, piles: move piles }
+        c.book.dabs[k] = Dabs { mats: all.mats.clone(), list: move list, piles: move piles }
     }
 }
-fn pile_boxes(book: Book, q: Stamps, from: u64, to: u64) -> Vec<geo.IRect> {
+fn pile_boxes(book: Book, q: Dabs, from: u64, to: u64) -> Vec<geo.IRect> {
     let out: Vec<geo.IRect> = []
     for i in from..to {
         let s = q.list[i]
@@ -252,9 +252,9 @@ fn polygon_mark(mut bits: [u8], w: u64, rows: u64, xs: [f64; 8], ys: [f64; 8], n
     }
 }
 
-/// Coverage of the union of the stamps over `box`.
+/// Coverage of the union of the dabs over `box`.
 @overflow(wrap)
-fn stamps_mask(book: Book, q: Stamps, box: geo.IRect, mut bits: Vec<u8>, mut out: rast.Mask) {
+fn dabs_mask(book: Book, q: Dabs, box: geo.IRect, mut bits: Vec<u8>, mut out: rast.Mask) {
     let w = box.w().to_u64()
     let h = box.h().to_u64()
     let rows = h * SAMPLE_ROWS

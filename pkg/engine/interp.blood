@@ -75,7 +75,7 @@ pub struct Ctx {
     nest: u32 = 0,
     direct: u64 = 0,
     stopped: bool = false,
-    /// Visible box of the open pile of stamps, and how many piles already have their boxes.
+    /// Visible box of the open pile of dabs, and how many piles already have their boxes.
     pile_box: geo.IRect = geo.IRect {},
     measured: u64 = 0,
 }
@@ -302,7 +302,7 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
     let mine = std.mem.replace(mut c.items, move saved)
     if mine.len() >= CHAIN_MIN || c.book.chains.len() > 0 { c.find_chains(mut mine) }
     c.settle()
-    c.measure_stamps()
+    c.measure_dabs()
     if c.faint.len() > 0 {
         for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } }
         c.loose += c.find_strips(mut mine, c.size[0], c.size[1])
