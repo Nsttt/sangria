@@ -850,13 +850,17 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
     if depth > MAX_DEPTH + 4 || c.stopped { return }
     let f = Frame.new(s0)
     let hidden0 = c.hidden
+    c.read_on(mut d, res, src, mut f, depth)
+    c.hidden = hidden0
+}
+/// Runs more content in the frame `f`.
+fn Ctx.read_on(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     if src.len() < TAPE_MIN {
         let at: u64 = 0
         while c.step(mut d, res, src, mut f, mut at, depth) {}
     } else {
         c.play_all(mut d, res, src, mut f, tapes(src, 131_072), depth)
     }
-    c.hidden = hidden0
 }
 fn Ctx.play_all(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, move all: Vec<Tape>, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     let i: u64 = 0

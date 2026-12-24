@@ -20,10 +20,10 @@ const PART: u64 = 512
 /// `drift[at + j]` bounds how far side `j` of any of them is from the same side of the first.
 @derive(Copy) struct Core { x: f32, y: f32, r: f32, sides: u64 = 0, at: u64 = 0, table: u64 = 0 }
 
-struct Part { rings: Vec<Ring>, steps: Vec<Step>, edges: Vec<f32>, cores: Vec<Core>, drift: Vec<f32>, tables: Vec<f32>, cuts: Vec<geo.IRect> }
+struct ChainPart { rings: Vec<Ring>, steps: Vec<Step>, edges: Vec<f32>, cores: Vec<Core>, drift: Vec<f32>, tables: Vec<f32>, cuts: Vec<geo.IRect> }
 /// `flow` is the run of the tape it comes from, until it is prepared.
 /// Past `deadline` rows in many pieces are left as they are: a comb cut by a hundred thousand more has no end in sight.
-struct Chain { flow: Option<Flow>, parts: Vec<Part>, last: [f32; 3], deadline: u64 = std.u64.MAX }
+struct Chain { flow: Option<Flow>, parts: Vec<ChainPart>, last: [f32; 3], deadline: u64 = std.u64.MAX }
 const CHAIN_NS: u64 = 6_000_000_000
 @derive(Copy) struct Flow { tape: u32, from: u64, n: u64, m: geo.Mat }
 
@@ -173,9 +173,9 @@ fn Ctx.hang(mut c: Ctx, pieces: [Piece], parent: u32) {
 }
 
 /// Clips `at..at + PART` of run `w`.
-fn part_of_flow(book: Book, w: Flow, at: u64, before: Option<[f32; 3]>) -> Part {
+fn part_of_flow(book: Book, w: Flow, at: u64, before: Option<[f32; 3]>) -> ChainPart {
     let t: view Tape = book.tapes[w.tape.to_u64()]
-    let out = Part { rings: Vec.with_capacity(PART), steps: Vec.with_capacity(PART), edges: [], cores: [], drift: [], tables: [], cuts: Vec.with_capacity(PART) }
+    let out = ChainPart { rings: Vec.with_capacity(PART), steps: Vec.with_capacity(PART), edges: [], cores: [], drift: [], tables: [], cuts: Vec.with_capacity(PART) }
     let p = geo.Path.new()
     let s = Step { clip: NONE, rgb: [0.0, 0.0, 0.0], a: 0.0 }
     if at > 0 { s = Step { clip: NONE, rgb: t.peels[w.from + at - 1].rgb(), a: 1.0 } } else if before is .Some(b) { s = Step { clip: NONE, rgb: b, a: 1.0 } }
@@ -221,8 +221,8 @@ fn Ctx.tidy(mut c: Ctx, mut items: Vec<Item>) {
     c.pending.retain { q => shapes[q.at.to_u64()] }
 }
 
-fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
-    let out = Part { rings: Vec.with_capacity(steps.len()), steps: Vec.with_capacity(steps.len()), edges: [], cores: [], drift: [], tables: [], cuts: [] }
+fn part_of(book: Book, pending: [Pending], steps: [Step]) -> ChainPart {
+    let out = ChainPart { rings: Vec.with_capacity(steps.len()), steps: Vec.with_capacity(steps.len()), edges: [], cores: [], drift: [], tables: [], cuts: [] }
     for s in steps {
         let cl = book.clips[s.clip.to_u64()]
         let k = waiting(pending, cl.shape)
@@ -236,7 +236,7 @@ fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
 }
 
 /// Finds the core of every group.
-fn Part.gather(mut out: Part) {
+fn ChainPart.gather(mut out: ChainPart) {
     let i: u64 = 0
     while i < out.rings.len() {
         let e = std.num.min(out.rings.len(), i + GROUP)

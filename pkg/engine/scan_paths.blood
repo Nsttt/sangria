@@ -1,0 +1,475 @@
+/// Paths of a [[Scan]]: a few points are filled at once, long thin ones become lengths, runs of dots samples.
+namespace engine
+
+fn Scan.begin(mut m: Scan, at: u64) {
+    m.path = 1
+    m.n = 0
+    m.breaks = 0
+    m.raw.clear()
+    m.raw_at = at
+    m.kept = true
+    m.outer = false
+    m.loose = 0
+}
+
+@inline @overflow(wrap)
+fn Scan.line_to(mut m: Scan, x: f64, y: f64) {
+    if m.path == 1 {
+        if m.n < 62 {
+            let k = m.n * 2
+            m.pts[k & 127] = x
+            m.pts[(k + 1) & 127] = y
+            m.n += 1
+            m.cur = [x, y]
+            return
+        }
+        m.lengthen()
+    }
+    if m.path == 3 {
+        if m.loose == 0 || m.loose == 2 { m.web.run_length(m.cur[0], m.cur[1], x, y, m.plan.w, m.plan.h) }
+        else if m.has_entry || m.has_shut != 0 { m.bad = 4 }
+        else { m.entry = [x, y]; m.has_entry = true; m.loose = 2 }
+    }
+    m.cur = [x, y]
+}
+@inline @overflow(wrap)
+fn Scan.move_to(mut m: Scan, x: f64, y: f64) {
+    if m.path == 1 {
+        if m.n < 62 {
+            let k = m.n * 2
+            m.breaks |= 1u64 << m.n.to_u32()
+            m.pts[k & 127] = x
+            m.pts[(k + 1) & 127] = y
+            m.n += 1
+        } else { m.lengthen() }
+    }
+    m.loose = 0
+    m.cur = [x, y]
+    m.start = m.cur
+}
+fn Scan.close_path(mut m: Scan) {
+    if m.path == 0 { return }
+    if (m.loose & 2) != 0 {
+        // The subpath began before this stretch: its end is joined to its start later.
+        if m.has_shut != 0 || m.loose == 3 && m.has_entry { m.bad = 5; return }
+        if m.loose == 3 { m.has_shut = 1 } else { m.has_shut = 2; m.shut = m.cur }
+        m.loose = 3
+        return
+    }
+    let p = m.start
+    m.line_to(p[0], p[1])
+}
+
+/// A curve: one line when it is as straight as that at this size, or else a few.
+@overflow(wrap)
+fn Scan.curve_to(mut m: Scan, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    if m.path == 2 { m.cur = [x3, y3]; return }
+    if (m.loose & 1) != 0 { m.bad = 6; return }
+    let x0 = m.cur[0]
+    let y0 = m.cur[1]
+    let d = std.f64.max(std.f64.max(std.f64.abs(x0 - 2.0 * x1 + x2), std.f64.abs(y0 - 2.0 * y1 + y2)), std.f64.max(std.f64.abs(x1 - 2.0 * x2 + x3), std.f64.abs(y1 - 2.0 * y2 + y3)))
+    // The distance between a cubic and n equal chords is at most sqrt(3)/18 x 6 d / n^2 or so.
+    let ax = x3 - x0
+    let ay = y3 - y0
+    let len = ax * ax + ay * ay
+    let k1 = (x1 - x0) * ay - (y1 - y0) * ax
+    let k2 = (x2 - x0) * ay - (y2 - y0) * ax
+    let u1 = (x1 - x0) * ax + (y1 - y0) * ay
+    let u2 = (x2 - x0) * ax + (y2 - y0) * ay
+    // Straight, with its control points in order between the ends.
+    let flat = k1 * k1 + k2 * k2 <= len * 4.0e-4 && u1 >= -1.0e-9 && u2 <= len * 1.000001 && u1 <= len * 1.000001 && u2 >= -1.0e-9
+    if flat { m.line_to(x3, y3); return }
+    let n = std.f64.clamp(std.f64.ceil((d * 15.0).sqrt()), 2.0, 64.0)
+    if !(d < 1.0e9) { m.bad = 7; return }
+    let i = 1.0
+    while i < n {
+        let t = i / n
+        let u = 1.0 - t
+        let a = u * u * u
+        let b = 3.0 * u * u * t
+        let c = 3.0 * u * t * t
+        let e = t * t * t
+        m.line_to(a * x0 + b * x1 + c * x2 + e * x3, a * y0 + b * y1 + c * y2 + e * y3)
+        i += 1.0
+    }
+    m.line_to(x3, y3)
+}
+
+/// Pen width in pixels when it is the same in every direction, or else 0.
+fn Known.pen(k: Known) -> f64 {
+    let c = k.ctm
+    let size = std.f64.abs(c.a) + std.f64.abs(c.b) + std.f64.abs(c.c) + std.f64.abs(c.d)
+    if std.f64.abs(std.f64.abs(c.a) - std.f64.abs(c.d)) + std.f64.abs(std.f64.abs(c.b) - std.f64.abs(c.c)) > size * 0.01 { return 0.0 }
+    k.width * c.mean_scale()
+}
+/// Lines up to this wide, in pixels, are lengths times widths: both borders of the line fall in the pixels its middle crosses,
+/// but for this much.
+const THIN: f64 = 0.125
+/// Where lines cross or lie on each other their coverage is added, not joined. That is off by less than half of this.
+const DENSE: f32 = 0.25
+
+/// The path has more points than a few: keeps their lengths if the pen is thin, or else only its source.
+@inline(never)
+fn Scan.lengthen(mut m: Scan) {
+    let w = m.s.pen()
+    let set = (m.s.set & S_WIDTH) != 0 && (m.s.set & S_DASH) != 0 || m.first
+    if (set && !(m.s.dash == 0 && w > 0.0 && w <= THIN)) || m.clipping || m.s.pen() == 0.0 && m.s.width != 0.0 { m.path = 2; return }
+    m.outer = !set
+    if m.web.lanes != 1 || m.web.index.is_empty() { m.web = m.grid(1) }
+    m.path = 3
+    let c = m.cur
+    let b = m.start
+    for k in 0..m.n {
+        let x = m.pts[(k * 2) & 127]
+        let y = m.pts[(k * 2 + 1) & 127]
+        if ((m.breaks >> k.to_u32()) & 1) == 0 { m.web.run_length(m.cur[0], m.cur[1], x, y, m.plan.w, m.plan.h) }
+        m.cur = [x, y]
+    }
+    m.cur = c
+    m.start = b
+}
+
+/// Source of the object under way, up to `i`.
+fn Scan.source(mut m: Scan, s: [u8], i: u64) {
+    if m.raw.len() > 0 { m.out.push_bytes(m.raw); m.raw.clear() }
+    put_op(mut m.out, s[m.raw_at..i])
+}
+
+/// Paints the path the ordinary way.
+fn Scan.plain(mut m: Scan, s: [u8], i: u64) {
+    if !m.kept { m.bad = 8; return }
+    if m.path == 3 { m.web = Grid.none() }
+    m.end_run(false)
+    m.close_film()
+    m.harden()
+    m.source(s, i)
+    m.path = 0
+    m.clipping = false
+}
+
+@inline(always)
+fn ink4(c: [f32; 3]) -> simd<f32, 4> { std.simd.f32x4.from_array([c[0], c[1], c[2], 1.0]) }
+
+/// Fills the few points of the path if they are small and the color is known.
+@overflow(wrap)
+fn Scan.fill_small(mut m: Scan, even_odd: bool) -> bool {
+    let n = m.n
+    // A color that only the ordinary interpreter can work out.
+    if n > 62 || (!m.s.fill_ok && (m.s.set & S_FILL) != 0) { return false }
+    if n < 3 { return true }
+    let x0 = m.pts[0]
+    let y0 = m.pts[1]
+    let x1 = x0
+    let y1 = y0
+    let sx = 0.0
+    let sy = 0.0
+    for k in 0..n {
+        let x = m.pts[(k * 2) & 127]
+        let y = m.pts[(k * 2 + 1) & 127]
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+        sx += x
+        sy += y
+    }
+    if !(x1 - x0 < 6.0 && y1 - y0 < 6.0) { return false }
+    if x1 <= 0.0 || y1 <= 0.0 || x0 >= m.plan.w || y0 >= m.plan.h { return true }
+    let edge = (m.s.set & S_FILL) == 0
+    let k = m.joins(x0, y0, x1, y1, edge)
+    if k > 0 {
+        m.want_dots(if m.s.fill_ok { 0 } else { 1 }, m.s.fill, edge)
+        m.run_len = k
+        let p = m.pts
+        if m.breaks == 1 && (n == 4 || n == 5 && p[8] == p[0] && p[9] == p[1]) && (p[0] == p[2] && p[3] == p[5] && p[4] == p[6] && p[7] == p[1] || p[1] == p[3] && p[2] == p[4] && p[5] == p[7] && p[6] == p[0]) {
+            m.dots.all.upright(x0, y0, x1, y1, m.plan.w, m.plan.h)
+        } else { m.dots.all.polygon(m.pts, n, m.breaks, even_odd, y0, y1, m.plan.w, m.plan.h) }
+        return true
+    }
+    m.fill_window(n, x0, y0, x1, y1, sx, sy, even_odd, false)
+    m.run_len = 1
+    true
+}
+
+/// Puts the exact coverage of the points of the path, inside that box, on the film. `sx` and `sy` are their sums.
+@overflow(wrap)
+fn Scan.fill_window(mut m: Scan, n: u64, x0: f64, y0: f64, x1: f64, y1: f64, sx: f64, sy: f64, even_odd: bool, stroke: bool) {
+    let ox = std.f64.floor(x0)
+    let oy = std.f64.floor(y0)
+    for k in 0..n {
+        m.q[(k * 2) & 127] = (m.pts[(k * 2) & 127] - ox).to_f32()
+        m.q[(k * 2 + 1) & 127] = (m.pts[(k * 2 + 1) & 127] - oy).to_f32()
+    }
+    let cx = (sx / n.to_f64() - ox).to_f32()
+    let cy = (sy / n.to_f64() - oy).to_f32()
+    // Seen from the middle, does the outline turn once and always the same way? Then its signed area is its area.
+    let px = m.q[((n - 1) * 2) & 127] - cx
+    let py = m.q[((n - 1) * 2 + 1) & 127] - cy
+    let most: f32 = 0.0
+    let least: f32 = 0.0
+    let turns: u64 = 0
+    for k in 0..n {
+        let x = m.q[(k * 2) & 127] - cx
+        let y = m.q[(k * 2 + 1) & 127] - cy
+        let z = px * y - py * x
+        if z > most { most = z }
+        if z < least { least = z }
+        if (py < 0.0) != (y < 0.0) { turns += 1 }
+        px = x
+        py = y
+    }
+    let big = if most > -least { most } else { -least }
+    if big == 0.0 { return }
+    // Anything else is walked line by line: contours inside contours, outlines that cross themselves.
+    if turns > 2 || (most > big * 0.0001 && least < -big * 0.0001) || m.breaks != 1 {
+        m.wind(n, (y1 - oy).to_u64() + 1, even_odd)
+        m.lay(ox, oy, x1, y1, stroke)
+        return
+    }
+    let ax = m.q[((n - 1) * 2) & 127]
+    let ay = m.q[((n - 1) * 2 + 1) & 127]
+    for k in 0..n {
+        let bx = m.q[(k * 2) & 127]
+        let by = m.q[(k * 2 + 1) & 127]
+        cover_edge(mut m.acc, ax, ay, bx, by)
+        ax = bx
+        ay = by
+    }
+    m.lay(ox, oy, x1, y1, stroke)
+}
+
+/// Does a small thing in that box go with the ones before it, in the same color, as samples? Those that touch have to be joined:
+/// painted one after the other, the pixels at their borders would let the paper through. Answers the length of the run with it,
+/// or 0 when its exact coverage is better.
+fn Scan.joins(mut m: Scan, x0: f64, y0: f64, x1: f64, y1: f64, edge: bool) -> u64 {
+    let near = m.run_len > 0 && x0 <= m.last[2] && x1 >= m.last[0] && y0 <= m.last[3] && y1 >= m.last[1]
+    m.last = [x0, y0, x1, y1]
+    if near || (m.dots_on && m.run_len > 1) { return 2 }
+    // The first of a stretch may go with what is before it.
+    if m.run_len == 0 && edge { 1 } else { 0 }
+}
+
+/// Gets ready to add samples in that color.
+@inline
+fn Scan.want_dots(mut m: Scan, tint: u8, rgb: [f32; 3], edge: bool) {
+    if m.dots_on && m.dots.tint == tint && (tint != 0 || m.dots.rgb == rgb) { if edge { m.dots_edge = true }; return }
+    m.end_run(false)
+    m.dots = Dotted { all: if m.spare.index.is_empty() { Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()) } else { std.mem.replace(mut m.spare, Stamp.none()) }, round: Stamp.none(), long: false, tint: tint, rgb: rgb }
+    m.dots_on = true
+    m.dots_edge = edge
+}
+
+/// Finishes the run of samples. One that begins and ends in this stretch goes to the film; `last` says that it may go on after it.
+@overflow(wrap)
+fn Scan.end_run(mut m: Scan, last: bool) {
+    m.run_len = 0
+    if !m.dots_on { return }
+    m.dots_on = false
+    let g = std.mem.replace(mut m.dots, Dotted.none())
+    if last || m.dots_edge || g.tint != 0 {
+        m.close_film()
+        if g.tint != 0 || !g.round.bits.is_empty() { m.harden() }
+        m.spill()
+        m.charge((g.all.bits.len() + g.round.bits.len()) * 8 + (g.all.index.len() + g.round.index.len()) * 4)
+        m.parts.push(.Dots(move g))
+        if m.parts.len() > 4096 { m.bad = 32 }
+        return
+    }
+    m.want_film(0)
+    let ink = ink4(g.rgb)
+    for ty in g.all.y0..g.all.y1 { for tx in g.all.x0..g.all.x1 {
+        let k = ty * g.all.cols + tx
+        let t = g.all.index[k].to_u64()
+        if t == 0 { continue }
+        g.all.index[k] = 0
+        let to = m.film.at(tx << TILE_BITS, ty << TILE_BITS)
+        for i in 0..256u64 {
+            let v = g.all.bits[(t - 1) * 256 + i]
+            if v == 0 { continue }
+            let old = std.simd.f32x4.load_slice(m.film.px, to + i * 4)
+            let dst = m.film.px.items.slice_mut(to + i * 4, to + i * 4 + 4)
+            std.simd.f32x4.store_slice(old + (ink - old) * std.simd.f32x4.splat(v.popcount().to_f32() * 0.015625), mut dst, 0)
+        }
+    } }
+    g.all.wipe()
+    m.spare = std.mem.replace(mut g.all, Stamp.none())
+}
+
+/// A stroke so short that all it paints is its round cap, a disc. False when it is not that.
+@overflow(wrap)
+fn Scan.dot(mut m: Scan) -> bool {
+    let dx = m.pts[2] - m.pts[0]
+    let dy = m.pts[3] - m.pts[1]
+    if !(dx * dx + dy * dy <= POINT * POINT) { return false }
+    let r = m.s.pen() * 0.5
+    if m.s.dash != 0 || !m.s.cap_ok || !(r > 0.05 && r <= 2.5) || !m.s.line_ok && (m.s.set & S_LINE) != 0 { return false }
+    m.need |= (S_WIDTH | S_DASH) & ~m.s.set
+    let none = dx == 0.0 && dy == 0.0
+    let knows = m.first || (m.s.set & S_CAP) != 0
+    // Without round caps, a line of no length paints nothing (ISO 32000-1, 8.5.3.2).
+    if knows && !m.s.round { return none }
+    let x = (m.pts[0] + m.pts[2]) * 0.5
+    let y = (m.pts[1] + m.pts[3]) * 0.5
+    if x + r <= 0.0 || y + r <= 0.0 || x - r >= m.plan.w || y - r >= m.plan.h { return true }
+    let edge = (m.s.set & S_LINE) == 0
+    let run = m.joins(x - r, y - r, x + r, y + r, edge)
+    if run == 0 && knows {
+        // On its own: a polygon with the area of the disc.
+        let k = r * 1.0065
+        let sx = 0.0
+        let sy = 0.0
+        for i in 0..16u64 {
+            let px = x + k * SIXTEEN[i]
+            let py = y + k * SIXTEEN[(i + 12) & 15]
+            m.pts[i * 2] = px
+            m.pts[i * 2 + 1] = py
+            sx += px
+            sy += py
+        }
+        m.fill_window(16, x - k, y - k, x + k, y + k, sx, sy, false, true)
+        m.run_len = 1
+        return true
+    }
+    let tint: u8 = if m.s.line_ok { 0 } else { 2 }
+    if tint == 2 && m.plan.start.fill_ok && m.plan.start.line_ok && m.plan.start.fill == m.plan.start.line {
+        // Fills and strokes of one color are one run.
+        tint = 1
+        m.need |= S_SAME
+    }
+    m.want_dots(tint, m.s.line, edge || !knows)
+    m.run_len = if run == 0 { 1 } else { run }
+    if knows { m.dots.all.disc(x, y, r, m.plan.w, m.plan.h); return true }
+    if m.dots.round.index.is_empty() { m.dots.round = Stamp.new(m.plan.w.to_u64(), m.plan.h.to_u64()) }
+    m.dots.round.disc(x, y, r, m.plan.w, m.plan.h)
+    if !none { m.dots.long = true }
+    true
+}
+/// Cosines of sixteenths of a turn.
+const SIXTEEN: [f64; 16] = [1.0, 0.9238795325112867, 0.7071067811865476, 0.3826834323650898, 0.0, -0.3826834323650898, -0.7071067811865476, -0.9238795325112867, -1.0, -0.9238795325112867, -0.7071067811865476, -0.3826834323650898, 0.0, 0.3826834323650898, 0.7071067811865476, 0.9238795325112867]
+
+/// Lines per pixel that [[Scan.wind]] looks at.
+const LINES: u64 = 16
+
+/// Fills the window from the points in `q` by the winding rule: exact along every line, `LINES` lines per pixel.
+@inline(never) @overflow(wrap)
+fn Scan.wind(mut m: Scan, n: u64, rows: u64, even_odd: bool) {
+    let h = 1.0f32 / LINES.to_f32()
+    let xs: [f32; 64] = [0.0f32; 64]
+    let ds: [i32; 64] = [0; 64]
+    for l in 0..std.num.min(rows, WINDOW) * LINES {
+        let y = (l.to_f32() + 0.5) * h
+        let c: u64 = 0
+        // Every contour is closed, whether it says so or not.
+        let from: u64 = 0
+        while from < n {
+            let to = from + 1
+            while to < n && ((m.breaks >> to.to_u32()) & 1) == 0 { to += 1 }
+            let p = to - 1
+            for k in from..to {
+                let ay = m.q[(p * 2 + 1) & 127]
+                let by = m.q[(k * 2 + 1) & 127]
+                if (ay <= y) != (by <= y) && c < 64 {
+                    let ax = m.q[(p * 2) & 127]
+                    let x = ax + (y - ay) / (by - ay) * (m.q[(k * 2) & 127] - ax)
+                    let j = c
+                    while j > 0 && xs[j - 1] > x { xs[j] = xs[j - 1]; ds[j] = ds[j - 1]; j -= 1 }
+                    xs[j] = x
+                    ds[j] = if by > ay { 1 } else { -1 }
+                    c += 1
+                }
+                p = k
+            }
+            from = to
+        }
+        let wind: i32 = 0
+        for k in 0..c {
+            let was = if even_odd { (wind & 1) != 0 } else { wind != 0 }
+            wind += ds[k]
+            let is_ = if even_odd { (wind & 1) != 0 } else { wind != 0 }
+            if was == is_ { continue }
+            let x = std.f32.clamp(xs[k], 0.0, WINDOW.to_f32())
+            let at = x.to_u64()
+            let part = x - at.to_f32()
+            let g = if is_ { h } else { -h }
+            let i = (l / LINES) * PITCH + at
+            m.acc[i & 127] += g * (1.0 - part)
+            m.acc[(i + 1) & 127] += g * part
+        }
+    }
+}
+
+/// Puts the window's coverage on the film in the fill or stroke color.
+@overflow(wrap)
+fn Scan.lay(mut m: Scan, ox: f64, oy: f64, x1: f64, y1: f64, stroke: bool) {
+    let ok = if stroke { m.s.line_ok } else { m.s.fill_ok }
+    m.want_film(if ok { 0 } else if stroke { 2 } else { 1 })
+    let ink = if ok { ink4(if stroke { m.s.line } else { m.s.fill }) } else { ink4([0.0, 0.0, 0.0]) }
+    let bx = ox.to_i64()
+    let by = oy.to_i64()
+    let w = m.plan.w.to_i64()
+    let h = m.plan.h.to_i64()
+    let cols = (x1 - ox).to_u64() + 1
+    let rows = (y1 - oy).to_u64() + 1
+    for r in 0..rows {
+        let y = by + r.to_i64()
+        let sum: f32 = 0.0
+        for c in 0..cols + 1 {
+            let k = (r * PITCH + c) & 127
+            sum += m.acc[k]
+            m.acc[k] = 0.0
+            let a = std.f32.min(std.f32.abs(sum), 1.0)
+            let x = bx + c.to_i64()
+            if a > 0.00001 && x >= 0 && x < w && y >= 0 && y < h { m.film.blend(x.to_u64(), y.to_u64(), ink, a) }
+        }
+        // An edge on the right border leaves nothing past it but this.
+        m.acc[(r * PITCH + cols + 1) & 127] = 0.0
+    }
+    let last = rows * PITCH
+    for c in 0..PITCH { m.acc[(last + c) & 127] = 0.0 }
+}
+
+/// Lays a finished web that is all here on the film.
+@overflow(wrap)
+fn Scan.lay_web(mut m: Scan, width: f32) {
+    let g = std.mem.replace(mut m.web, Grid.none())
+    m.want_film(if m.s.line_ok { 0 } else { 2 })
+    let ink = ink4(if m.s.line_ok { m.s.line } else { [0.0, 0.0, 0.0] })
+    for k in 0..g.index.len() {
+        let t = g.index[k].to_u64()
+        if t == 0 { continue }
+        let to = m.film.at((k % g.cols) << TILE_BITS, (k / g.cols) << TILE_BITS)
+        for i in 0..256u64 {
+            let v = g.px[(t - 1) * 256 + i]
+            if v == 0.0 { continue }
+            let old = std.simd.f32x4.load_slice(m.film.px, to + i * 4)
+            let dst = m.film.px.items.slice_mut(to + i * 4, to + i * 4 + 4)
+            std.simd.f32x4.store_slice(old + (ink - old) * std.simd.f32x4.splat(std.f32.min(1.0, v * width)), mut dst, 0)
+        }
+    }
+}
+
+fn Scan.stroke(mut m: Scan, s: [u8], i: u64) {
+    if m.path == 1 && !m.clipping && m.n == 2 && m.breaks == 1 && m.dot() { m.path = 0; return }
+    if m.clipping || m.path != 3 { m.plain(s, i); return }
+    if m.outer {
+        // The driver knows the pen.
+        m.end_run(false)
+        m.close_film()
+        m.harden()
+        m.spill()
+        m.web.measure()
+        let g = std.mem.replace(mut m.web, Grid.none())
+        m.charge(g.px.len() * 4)
+        m.parts.push(.Web(move g, true))
+        m.path = 0
+        m.outer = false
+        return
+    }
+    let w = m.s.pen().to_f32()
+    m.web.measure()
+    let most: f32 = 0.0
+    for v in m.web.peaks { most = std.f32.max(most, v) }
+    if !(m.s.dash == 0 && w > 0.0 && w.to_f64() <= THIN && most * w <= DENSE) { m.plain(s, i); return }
+    m.lay_web(w)
+    m.path = 0
+}

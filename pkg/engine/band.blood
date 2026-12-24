@@ -158,6 +158,9 @@ fn paint(book: Book, it: Item, m: rast.Mask, form: rast.Mask, mut layer: Layer, 
             .Still(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_still(t, u.inv, m, mut rows) } else { rows.clear() },
             .Quad(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_quad(t, u.inv, m, mut rows) } else { rows.clear() },
             .Fine(u) => paint_fine(book, u, b, mut rows, mut wk),
+            .Film(g, tint) => film_rows(g, if tint { .Some(it.rgb) } else { .None }, b, mut rows),
+            .Web(v) => web_rows(v, it.rgb, b, mut rows),
+            .Stamps(v) => stamp_rows(v, it.rgb, b, mut rows),
             .Shade(s) => {
                 let again = book.again.contains(it.source)
                 if again && wk.kept.source == it.source && wk.kept.box == b { rows.clear(); rows.append_copy(wk.kept.px) } else {
@@ -328,7 +331,7 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
         let box = it.box.meet(layers[top].box)
         match it.op {
             .Skip => {},
-            .Fill | .Shade | .Image | .Dabs | .Chain | .Strips => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+            .Fill | .Shade | .Image | .Dabs | .Chain | .Strips => if !box.is_empty() && !lay_direct(book, it, box, mut layers[top]) && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
                 let m = std.mem.replace(mut w.mask, rast.Mask.new())
                 if it.op is .Dabs { dabs_mask(book, book.dabs[it.shape.to_u64()], box, mut w.bits, mut m) }
                 else if it.shape != NONE && !(it.op is .Chain | .Strips) {

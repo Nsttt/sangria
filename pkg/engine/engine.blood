@@ -5,7 +5,9 @@ namespace engine
 pub struct Bitmap { pub w: u32, pub h: u32, pub rgb: Vec<u8>, pub wpt: f64, pub hpt: f64 }
 
 /// Draws page `page` (from 1) with its longest side `side` pixels long, on white.
-pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } {
+pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } { render_as(mut d, page, side, false)? }
+/// The same; `plain` draws even a huge content by the general path, to compare with it.
+pub fn render_as(mut d: cos.Doc, page: u32, side: u32, plain: bool) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } {
     let r = try d.page(page)
     let .Ok(p) = move r else { fail .NoPage }
     if side == 0 || side > 32768 { fail .TooBig }
@@ -19,12 +21,12 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
     let wpx = if pw >= ph { side } else { std.num.max(1, std.f64.floor(side.to_f64() * pw / ph + 0.5).to_u32()) }
     let hpx = if pw >= ph { std.num.max(1, std.f64.floor(side.to_f64() * ph / pw + 0.5).to_u32()) } else { side }
     let t0 = std.perf.now_ns()
-    let out = draw(mut d, p, wpx, hpx, 1, t0)
+    let out = draw(mut d, p, wpx, hpx, 1, t0, plain)
     // Strokes of partial coverage lie edge to edge, and mixing two neighbours in one pixel one after the other lets the paper
     // through twice. With several samples per pixel each sample belongs to one of them.
     if out.faint && out.rgb.is_empty() {
         let s = if out.items < 4096 { FINE } else { FINE / 2 }
-        let big = draw(mut d, p, wpx * s, hpx * s, s, t0)
+        let big = draw(mut d, p, wpx * s, hpx * s, s, t0, plain)
         out.rgb = shrink(big.rgb, wpx, hpx, s)
     }
     Bitmap { w: wpx, h: hpx, rgb: std.mem.take(mut out.rgb), wpt: pw * p.user_unit, hpt: ph * p.user_unit }
@@ -35,7 +37,7 @@ const FINE: u32 = 8
 
 struct Drawn { rgb: Vec<u8>, faint: bool, items: u64 }
 
-fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64) -> Drawn needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
+fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, plain: bool) -> Drawn needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
     let b = p.crop
     let w = b[2] - b[0]
     let h = b[3] - b[1]
@@ -54,17 +56,25 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64) -> 
     let s = State { ctm: m, clip_box: geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() } }
     c.base = m
     c.size = [wpx, hpx]
-    let all = reels(mut d, p.obj)
-    let src: Vec<u8> = if all.is_empty() { contents(mut d, p.obj) } else { [] }
-    let size = src.len()
-    for t in all { size += t.nums.len() * 8 }
-    c.deadline = t0 + time_for(size)
-    c.most_edges = MOST_EDGES + size * 24
+    c.deadline = t0 + time_for(std.u64.MAX / 64)
     c.book.deadline = t0 + MAX_DRAW_NS
     c.settle_by = t0 + MAX_DRAW_NS - 5_000_000_000
-    if all.is_empty() { c.run(mut d, p.resources, src, s, 0) } else {
-        let f = Frame.new(s)
-        c.play_all(mut d, p.resources, [], mut f, move all, 0)
+    if plain || !c.flood(mut d, p, s) {
+        c = Ctx.new()
+        c.base = m
+        c.size = [wpx, hpx]
+        let all = if plain { [] } else { reels(mut d, p.obj) }
+        let src: Vec<u8> = if all.is_empty() { contents(mut d, p.obj) } else { [] }
+        let size = src.len()
+        for t in all { size += t.nums.len() * 8 }
+        c.deadline = t0 + time_for(size)
+        c.most_edges = MOST_EDGES + size * 24
+        c.book.deadline = t0 + MAX_DRAW_NS
+        c.settle_by = t0 + MAX_DRAW_NS - 5_000_000_000
+        if all.is_empty() { c.run(mut d, p.resources, src, s, 0) } else {
+            let f = Frame.new(s)
+            c.play_all(mut d, p.resources, [], mut f, move all, 0)
+        }
     }
     c.hidden = 0
     annotations(mut c, mut d, p.obj, p.rotate.to_i64(), s)

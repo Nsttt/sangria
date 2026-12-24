@@ -1,0 +1,721 @@
+/// One worker's stretch of a huge content stream, read, interpreted and mostly drawn while its bytes are still in cache.
+///
+/// A stretch starts anywhere: it looks for the end of a painting operator and begins there, noting what it had to suppose
+/// about the graphics state. What is about the size of a pixel (filled polygons, labels, thin lines) goes at once to a film
+/// (see speck.blood). Everything else is kept as text, in order between the films, for the ordinary interpreter, together
+/// with the state operators it needs. When stretches are joined, each one's suppositions are checked against how the one
+/// before it really ended; if one does not hold, the scan is `bad` and the page is drawn the ordinary way.
+namespace engine
+
+const S_WIDTH: u32 = 1
+const S_DASH: u32 = 2
+const S_FONT: u32 = 4
+const S_TEXT: u32 = 8
+const S_FILL: u32 = 16
+const S_LINE: u32 = 32
+const S_LEAD: u32 = 64
+const S_CAP: u32 = 128
+const S_ALL: u32 = 255
+/// Supposed: that filling and stroking are in the same color.
+const S_SAME: u32 = 256
+
+/// The part of the graphics state that a scan follows. `set` says which fields were set since the stretch began; the others
+/// are what the scan supposed.
+@derive(Copy)
+struct Known {
+    ctm: geo.Mat,
+    fill: [f32; 3] = [0.0, 0.0, 0.0],
+    line: [f32; 3] = [0.0, 0.0, 0.0],
+    /// Colors that could be worked out here.
+    fill_ok: bool = false,
+    line_ok: bool = false,
+    /// 0 gray, 1 RGB, 2 CMYK, 9 anything else.
+    fill_space: u8 = 9,
+    line_space: u8 = 9,
+    width: f64 = 1.0,
+    /// 0 solid, 1 dashed, 2 who knows.
+    dash: u8 = 0,
+    /// Round caps, and whether that is sure: an ExtGState may say something else.
+    round: bool = false,
+    cap_ok: bool = true,
+    font: u32 = NONE,
+    size: f64 = 0.0,
+    char_space: f64 = 0.0,
+    word_space: f64 = 0.0,
+    scale: f64 = 1.0,
+    rise: f64 = 0.0,
+    mode: f64 = 0.0,
+    leading: f64 = 0.0,
+    set: u32 = 0,
+    /// For a saved state: length of `soft` before its `q`, or NOWHERE when that `q` is already in the text.
+    mark: u64 = 0,
+}
+const GONE: u64 = 18446744073709551615
+
+fn same_part(a: Known, b: Known, part: u32) -> bool {
+    if (part & S_WIDTH) != 0 && a.width != b.width { return false }
+    if (part & S_DASH) != 0 && a.dash != b.dash { return false }
+    if (part & S_FONT) != 0 && (a.font != b.font || a.size != b.size) { return false }
+    if (part & S_TEXT) != 0 && (a.char_space != b.char_space || a.word_space != b.word_space || a.scale != b.scale || a.rise != b.rise || a.mode != b.mode) { return false }
+    if (part & S_FILL) != 0 && (a.fill_ok != b.fill_ok || a.fill_space != b.fill_space || a.fill != b.fill) { return false }
+    if (part & S_LINE) != 0 && (a.line_ok != b.line_ok || a.line_space != b.line_space || a.line != b.line) { return false }
+    if (part & S_CAP) != 0 && (a.round != b.round || a.cap_ok != b.cap_ok) { return false }
+    if (part & S_LEAD) != 0 && a.leading != b.leading { return false }
+    true
+}
+/// `k` with the fields it never set taken from `base`.
+fn Known.over(k: Known, base: Known) -> Known {
+    let r = k
+    let no = ~k.set
+    if (no & S_WIDTH) != 0 { r.width = base.width }
+    if (no & S_DASH) != 0 { r.dash = base.dash }
+    if (no & S_FONT) != 0 { r.font = base.font; r.size = base.size }
+    if (no & S_TEXT) != 0 { r.char_space = base.char_space; r.word_space = base.word_space; r.scale = base.scale; r.rise = base.rise; r.mode = base.mode }
+    if (no & S_FILL) != 0 { r.fill = base.fill; r.fill_ok = base.fill_ok; r.fill_space = base.fill_space }
+    if (no & S_LINE) != 0 { r.line = base.line; r.line_ok = base.line_ok; r.line_space = base.line_space }
+    if (no & S_LEAD) != 0 { r.leading = base.leading }
+    if (no & S_CAP) != 0 { r.round = base.round; r.cap_ok = base.cap_ok }
+    r.set = k.set | base.set
+    r
+}
+
+/// A font as tables, for letters about the size of a pixel. For each letter its advance, area and centroid, in ems; a negative
+/// area is one whose contours overlap.
+struct Letters {
+    /// Codes of two bytes.
+    wide: bool = false,
+    /// For each code, 0 or one more than its letter.
+    slot: Vec<u16> = [],
+    table: Vec<f32> = [],
+    /// Outlines as lines (x0, y0, x1, y1), in ems, and where each letter's begin (one entry more than letters).
+    lines: Vec<f32> = [],
+    shapes: Vec<u32> = [],
+}
+
+/// What every stretch knows from the start.
+struct Plan {
+    w: f64,
+    h: f64,
+    /// The state at the top of the page, for the stretch that begins there: the first one, when `lead` is set.
+    top: Known,
+    lead: bool,
+    /// The state that every other stretch supposes.
+    start: Known,
+    saved: Vec<Known>,
+    names: Vec<Vec<u8>>,
+    fonts: Vec<Letters>,
+}
+
+enum Part {
+    /// Operators for the ordinary interpreter.
+    Text(Vec<u8>),
+    /// `tint`: 0 in its own colors, 1 in the fill color of that moment, 2 in the stroke color.
+    Film(Grid, u8),
+    /// Lengths of a long thin path. The last piece says so: the path is stroked there.
+    Web(Grid, bool),
+    Dots(Dotted),
+}
+
+/// Samples of a run in one color.
+struct Dotted {
+    all: Stamp,
+    /// Strokes of a pen not known here: they only paint if its cap is round.
+    round: Stamp,
+    /// Some of those have a length, so any other cap would paint something else.
+    long: bool,
+    /// As in `Part.Film`, and the color when it is known.
+    tint: u8,
+    rgb: [f32; 3],
+}
+
+/// Slots for state operators that are only written out when something needs them.
+const SLOTS: u64 = 8
+const SLOT: u64 = 64
+
+struct Scan {
+    plan: Plan,
+    /// The scan that starts at the top of the page, with nothing to suppose.
+    first: bool = false,
+    seen: bool = false,
+    synced: bool = false,
+    /// Why this scan cannot be used, or 0.
+    bad: u32 = 0,
+    head: Vec<u8> = [],
+    tail: Vec<u8> = [],
+    parts: Vec<Part> = [],
+    /// Text that is sure to be needed, and state changes that may still be undone by a `Q`.
+    out: Vec<u8> = [],
+    soft: Vec<u8> = [],
+    /// `SLOT` bytes each.
+    slots: [u8; 512],
+    slot_len: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    /// How much of a color slot is the operator that picks the space.
+    space_len: [u64; 2] = [0, 0],
+    s: Known,
+    saved: Vec<Known> = [],
+    under: u64 = 0,
+    need: u32 = 0,
+    // The path being built. 0 none, 1 a few points, 2 long, 3 long and thin: only its lengths.
+    path: u8 = 0,
+    pts: [f64; 128],
+    n: u64 = 0,
+    /// Points that begin a subpath.
+    breaks: u64 = 0,
+    cur: [f64; 2] = [0.0, 0.0],
+    start: [f64; 2] = [0.0, 0.0],
+    clipping: bool = false,
+    web: Grid,
+    /// The path began before this stretch, or its pen is not known here.
+    outer: bool = false,
+    mid: bool = false,
+    /// Where the path begun before this stretch goes on: bit 0 `cur` unknown, bit 1 `start` unknown.
+    loose: u8 = 0,
+    entry: [f64; 2] = [0.0, 0.0],
+    has_entry: bool = false,
+    shut: [f64; 2] = [0.0, 0.0],
+    /// 1: closed from the point before this stretch; 2: from `shut`.
+    has_shut: u8 = 0,
+    // Source of the path or text object under way: `raw` and then the slice from `raw_at`.
+    raw: Vec<u8> = [],
+    raw_at: u64 = 0,
+    kept: bool = true,
+    text: bool = false,
+    text_ok: bool = false,
+    tm: geo.Mat,
+    lm: geo.Mat,
+    specks: Vec<f32> = [],
+    // Scratch: points and window of a small polygon (all clear between two of them), where tokens start.
+    q: [f32; 128],
+    acc: [f32; 128],
+    marks: Vec<u32>,
+    persist: Vec<u8> = [],
+    // The run of samples under way.
+    dots: Dotted,
+    dots_on: bool = false,
+    /// A clear stamp to use again.
+    spare: Stamp,
+    /// It may go on from before this stretch, or has a pen not known here.
+    dots_edge: bool = false,
+    /// Small things painted in the current color, one right after the other.
+    run_len: u64 = 0,
+    /// Box of the last of them.
+    last: [f64; 4] = [0.0, 0.0, 0.0, 0.0],
+    film: Grid,
+    film_on: bool = false,
+    tint: u8 = 0,
+    /// Bytes in finished films; bytes read, and those left for the ordinary interpreter.
+    bytes: u64 = 0,
+    /// More than one stretch.
+    joined: bool = false,
+    read: u64 = 0,
+    /// For the scan that guesses: how things were after its last `Q`.
+    guessing: bool = false,
+    calm: Vec<Known> = [],
+    left: u64 = 0,
+}
+/// Text for the ordinary interpreter, from which a stretch gives up if that is most of it.
+const LEFT_MAX: u64 = 393_216
+fn Dotted.none() -> Dotted { Dotted { all: Stamp.none(), round: Stamp.none(), long: false, tint: 0, rgb: [0.0, 0.0, 0.0] } }
+/// Most bytes of films one stretch, and the whole page, may take.
+const FILM_MAX: u64 = 67_108_864
+const FILMS_MAX: u64 = 1_073_741_824
+
+/// A clear film; counts its index at once, as many small films on a big page are mostly that.
+fn Scan.grid(mut m: Scan, lanes: u64) -> Grid {
+    let g = Grid.new(m.plan.w.to_u64(), m.plan.h.to_u64(), lanes)
+    m.charge(g.index.len() * 4)
+    g
+}
+fn Scan.charge(mut m: Scan, n: u64) {
+    m.bytes += n
+    if m.bytes > (if m.joined { FILMS_MAX } else { FILM_MAX }) { m.bad = 2 }
+}
+
+fn Scan.new(plan: Plan) -> Scan {
+    Scan { plan: plan.clone(),
+        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), dots: Dotted.none(), spare: Stamp.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
+}
+
+/// Begins at the top of the page, with nothing to suppose.
+fn Scan.lead(mut m: Scan) {
+    m.s = m.plan.top
+    m.first = true
+    m.synced = true
+    m.seen = true
+}
+
+impl codec.RowFold for Scan {
+    fn fresh(proto: Self) -> Self { Scan.new(proto.plan) }
+    fn row(mut s: Self, y: u64, data: [u8]) { if y == 0 && s.plan.lead && !s.seen { s.lead() }; s.feed(data) }
+    fn join(mut s: Self, move next: Self) { s.join(move next) }
+}
+
+// ---- text for the ordinary interpreter ----
+
+fn put_op(mut v: Vec<u8>, s: [u8]) { v.push_bytes(s); v.push(32) }
+/// Moves the waiting state operators to `soft`.
+fn Scan.settle(mut m: Scan) {
+    for k in 0..SLOTS { let n = m.slot_len[k]; if n > 0 { m.soft.push_bytes(m.slots[k * SLOT..k * SLOT + n]); m.slot_len[k] = 0 } }
+    m.space_len = [0, 0]
+}
+/// Everything said so far becomes sure text.
+fn Scan.harden(mut m: Scan) {
+    m.settle()
+    if m.soft.len() > 0 { m.out.push_bytes(m.soft); m.soft.clear() }
+    let i = m.saved.len()
+    while i > 0 && m.saved[i - 1].mark != GONE { i -= 1; m.saved[i].mark = GONE }
+}
+fn Scan.spill(mut m: Scan) { m.left += m.out.len(); if m.out.len() > 0 { m.parts.push(.Text(std.mem.take(mut m.out))) } }
+fn Scan.hard(mut m: Scan, s: [u8]) { m.end_run(false); m.close_film(); m.harden(); put_op(mut m.out, s) }
+
+fn Scan.close_film(mut m: Scan) {
+    if !m.film_on { return }
+    m.film_on = false
+    let g = std.mem.replace(mut m.film, Grid.none())
+    if g.is_empty() { return }
+    m.charge(g.px.len() * 4)
+    m.parts.push(.Film(move g, m.tint))
+}
+@inline
+fn Scan.want_film(mut m: Scan, tint: u8) { if m.dots_on { m.end_run(false) }; m.run_len = 0; if !m.film_on || m.tint != tint { m.open_film(tint) } }
+@inline(never)
+fn Scan.open_film(mut m: Scan, tint: u8) {
+    m.close_film()
+    // A film in a color of the graphics state needs that state; the others only what is sure already.
+    if tint != 0 { m.harden() }
+    m.spill()
+    m.film = m.grid(4)
+    m.film_on = true
+    m.tint = tint
+    if m.parts.len() > 4096 { m.bad = 32 }
+}
+
+// ---- reading ----
+
+/// Takes the next bytes of the stretch.
+fn Scan.feed(mut m: Scan, data: [u8]) {
+    if m.bad != 0 || data.is_empty() { return }
+    m.seen = true
+    if !m.synced {
+        m.head.push_bytes(data)
+        let (at, mid) = find_start(m.head)
+        if at == 0 { if m.head.len() > 262_144 { m.bad = 31 }; return }
+        let rest = m.head.view_of()[at..m.head.len()].to_vec()
+        m.head.truncate(at)
+        m.synced = true
+        if mid {
+            m.mid = true
+            m.path = 3
+            m.outer = true
+            m.kept = false
+            m.loose = 3
+            m.web = m.grid(1)
+        }
+        m.run(rest)
+        return
+    }
+    m.run(data)
+}
+
+fn Scan.run(mut m: Scan, data: [u8]) {
+    let from: u64 = 0
+    if m.tail.len() > 0 {
+        let t = std.mem.take(mut m.tail)
+        let base = t.len()
+        let had: u64 = 0
+        let step: u64 = 256
+        loop {
+            let end = std.num.min(data.len(), had + step)
+            t.push_bytes(data[had..end])
+            had = end
+            let used = m.scan(t, base)
+            if m.bad != 0 { return }
+            if used >= base { from = used - base; break }
+            if used > 0 { m.bad = 1; return }
+            // No honest operator has this many bytes of operands; a string that never ends does.
+            if t.len() > 262_144 { m.bad = 34; return }
+            if had == data.len() { m.tail = move t; return }
+            step *= 4
+        }
+    }
+    let used = m.scan(data[from..data.len()], data.len())
+    m.read += data.len()
+    // Mostly things that films cannot take: not worth it.
+    if m.left + m.out.len() > LEFT_MAX && (m.left + m.out.len()) * 2 > m.read { m.bad = 40 }
+    if m.bad != 0 { return }
+    m.tail.push_bytes(data[from + used..data.len()])
+    if m.film.px.len() * 4 + m.web.px.len() * 4 + (m.dots.all.bits.len() + m.dots.round.bits.len()) * 8 > FILM_MAX { m.bad = 2 }
+}
+
+/// Where to begin in `s`: just after the first operator that ends an object, or, if the start is deep inside a long path,
+/// after a path operator. (0, _) when there is no such place yet. A `Q` close by is better: objects often come with their own
+/// `q cm ... Q`, and the state outside is the one to guess.
+@overflow(wrap)
+fn find_start(s: [u8]) -> (u64, bool) {
+    let n = s.len()
+    let i: u64 = 0
+    let mid: u64 = 0
+    let first: u64 = 0
+    let outside: u64 = 0
+    // A new line, if there is one near, is not inside a comment.
+    while i < n && i < 256 && s[i] != 10 && s[i] != 13 { i += 1 }
+    if i >= n || i >= 256 { i = 0 }
+    while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
+    while i < n {
+        if first != 0 && i > first + 2048 { return (first, false) }
+        if first == 0 && mid != 0 && i > 1024 { return (mid, true) }
+        let c = s[i]
+        let k = CLASS[c.to_u64()]
+        if k == 1 { i += 1; continue }
+        if k == 4 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
+        if k == 2 {
+            // The start was inside a string.
+            if c == ')' { mid = 0; first = 0; outside = 0; i += 1; continue }
+            if c == '(' { i = skip_group(s, i); continue }
+            if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
+            if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
+            i += 1
+            continue
+        }
+        let a = i
+        let w: u32 = 0
+        while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { w = (w << 8) | s[i].to_u32(); i += 1 }
+        if i >= n { break }
+        if w == 'Q' { outside = i; continue }
+        if outside != 0 { return (outside, false) }
+        if i - a > 2 || first != 0 { continue }
+        if w == 'S' || w == 'f' || w == 's' || w == 'B' || w == 'b' || w == 'F' || w == 'n' || w == 0x4554 || w == 0x662a || w == 0x422a || w == 0x622a {
+            // A closing parenthesis before any opening one: this was text, not an operator.
+            let q = i
+            while q < n && q < i + 512 && s[q] != '(' && s[q] != ')' { q += 1 }
+            if q < n && s[q] == ')' { i = q + 1; mid = 0; continue }
+            first = i
+            continue
+        }
+        if mid == 0 && (w == 'l' || w == 'h' || w == 'c' || w == 0x7265) { mid = i }
+    }
+    // Not sure yet: what comes next may say more.
+    (0, false)
+}
+
+/// `d` decimal digits at the bottom of `t`, one per byte.
+@inline(always) @overflow(wrap)
+fn digits(t: u64, d: u64) -> u64 {
+    let v = (t << 1) << (63 - d * 8)
+    v = v * 10 + (v >> 8)
+    ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32
+}
+/// For a point after `d` digits and a number that ends after `e` bytes: which byte is each of the last twelve digits, in
+/// groups of three with a gap after each.
+const SPREAD: [u8; 2048] = build_spread()
+fn build_spread() -> [u8; 2048] {
+    let t: [u8; 2048] = [16; 2048]
+    for d in 0u64..8 { for e in d + 1..14 {
+        let digits = e - 1
+        for k in 0..std.num.min(digits, 12) {
+            // Digit `k` counting from the right.
+            let from = digits - 1 - k
+            let at = from + (if from >= d { 1u64 } else { 0u64 })
+            t[(d * 16 + e) * 16 + (3 - k / 3) * 4 + 2 - k % 3] = at.to_u8()
+        }
+    } }
+    t
+}
+
+/// Bytes looked at in one go for the starts of tokens.
+const WINDOW_BYTES: u64 = 16384
+const MARKS: u64 = 16512
+// Classes by nibble: 1 and 2 white space, the others delimiters. A byte is in a class when both nibbles have its bit.
+const LOW: [u8; 16] = [3, 0, 0, 0, 0, 4, 0, 0, 4, 5, 1, 16, 9, 17, 8, 4]
+const HIGH: [u8; 16] = [1, 0, 6, 8, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Lists where tokens start in `s[from..to]`, and every delimiter. What comes before `from` is a separator or has been read.
+@overflow(wrap)
+fn find_tokens(s: [u8], from: u64, to: u64, mut out: Vec<u32>) -> u64 {
+    let low = std.simd.u8x16.from_array(LOW)
+    let high = std.simd.u8x16.from_array(HIGH)
+    let nib = std.simd.u8x16.splat(15)
+    let hard = std.simd.u8x16.splat(28)
+    let zero = std.simd.u8x16.splat(0)
+    // Nothing is known of the byte before, so the first one may be in the middle of a token: the caller skips it if so.
+    let prev = std.simd.u8x16.splat(1)
+    let n: u64 = 0
+    let i = from
+    let dst = out.items.slice_mut(0, MARKS)
+    let len = s.len()
+    if len > (1u64 << 40) || dst.len() < MARKS { return 0 }
+    while i < to && i + 64 <= len {
+        let bits: u64 = 0
+        for q in 0..4u64 {
+            let v = std.simd.u8x16.load(s, i + q * 16)
+            let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
+            let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
+            prev = k
+            bits |= (start != zero).bitmask().to_u64() << (q * 16).to_u32()
+        }
+        if n >= MARKS - 64 { break }
+        let c = bits.popcount()
+        for q in 0..8u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+        if c > 8 {
+            for q in 8..16u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+            if c > 16 { for q in 16..c { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 } }
+        }
+        n += c
+        i += 64
+    }
+    while i < to {
+        let bits: u64 = 0
+        for q in 0..4u64 {
+            let p = i + q * 16
+            let v = if p < len { std.simd.u8x16.load_tail(s, p, 32) } else { std.simd.u8x16.splat(32) }
+            let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
+            let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
+            prev = k
+            bits |= (start != zero).bitmask().to_u64() << (q * 16).to_u32()
+        }
+        if n >= MARKS - 64 { break }
+        let c = bits.popcount()
+        for q in 0..8u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+        if c > 8 {
+            for q in 8..16u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+            if c > 16 { for q in 16..c { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 } }
+        }
+        n += c
+        i += 64
+    }
+    n
+}
+
+/// Runs whole operators until one ends at or after `stop`; answers where the last whole one ends.
+@overflow(wrap)
+fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
+    let n = s.len()
+    if n > (1u64 << 40) { m.bad = 3; return 0 }
+    let i: u64 = 0
+    let done: u64 = 0
+    let num: [f64; 16] = [0.0; 16]
+    let have: u64 = 0
+    let name: [u64; 2] = [0, 0]
+    m.raw_at = 0
+    let base: u64 = 0
+    let k_: u64 = 0
+    let marks: u64 = 0
+    // The token at `i` starts right after a number: it is not in the list.
+    let glued = false
+    let nine = std.simd.u8x16.splat(9)
+    let none = std.simd.u32x4.splat(0)
+    let hundreds = std.simd.u8x16.from_array([100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0])
+    loop {
+        // The next place where a token starts, past what has been read.
+        if glued {
+        } else if k_ >= marks {
+            if base >= n { i = n; break }
+            let end = std.num.min(n, base + WINDOW_BYTES)
+            marks = find_tokens(s, base, end, mut m.marks)
+            k_ = 0
+            base = end
+            continue
+        }
+        if !glued {
+            let at = m.marks[k_].to_u64()
+            k_ += 1
+            if at < i { continue }
+            i = at
+        }
+        glued = false
+        if i >= n { break }
+        let c = s[i]
+        let k = CLASS[c.to_u64()]
+        if k == 4 {
+            let p = if c < '.' { i + 1 } else { i }
+            if p + 16 < n {
+                // The digits and the point, all at once: where the point is and where the number ends pick the shuffle that
+                // lines the digits up in groups of three.
+                let z = std.simd.u8x16.load(s, p) ^ std.simd.u8x16.splat(48)
+                let stops = (std.simd.u8x16.max(z, nine) != nine).bitmask().to_u64()
+                let d = stops.trailing_zeros()
+                let e = (stops & (stops - 1)).trailing_zeros()
+                if e <= 13 && d < 8 && s[p + d] == '.' && (CLASS[s[p + e].to_u64()] & 3) != 0 {
+                    let g = std.simd.u32x4.to_array(std.simd.u8x16.udot(none, std.simd.u8x16.swizzle(z, std.simd.u8x16.load(SPREAD, ((d & 7) * 16 + (e & 15)) * 16)), hundreds))
+                    let v = ((g[0].to_u64() * 1000 + g[1].to_u64()) * 1000 + g[2].to_u64()) * 1000 + g[3].to_u64()
+                    let x = v.to_f64() / POW10[(e - 1 - d) & 15]
+                    num[have & 15] = if c == '-' { -x } else { x }
+                    have += 1
+                    i = p + e
+                    continue
+                }
+                if d > 0 && d < 8 && (CLASS[s[p + d].to_u64()] & 3) != 0 {
+                    let x = digits(std.bytes.load_u64_le(s, p) ^ 0x3030303030303030, d).to_f64()
+                    num[have & 15] = if c == '-' { -x } else { x }
+                    have += 1
+                    i = p + d
+                    continue
+                }
+            }
+            let v = number(s, mut i)
+            num[have & 15] = v
+            have += 1
+            if i >= n { break }
+            glued = (CLASS[s[i].to_u64()] & 3) == 0
+            continue
+        }
+        if k == 2 {
+            if c == '/' { i += 1; name[0] = i; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; name[1] = i; continue }
+            if c == '(' { i = skip_group(s, i); continue }
+            if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
+            if c == '<' && i + 1 < n {
+                if s[i + 1] == '<' { i += 2; continue }
+                while i < n && s[i] != '>' { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        if i + 1 >= n { break }
+        let op: u32 = c.to_u32()
+        let a = i
+        i += 1
+        if (CLASS[s[i].to_u64()] & 3) == 0 {
+            while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { op = if i - a < 4 { op | (s[i].to_u32() << (8 * (i - a)).to_u32()) } else { 0xffffffff }; i += 1 }
+            if i >= n { break }
+        }
+        if op == 'l' && have >= 2 && have <= 16 && m.path != 0 {
+            let (x, y) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
+            m.line_to(x, y)
+        } else if op == 'm' && have >= 2 && have <= 16 && !m.text {
+            let (x, y) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
+            if m.path == 0 { m.begin(done) }
+            m.move_to(x, y)
+        } else if op == 'h' && m.path == 1 {
+            let p = m.start
+            m.line_to(p[0], p[1])
+        } else if op == 'f' && m.path == 1 && !m.clipping && m.fill_small(false) {
+            m.path = 0
+        } else if (op == 'v' || op == 'y') && have >= 4 && have <= 16 && m.path == 1 {
+            let (x1, y1) = m.s.ctm.apply(num[(have - 4) & 15], num[(have - 3) & 15])
+            let (x2, y2) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
+            if op == 'v' { let c0 = m.cur; m.curve_to(c0[0], c0[1], x1, y1, x2, y2) } else { m.curve_to(x1, y1, x2, y2, x2, y2) }
+        } else if op == 'c' && have >= 6 && have <= 16 && m.path == 1 {
+            let (x1, y1) = m.s.ctm.apply(num[(have - 6) & 15], num[(have - 5) & 15])
+            let (x2, y2) = m.s.ctm.apply(num[(have - 4) & 15], num[(have - 3) & 15])
+            let (x3, y3) = m.s.ctm.apply(num[(have - 2) & 15], num[(have - 1) & 15])
+            m.curve_to(x1, y1, x2, y2, x3, y3)
+        } else {
+            m.other(op, s, done, a, i, num, have, name)
+            if m.bad != 0 { return 0 }
+        }
+        have = 0
+        done = i
+        if i >= stop { break }
+    }
+    // What is under way goes on in the next slice.
+    if m.text || (m.path != 0 && m.kept) {
+        m.raw.push_bytes(s[m.raw_at..done])
+        if m.path == 3 && m.raw.len() > RAW_MAX { m.kept = false; m.raw.clear() }
+    }
+    done
+}
+/// Source kept of a long thin path in case it is filled after all.
+const RAW_MAX: u64 = 65_536
+
+// ---- one after the other ----
+
+/// Whether nothing but white space is left over.
+fn blank(s: [u8]) -> bool { for c in s { if CLASS[c.to_u64()] != 1 { return false } }; true }
+
+/// Appends the stretch right after this one.
+fn Scan.join(mut m: Scan, move next: Scan) {
+    let b = move next
+    if m.bad != 0 { return }
+    if b.bad != 0 { m.bad = b.bad; return }
+    if !b.seen { return }
+    if !m.seen { m = move b; return }
+    if !m.synced {
+        // Still looking for a start: what it holds is part of what comes before the next one's.
+        let h = std.mem.take(mut m.head)
+        h.push_bytes(b.head)
+        b.head = move h
+        m = move b
+        return
+    }
+    m.feed(b.head)
+    if !b.synced || m.bad != 0 { return }
+    // The end of its head has to be the end of an operator here too: then both read the same tokens.
+    m.feed([32])
+    if m.bad != 0 { return }
+    m.end_run(true)
+    if !blank(m.tail) || m.tail.len() > 1 || m.text || (m.path != 0) != b.mid || m.clipping { m.bad = 20; return }
+    let p = m.plan.start
+    if m.s.ctm != p.ctm { m.bad = 21; return }
+    if !same_part(m.s, p, b.need) { m.bad = 22; return }
+    if (b.need & S_SAME) != 0 {
+        if m.s.fill_ok && m.s.line_ok && m.s.fill == m.s.line { b.need = b.need ^ S_SAME } else if (m.s.set & (S_FILL | S_LINE)) != 0 { m.bad = 27; return }
+    }
+    m.close_film()
+    if b.mid {
+        if m.path == 1 { m.lengthen() }
+        if m.path != 3 { m.bad = 23; return }
+        if (m.loose & 1) != 0 && (b.has_entry || b.has_shut == 1) || (m.loose & 2) != 0 && b.has_shut != 0 { m.bad = 26; return }
+        if b.has_entry { m.web.run_length(m.cur[0], m.cur[1], b.entry[0], b.entry[1], m.plan.w, m.plan.h) }
+        if b.has_shut == 1 { b.shut = m.cur }
+        if b.has_shut != 0 { m.web.run_length(b.shut[0], b.shut[1], m.start[0], m.start[1], m.plan.w, m.plan.h) }
+    }
+    m.harden()
+    m.spill()
+    if b.mid {
+        // No `m` in all of that stretch: it still goes on from here.
+        if (b.loose & 1) != 0 { b.cur = if b.has_shut != 0 { m.start } else { m.cur } }
+        if (b.loose & 2) != 0 { b.start = m.start }
+        b.loose = b.loose & m.loose
+        m.web.measure()
+        let g = std.mem.replace(mut m.web, Grid.none())
+        m.charge(g.px.len() * 4)
+        m.parts.push(.Web(move g, false))
+    }
+    // The graphics state: what the next stretch did not set is as it was here.
+    let base = m.s
+    for k in 0..b.under {
+        let want = b.plan.saved[b.plan.saved.len() - 1 - k]
+        let have = want
+        if m.saved.try_pop() is .Some(o) { have = o } else {
+            if m.first || m.under >= m.plan.saved.len() { m.bad = 24; return }
+            have = m.plan.saved[m.plan.saved.len() - 1 - m.under]
+            m.under += 1
+        }
+        if have.ctm != want.ctm || !same_part(have, want, S_ALL) { m.bad = 25; return }
+    }
+    for k in b.saved { let q = k.over(base); q.mark = k.mark; m.saved.push(q) }
+    b.need = m.need | (b.need & ~base.set)
+    b.s = b.s.over(base)
+    b.saved = std.mem.take(mut m.saved)
+    b.under = m.under
+    b.bytes += m.bytes
+    b.joined = true
+    if b.bytes > FILMS_MAX { m.bad = 2; return }
+    b.read += m.read
+    b.left += m.left
+    let mine = std.mem.take(mut m.parts)
+    let more = std.mem.take(mut b.parts)
+    for q in move more { mine.push(move q) }
+    b.parts = move mine
+    b.first = m.first
+    b.head = std.mem.take(mut m.head)
+    b.synced = true
+    b.mid = m.mid
+    b.entry = m.entry
+    b.has_entry = m.has_entry
+    b.shut = m.shut
+    b.has_shut = m.has_shut
+    std.mem.swap(mut m, mut b)
+}
+
+/// Closes the last text; the path under way, if any, is never painted.
+fn Scan.finish(mut m: Scan) {
+    m.feed([10])
+    if m.bad != 0 { return }
+    if !m.synced { m.bad = 30; return }
+    m.end_run(false)
+    m.close_film()
+    m.harden()
+    if m.text { m.out.push_bytes(m.raw) }
+    m.spill()
+}

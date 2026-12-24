@@ -69,3 +69,19 @@ at 35 s (`Book.deadline`, looked at by every band). Whatever may take long asks 
   Blending is not linear, so mixing means is not the mean of the mix. Knockout groups never become textures.
 - Small forms used often (`Ctx.tile`) are read with four linear look-ups per pixel (`Source.Quad`).
 - Known gap: two cells run in place that meet inside a pixel let the backdrop through (thin lines along big turned cells).
+
+## Huge contents
+Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) first; if it says no, the ordinary path starts over.
+`SANGRIA_PLAIN=1` (engine.render_as) turns it off, to compare.
+- scan.blood: `codec.inflate_rows` hands each worker the bytes it has just inflated, and a `Scan` reads, interprets and draws them
+  there. A stretch starts after a painting operator near its beginning, supposing a graphics state guessed from the first 256 KB. When
+  stretches are joined, the text before that start is read by the one before (it has to end on the same byte), and every field that was
+  used without having been set is compared. Anything that does not hold makes the scan `bad`.
+- Things about the size of a pixel go to films (speck.blood): exact area coverage composited in order on sparse tiles. "Over" is
+  associative, so a film per stretch, laid later, is the same as painting one by one. Films without a known color take it from the
+  graphics state later. Long paths with a pen up to 1/8 pixel wide become lengths per pixel, added across stretches and multiplied by
+  the width (coverage is added, not joined, where lines meet: at most `DENSE`). Same-colored things that touch are samples
+  (stamp.blood), joined across stretches.
+- Everything else stays as text, with only the state operators it needs, and `Ctx.follow` runs it through the ordinary interpreter in
+  its place between the films.
+- To check a change: small abysses (`generar.py abismo --niveles 8`) at 252 px, and random contents, against SANGRIA_PLAIN.

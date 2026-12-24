@@ -1,0 +1,390 @@
+/// Things about the size of a pixel, drawn without edges or masks: their exact area goes straight to the pixels they touch.
+///
+/// Painting is associative: what a stretch of content draws can be gathered on a clear film of its own, on any thread, and
+/// laid over the page later. A film only has the tiles that something touched.
+namespace engine
+
+/// Log2 of the side of a tile.
+const TILE_BITS: u64 = 4
+const TILE: u64 = 16
+
+/// Sparse picture of the page: `lanes` floats per pixel (premultiplied RGBA, or one running length).
+struct Grid {
+    cols: u64,
+    rows: u64,
+    lanes: u64,
+    /// For every tile of the page, 0 or one more than its place in `px`.
+    index: Vec<u32>,
+    px: Vec<f32>,
+    /// Largest value of each tile, once measured.
+    peaks: Vec<f32> = [],
+    /// A clear tile.
+    clear: Vec<f32> = [],
+    /// Tiles touched, as a box.
+    x0: u64, y0: u64, x1: u64, y1: u64,
+}
+fn Grid.none() -> Grid { Grid { cols: 0, rows: 0, lanes: 4, index: [], px: [], x0: 0, y0: 0, x1: 0, y1: 0 } }
+fn Grid.new(w: u64, h: u64, lanes: u64) -> Grid {
+    let cols = (w + TILE - 1) >> TILE_BITS
+    let rows = (h + TILE - 1) >> TILE_BITS
+    Grid { cols: cols, rows: rows, lanes: lanes, index: Vec.filled(cols * rows, 0u32), px: [], x0: cols, y0: rows, x1: 0, y1: 0 }
+}
+fn Grid.is_empty(g: Grid) -> bool { g.px.is_empty() }
+fn Grid.box(g: Grid) -> geo.IRect {
+    if g.px.is_empty() { return geo.IRect {} }
+    geo.IRect { x0: (g.x0 * TILE).to_i32(), y0: (g.y0 * TILE).to_i32(), x1: (g.x1 * TILE).to_i32(), y1: (g.y1 * TILE).to_i32() }
+}
+
+/// Makes the tile `k`, clear, and answers its index entry.
+@inline(never) @overflow(wrap)
+fn Grid.open(mut g: Grid, k: u64) -> u64 {
+    let n = TILE * TILE * g.lanes
+    let old = g.px.len()
+    if g.px.cap() < old + n { g.px.reserve(std.num.max(old, n * 16)) }
+    if g.clear.is_empty() { g.clear = Vec.filled(n, 0.0f32) }
+    g.px.append_copy(g.clear)
+    let t = (old / n + 1).to_u32()
+    g.index[k] = t
+    let x = k % g.cols
+    let y = k / g.cols
+    if x < g.x0 { g.x0 = x }
+    if y < g.y0 { g.y0 = y }
+    if x + 1 > g.x1 { g.x1 = x + 1 }
+    if y + 1 > g.y1 { g.y1 = y + 1 }
+    t.to_u64()
+}
+
+/// Where pixel (x, y), which has to be on the page, starts in `px`.
+@inline(always) @overflow(wrap)
+fn Grid.at(mut g: Grid, x: u64, y: u64) -> u64 {
+    let k = (y >> TILE_BITS) * g.cols + (x >> TILE_BITS)
+    let t = g.index[k].to_u64()
+    if t == 0 { t = g.open(k) }
+    ((t - 1) * 256 + ((y & 15) << TILE_BITS) + (x & 15)) * g.lanes
+}
+
+/// Lays a color with opacity `a` over one pixel. `ink` is (r, g, b, 1).
+@inline(always) @overflow(wrap)
+fn Grid.blend(mut g: Grid, x: u64, y: u64, ink: simd<f32, 4>, a: f32) {
+    let p = g.at(x, y)
+    let old = std.simd.f32x4.load_slice(g.px, p)
+    let dst = g.px.items.slice_mut(p, p + 4)
+    std.simd.f32x4.store_slice(old + (ink - old) * std.simd.f32x4.splat(a), mut dst, 0)
+}
+
+/// Widest thing, in pixels, that goes through the little window below.
+const WINDOW: u64 = 8
+const PITCH: u64 = 10
+
+/// Adds the edge a-b to the signed area accumulator of a window. Coordinates are relative to it and inside it.
+@inline(always) @overflow(wrap)
+fn cover_edge(mut acc: [f32; 128], ax_: f32, ay_: f32, bx_: f32, by_: f32) {
+    let r0 = ay_.to_u64()
+    let q0 = ax_.to_u64()
+    if r0 == by_.to_u64() && q0 == bx_.to_u64() {
+        // Inside one pixel.
+        let d = by_ - ay_
+        let h = d * ((ax_ + bx_) * 0.5 - q0.to_f32())
+        let k = r0 * PITCH + q0
+        acc[k & 127] += d - h
+        acc[(k + 1) & 127] += h
+        return
+    }
+    if ay_ == by_ { return }
+    let up = ay_ > by_
+    let ax = if up { bx_ } else { ax_ }
+    let ay = if up { by_ } else { ay_ }
+    let bx = if up { ax_ } else { bx_ }
+    let by = if up { ay_ } else { by_ }
+    let dir: f32 = if up { -1.0 } else { 1.0 }
+    let slope = (bx - ax) / (by - ay)
+    let x = ax
+    let y = ay
+    let row = ay.to_u64()
+    while row < WINDOW {
+        let end = (row + 1).to_f32()
+        let last = end >= by
+        if last { end = by }
+        let xn = if last { bx } else { ax + (end - ay) * slope }
+        let d = (end - y) * dir
+        let lo = if x < xn { x } else { xn }
+        let hi = if x < xn { xn } else { x }
+        let c0 = lo.to_u64()
+        let c0f = c0.to_f32()
+        let k = (row * PITCH + c0) & 127
+        if hi <= c0f + 1.0 {
+            let m = (lo + hi) * 0.5 - c0f
+            acc[k] += d * (1.0 - m)
+            acc[(k + 1) & 127] += d * m
+        } else {
+            // The edge crosses columns: each one gets the part of the height it holds, split by its middle.
+            let per = d / (hi - lo)
+            let c = c0
+            let p = lo
+            while c < WINDOW + 1 {
+                let e = (c + 1).to_f32()
+                if e > hi { e = hi }
+                let h = (e - p) * per
+                let m = (p + e) * 0.5 - c.to_f32()
+                let q = (row * PITCH + c) & 127
+                acc[q] += h * (1.0 - m)
+                acc[(q + 1) & 127] += h * m
+                p = e
+                c += 1
+                if p >= hi { break }
+            }
+        }
+        if last { return }
+        x = xn
+        y = end
+        row += 1
+    }
+}
+
+/// Adds a line from a to b to a grid of lengths: every pixel gets the length of the part that crosses it. The line is cut to
+/// the page first.
+@overflow(wrap)
+fn Grid.run_length(mut g: Grid, ax_: f64, ay_: f64, bx_: f64, by_: f64, w: f64, h: f64) {
+    let ax = ax_
+    let ay = ay_
+    let bx = bx_
+    let by = by_
+    let x = ax.to_u64()
+    let y = ay.to_u64()
+    if !(ax >= 0.0 && ay >= 0.0 && bx >= 0.0 && by >= 0.0 && ax < w && ay < h && bx < w && by < h) {
+        let dx = bx - ax
+        let dy = by - ay
+        let t0 = 0.0
+        let t1 = 1.0
+        for k in 0..4u64 {
+            let p = if k == 0 { -dx } else if k == 1 { dx } else if k == 2 { -dy } else { dy }
+            let q = if k == 0 { ax } else if k == 1 { w - 0.0001 - ax } else if k == 2 { ay } else { h - 0.0001 - ay }
+            if p == 0.0 { if !(q >= 0.0) { return } }
+            else if p < 0.0 { t0 = std.f64.max(t0, q / p) } else { t1 = std.f64.min(t1, q / p) }
+        }
+        if !(t0 < t1) { return }
+        bx = std.f64.clamp(ax + dx * t1, 0.0, w - 0.0001)
+        by = std.f64.clamp(ay + dy * t1, 0.0, h - 0.0001)
+        ax = std.f64.clamp(ax + dx * t0, 0.0, w - 0.0001)
+        ay = std.f64.clamp(ay + dy * t0, 0.0, h - 0.0001)
+        x = ax.to_u64()
+        y = ay.to_u64()
+    }
+    let dx = bx - ax
+    let dy = by - ay
+    let len = (dx * dx + dy * dy).sqrt()
+    let ex = bx.to_u64()
+    let ey = by.to_u64()
+    if x == ex && y == ey { let p = g.at(x, y); g.px[p] += len.to_f32(); return }
+    // Distance along the line, from 0 to 1, to the next column and row, and from one to the next.
+    let sx = if dx != 0.0 { 1.0 / std.f64.abs(dx) } else { 1.0e30 }
+    let sy = if dy != 0.0 { 1.0 / std.f64.abs(dy) } else { 1.0e30 }
+    let tx = if dx > 0.0 { (x.to_f64() + 1.0 - ax) * sx } else { (ax - x.to_f64()) * sx }
+    let ty = if dy > 0.0 { (y.to_f64() + 1.0 - ay) * sy } else { (ay - y.to_f64()) * sy }
+    let t: f64 = 0.0
+    let left = (if ex > x { ex - x } else { x - ex }) + (if ey > y { ey - y } else { y - ey })
+    loop {
+        let p = g.at(x, y)
+        if left == 0 { g.px[p] += ((1.0 - t) * len).to_f32(); return }
+        left -= 1
+        if (tx < ty && x != ex) || y == ey {
+            g.px[p] += ((tx - t) * len).to_f32()
+            t = tx
+            tx += sx
+            if dx > 0.0 { x += 1 } else { x -= 1 }
+        } else {
+            g.px[p] += ((ty - t) * len).to_f32()
+            t = ty
+            ty += sy
+            if dy > 0.0 { y += 1 } else { y -= 1 }
+        }
+    }
+}
+
+/// The films of a painted path that grew over several stretches of content, and the width of its line in pixels.
+struct Web { parts: Vec<Grid>, width: f32 }
+
+/// Notes down the largest value of each tile.
+@overflow(wrap)
+fn Grid.measure(mut g: Grid) {
+    g.peaks.clear()
+    for t in 0..g.px.len() / 256 {
+        let v = g.px.view_of()[t * 256..t * 256 + 256]
+        let most = std.simd.f32x4.splat(0.0)
+        for i in 0..64u64 { most = std.simd.f32x4.max(most, std.simd.f32x4.load_slice(v, i * 4)) }
+        g.peaks.push(std.simd.f32x4.reduce_max(most))
+    }
+}
+
+/// Is the sum of `parts`, all of them measured, `most` or less everywhere?
+@overflow(wrap)
+fn thin_enough(parts: Vec<Grid>, most: f32) -> bool {
+    if parts.is_empty() { return true }
+    let n = parts[0].index.len()
+    let peak: Vec<f32> = Vec.filled(n, 0.0f32)
+    for g in parts { for k in 0..std.num.min(n, g.index.len()) { let t = g.index[k].to_u64(); if t != 0 { peak[k] += g.peaks[t - 1] } } }
+    for k in 0..n {
+        if peak[k] <= most { continue }
+        // The peaks may be in different pixels.
+        let sum: [f32; 256] = [0.0f32; 256]
+        for g in parts {
+            let t = g.index[k].to_u64()
+            if t != 0 { let v = g.px.view_of()[(t - 1) * 256..t * 256]; for i in 0..256u64 { sum[i] += v[i] } }
+        }
+        for v in sum { if !(v <= most) { return false } }
+    }
+    true
+}
+
+/// Lays a film straight on a layer: what [[film_rows]] and a mask full of 255 would do, looking only at the tiles there are.
+@overflow(wrap)
+fn film_over(g: Grid, tint: Option<[f32; 3]>, box: geo.IRect, mut layer: Layer) {
+    if box.is_empty() || box.x0 < 0 || box.y0 < 0 { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    let one = std.simd.f32x4.splat(1.0)
+    let ink = if tint is .Some(c) { ink4(c) } else { one }
+    for ty in (box.y0.to_u64() >> TILE_BITS)..std.num.min(g.rows, ((box.y1.to_u64() + TILE - 1) >> TILE_BITS)) {
+        for tx in (x0 >> TILE_BITS)..std.num.min(g.cols, ((x1 + TILE - 1) >> TILE_BITS)) {
+            let t = g.index[ty * g.cols + tx].to_u64()
+            if t == 0 { continue }
+            let a = std.num.max(x0, tx << TILE_BITS)
+            let b = std.num.min(x1, (tx + 1) << TILE_BITS)
+            for y in std.num.max(box.y0.to_u64(), ty << TILE_BITS)..std.num.min(box.y1.to_u64(), (ty + 1) << TILE_BITS) {
+                let at = row_at(layer.box, a.to_i32(), y.to_i32()) * 4
+                let from = ((t - 1) * 256 + ((y & 15) << TILE_BITS) + (a & 15)) * 4
+                let n = (b - a) * 4
+                let src = g.px.view_of()[from..from + n]
+                let dst = layer.px.items.slice_mut(at, at + n)
+                let i: u64 = 0
+                while i + 4 <= n {
+                    let v = std.simd.f32x4.load_slice(src, i)
+                    let k = std.simd.f32x4.splat(src[i + 3])
+                    if tint is .Some(_) { v = ink * k }
+                    std.simd.f32x4.store_slice(v + std.simd.f32x4.load_slice(dst, i) * (one - k), mut dst, i)
+                    i += 4
+                }
+            }
+        }
+    }
+}
+
+/// The same for a web in color `rgb` and opacity `alpha`.
+@overflow(wrap)
+fn web_over(web: Web, rgb: [f32; 3], alpha: f32, box: geo.IRect, mut layer: Layer) {
+    if box.is_empty() || box.x0 < 0 || box.y0 < 0 || web.parts.is_empty() { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    let ink = ink4(rgb)
+    let cols = web.parts[0].cols
+    let rows = web.parts[0].rows
+    let sum: [f32; 256] = [0.0f32; 256]
+    for ty in (box.y0.to_u64() >> TILE_BITS)..std.num.min(rows, ((box.y1.to_u64() + TILE - 1) >> TILE_BITS)) {
+        for tx in (x0 >> TILE_BITS)..std.num.min(cols, ((x1 + TILE - 1) >> TILE_BITS)) {
+            let many: u64 = 0
+            for g in web.parts {
+                let t = g.index[ty * cols + tx].to_u64()
+                if t == 0 { continue }
+                let v = g.px.view_of()[(t - 1) * 256..t * 256]
+                if many == 0 { for i in 0..256u64 { sum[i] = v[i] } } else { for i in 0..256u64 { sum[i] += v[i] } }
+                many += 1
+            }
+            if many == 0 { continue }
+            let a = std.num.max(x0, tx << TILE_BITS)
+            let b = std.num.min(x1, (tx + 1) << TILE_BITS)
+            for y in std.num.max(box.y0.to_u64(), ty << TILE_BITS)..std.num.min(box.y1.to_u64(), (ty + 1) << TILE_BITS) {
+                let at = row_at(layer.box, a.to_i32(), y.to_i32()) * 4
+                let n = b - a
+                let dst = layer.px.items.slice_mut(at, at + n * 4)
+                for i in 0..n {
+                    let k = std.simd.f32x4.splat(std.f32.min(1.0, sum[(((y & 15) << TILE_BITS) + (a & 15) + i) & 255] * web.width) * alpha)
+                    let old = std.simd.f32x4.load_slice(dst, i * 4)
+                    std.simd.f32x4.store_slice(old + (ink - old) * k, mut dst, i * 4)
+                }
+            }
+        }
+    }
+}
+
+/// Draws a film or web item without masks if nothing about it needs them; false otherwise.
+fn lay_direct(book: Book, it: Item, box: geo.IRect, mut layer: Layer) -> bool {
+    // Only images have a source here: chains and strips say 0 for "not a plain color".
+    if !(it.op is .Image) || it.source == NONE || it.clip != NONE || it.smask != NONE || !(it.blend is .Normal) || careful(layer) || !layer.alone.is_empty() { return false }
+    match book.sources[it.source.to_u64()] {
+        .Film(g, tint) => film_over(g, if tint { .Some(it.rgb) } else { .None }, box, mut layer),
+        .Web(w) => web_over(w, it.rgb, it.alpha, box, mut layer),
+        _ => return false,
+    }
+    true
+}
+
+/// The pixels of `box` as premultiplied RGBA; `tint` colors a film drawn without knowing its color.
+@overflow(wrap)
+fn film_rows(g: Grid, tint: Option<[f32; 3]>, box: geo.IRect, mut out: Vec<f32>) {
+    out.clear()
+    let w = box.w().to_u64()
+    out.reserve(area4(box))
+    for _ in 0..area4(box) { out.push(0.0) }
+    if box.x0 < 0 || box.y0 < 0 { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    for y in box.y0.to_u64()..box.y1.to_u64() {
+        let ty = y >> TILE_BITS
+        if ty >= g.rows { break }
+        let row = (y - box.y0.to_u64()) * w
+        let x = x0
+        while x < x1 {
+            let tx = x >> TILE_BITS
+            if tx >= g.cols { break }
+            let end = std.num.min(x1, (tx + 1) << TILE_BITS)
+            let t = g.index[ty * g.cols + tx].to_u64()
+            if t != 0 {
+                let from = ((t - 1) * 256 + ((y & 15) << TILE_BITS) + (x & 15)) * 4
+                let to = (row + x - x0) * 4
+                for i in 0..(end - x) * 4 { out[to + i] = g.px[from + i] }
+                if tint is .Some(c) { for i in 0..end - x { let a = out[to + i * 4 + 3]; for k in 0..3u64 { out[to + i * 4 + k] = c[k] * a } } }
+            }
+            x = end
+        }
+    }
+}
+
+/// The same for a web in color `rgb`.
+@overflow(wrap)
+fn web_rows(web: Web, rgb: [f32; 3], box: geo.IRect, mut out: Vec<f32>) {
+    out.clear()
+    let w = box.w().to_u64()
+    out.reserve(area4(box))
+    for _ in 0..area4(box) { out.push(0.0) }
+    if box.x0 < 0 || box.y0 < 0 { return }
+    let x0 = box.x0.to_u64()
+    let x1 = box.x1.to_u64()
+    for g in web.parts {
+        for y in box.y0.to_u64()..box.y1.to_u64() {
+            let ty = y >> TILE_BITS
+            if ty >= g.rows { break }
+            let row = (y - box.y0.to_u64()) * w
+            let x = x0
+            while x < x1 {
+                let tx = x >> TILE_BITS
+                if tx >= g.cols { break }
+                let end = std.num.min(x1, (tx + 1) << TILE_BITS)
+                let t = g.index[ty * g.cols + tx].to_u64()
+                if t != 0 {
+                    let from = (t - 1) * 256 + ((y & 15) << TILE_BITS) + (x & 15)
+                    for i in 0..end - x { out[(row + x - x0 + i) * 4 + 3] += g.px[from + i] }
+                }
+                x = end
+            }
+        }
+    }
+    let i: u64 = 0
+    while i + 3 < out.len() {
+        let a = std.f32.min(1.0, out[i + 3] * web.width)
+        out[i] = rgb[0] * a
+        out[i + 1] = rgb[1] * a
+        out[i + 2] = rgb[2] * a
+        out[i + 3] = a
+        i += 4
+    }
+}

@@ -1,0 +1,275 @@
+/// Every operator that [[Scan.scan]] does not deal with in place.
+namespace engine
+
+fn is_word(s: [u8], n: [u64; 2], w: str) -> bool {
+    if n[1] - n[0] != w.len() { return false }
+    let b: [u8] = w
+    for k in 0..b.len() { if s[n[0] + k] != b[k] { return false } }
+    true
+}
+
+/// A state operator that may never matter: keeps its source, `s[from..to]`, in a slot, after the first `after` bytes of it.
+@overflow(wrap)
+fn Scan.hold(mut m: Scan, slot: u64, s: [u8], from: u64, to: u64, after: u64) {
+    let n = to - from
+    let at = (slot & 7) * SLOT + after
+    if after + n + 1 > SLOT || after > SLOT { m.slot_len[slot & 7] = after; m.settle(); put_op(mut m.soft, s[from..to]); return }
+    if after == 0 && s.len() >= SLOT && from <= s.len() - SLOT {
+        let k: u64 = 0
+        while k < n { std.simd.u8x32.store(std.simd.u8x32.load(s, from + k), mut m.slots, at + k); k += 32 }
+    } else { for k in 0..n { m.slots[at + k] = s[from + k] } }
+    m.slots[at + n] = 32
+    m.slot_len[slot & 7] = after + n + 1
+}
+
+/// `op` is the operator's bytes, little-endian; `s[from..i]` its operands and itself, which begins at `a`.
+@overflow(wrap)
+fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f64; 16], have: u64, name: [u64; 2]) {
+    let v = if op < 65536 && (op & 0x8080) == 0 { VERBS[((op & 127) | ((op >> 1) & 0x3f80)).to_u64()] } else { verb(op) }
+    if have > 16 && !(v is .ShowArray | .ShowText) { m.bad = 9; return }
+    let g = m.s.ctm
+    let src = s[from..i]
+    match v {
+        .Move | .Line | .Curve | .CurveV | .CurveY | .Rect => {
+            if m.text { m.bad = 10; return }
+            let want: u64 = if v is .Move | .Line { 2 } else if v is .Curve { 6 } else { 4 }
+            if have < want { return }
+            let p: [f64; 6] = [0.0; 6]
+            for k in 0..want { p[k] = num[(have - want + k) & 15] }
+            if v is .Rect {
+                if m.path == 0 { m.begin(from) }
+                let (x0, y0) = g.apply(p[0], p[1])
+                let (x1, y1) = g.apply(p[0] + p[2], p[1])
+                let (x2, y2) = g.apply(p[0] + p[2], p[1] + p[3])
+                let (x3, y3) = g.apply(p[0], p[1] + p[3])
+                m.move_to(x0, y0); m.line_to(x1, y1); m.line_to(x2, y2); m.line_to(x3, y3); m.line_to(x0, y0)
+                return
+            }
+            let (x1, y1) = g.apply(p[0], p[1])
+            // A path that begins with something else begins at its first point.
+            if m.path == 0 { m.begin(from); m.move_to(x1, y1); if v is .Move | .Line { return } }
+            if v is .Move { m.move_to(x1, y1); return }
+            if v is .Line { m.line_to(x1, y1); return }
+            let (x2, y2) = g.apply(p[2], p[3])
+            if v is .CurveV { let c = m.cur; m.curve_to(c[0], c[1], x1, y1, x2, y2); return }
+            if v is .CurveY { m.curve_to(x1, y1, x2, y2, x2, y2); return }
+            let (x3, y3) = g.apply(p[4], p[5])
+            m.curve_to(x1, y1, x2, y2, x3, y3)
+        },
+        .Close => m.close_path(),
+        .Fill | .EoFill => {
+            if m.text { m.bad = 10; return }
+            if m.path == 0 { m.clipping = false; return }
+            if m.path == 1 && !m.clipping && m.fill_small(v is .EoFill) { m.path = 0; return }
+            m.plain(s, i)
+        },
+        .Stroke => { if m.text { m.bad = 10; return }; if m.path != 0 { m.stroke(s, i) }; m.clipping = false },
+        .EndPath => {
+            if m.text { m.bad = 10; return }
+            if m.path != 0 && m.clipping { m.plain(s, i) }
+            else if m.path == 3 { m.web = Grid.none(); if m.outer { m.bad = 11 } }
+            m.path = 0
+            m.clipping = false
+        },
+        .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke => {
+            if m.text { m.bad = 10; return }
+            if m.path != 0 { m.plain(s, i) }
+            m.clipping = false
+        },
+        .Clip | .EoClip => { if m.path == 3 && !m.kept { m.bad = 12 }; m.clipping = m.path != 0 },
+        .Save => {
+            if m.text || m.path != 0 { m.bad = 13; return }
+            if m.saved.len() >= MAX_STATES / 2 { m.bad = 14; return }
+            m.settle()
+            let k = m.s
+            k.mark = m.soft.len()
+            m.saved.push(k)
+            put_op(mut m.soft, src)
+        },
+        .Restore => {
+            if m.text || m.path != 0 { m.bad = 13; return }
+            let k = m.s
+            if m.saved.try_pop() is .Some(o) { k = o }
+            else if m.first { return }
+            else {
+                // What a `q` before this stretch saved. Supposed to be as at the start of the page's content.
+                let n = m.plan.saved.len()
+                if m.under >= n { m.bad = 15; return }
+                k = m.plan.saved[n - 1 - m.under]
+                k.set = S_ALL
+                k.mark = GONE
+                m.under += 1
+            }
+            if k.mark != GONE {
+                m.soft.truncate(k.mark)
+                for q in 0..SLOTS { m.slot_len[q] = 0 }
+                m.space_len = [0, 0]
+            } else {
+                // The clip may change, and films begin before what is still soft.
+                m.hard(src)
+            }
+            if k.fill != m.s.fill || k.line != m.s.line { m.run_len = 0 }
+            m.s = k
+            if m.guessing { m.calm = m.saved.clone(); m.calm.push(k) }
+        },
+        .Concat => {
+            if have < 6 { return }
+            if m.path != 0 { m.bad = 13; return }
+            let q: [f64; 6] = [0.0; 6]
+            for k in 0..6u64 { q[k] = num[(have - 6 + k) & 15] }
+            m.s.ctm = geo.Mat { a: q[0], b: q[1], c: q[2], d: q[3], e: q[4], f: q[5] }.then(g)
+            if m.text { m.text_ok = false; return }
+            m.settle()
+            put_op(mut m.soft, src)
+        },
+        .Width | .Dash | .Cap | .Join | .Miter => {
+            if v is .Width { if have >= 1 { m.s.width = std.f64.abs(num[(have - 1) & 15]); m.s.set |= S_WIDTH } }
+            if v is .Cap { if m.dots_on && !m.dots.round.bits.is_empty() { m.end_run(false) }; if have >= 1 { m.s.round = num[(have - 1) & 15] == 1.0; m.s.cap_ok = true; m.s.set |= S_CAP } }
+            if v is .Dash {
+                // `[] 0 d` has one number at most.
+                m.s.dash = if have <= 1 { 0 } else { 1 }
+                m.s.set |= S_DASH
+            }
+            if m.text { m.text_ok = false; return }
+            m.hold(if v is .Width { 3 } else if v is .Dash { 4 } else if v is .Cap { 5 } else if v is .Join { 6 } else { 7 }, s, from, i, 0)
+        },
+        .FillGray | .FillRgb | .FillCmyk | .FillSpace | .FillColor => m.set_ink(v, false, s, from, i, num, have, name),
+        .StrokeGray | .StrokeRgb | .StrokeCmyk | .StrokeSpace | .StrokeColor => m.set_ink(v, true, s, from, i, num, have, name),
+        .BeginText => {
+            if m.path != 0 { m.bad = 13; return }
+            if m.text { m.text_ok = false } else {
+                m.end_run(false)
+                m.text = true
+                m.text_ok = true
+                m.raw.clear()
+                m.raw_at = from
+                m.specks.clear()
+                m.persist.clear()
+            }
+            m.tm = geo.Mat.identity()
+            m.lm = m.tm
+        },
+        .EndText => m.end_text(s, i),
+        .Font => {
+            m.s.font = NONE
+            for k in 0..m.plan.names.len() {
+                let w = m.plan.names[k]
+                if w.len() == name[1] - name[0] {
+                    let same = true
+                    for q in 0..w.len() { if s[name[0] + q] != w[q] { same = false } }
+                    if same { m.s.font = k.to_u32() }
+                }
+            }
+            if have >= 1 { m.s.size = num[(have - 1) & 15] }
+            m.s.set |= S_FONT
+            if !m.text || m.text_ok { m.hold(2, s, from, i, 0) }
+        },
+        .CharSpace | .WordSpace | .Scale | .Rise | .TextMode | .Leading => {
+            if have < 1 { return }
+            let x = num[(have - 1) & 15]
+            match v {
+                .CharSpace => m.s.char_space = x,
+                .WordSpace => m.s.word_space = x,
+                .Scale => m.s.scale = x / 100.0,
+                .Rise => m.s.rise = x,
+                .TextMode => m.s.mode = x,
+                _ => m.s.leading = x,
+            }
+            // The others of the group are not known unless they were set or supposed.
+            if v is .Leading { m.s.set |= S_LEAD } else { m.need |= S_TEXT & ~m.s.set; m.s.set |= S_TEXT }
+            if m.text { put_op(mut m.persist, src) } else { put_op(mut m.soft, src) }
+        },
+        .TextMove | .TextMoveLead => if have >= 2 {
+            let x = num[(have - 2) & 15]
+            let y = num[(have - 1) & 15]
+            if v is .TextMoveLead { m.s.leading = -y; m.s.set |= S_LEAD; put_op(mut m.persist, src) }
+            m.lm = geo.Mat.translate(x, y).then(m.lm)
+            m.tm = m.lm
+        },
+        .NextLine => m.next_line(),
+        .TextMatrix => if have >= 6 {
+            let q: [f64; 6] = [0.0; 6]
+            for k in 0..6u64 { q[k] = num[(have - 6 + k) & 15] }
+            m.lm = geo.Mat { a: q[0], b: q[1], c: q[2], d: q[3], e: q[4], f: q[5] }
+            m.tm = m.lm
+        },
+        .ShowText => m.show(s[from..a], false),
+        .ShowArray => m.show(s[from..a], true),
+        .QuoteText => { m.next_line(); m.show(s[from..a], false) },
+        .QuoteSpaced => m.text_ok = false,
+        .State => {
+            // It can set any of these.
+            m.s.width = 0.0
+            m.s.dash = 2
+            m.s.font = NONE
+            m.s.set |= S_WIDTH | S_DASH | S_FONT | S_CAP
+            m.s.cap_ok = false
+            if m.text { m.text_ok = false; return }
+            if m.path != 0 { m.bad = 13; return }
+            m.hard(src)
+        },
+        .Shade | .Do | .BeginProps | .BeginMark | .EndMark => {
+            if m.text { m.text_ok = false; return }
+            if m.path != 0 { m.bad = 13; return }
+            m.hard(src)
+        },
+        .Inline | .Glyph0 | .Glyph1 => m.bad = 16,
+        .Nop | .Unknown => {},
+    }
+}
+
+fn Scan.next_line(mut m: Scan) {
+    m.need |= S_LEAD & ~m.s.set
+    m.lm = geo.Mat.translate(0.0, -m.s.leading).then(m.lm)
+    m.tm = m.lm
+}
+
+fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], from: u64, i: u64, num: [f64; 16], have: u64, name: [u64; 2]) {
+    let k: u64 = if stroke { 1 } else { 0 }
+    let space: u8 = if stroke { m.s.line_space } else { m.s.fill_space }
+    let ok = if stroke { m.s.line_ok } else { m.s.fill_ok }
+    let rgb = if stroke { m.s.line } else { m.s.fill }
+    let picks = v is .FillSpace | .StrokeSpace
+    let sets = v is .FillColor | .StrokeColor
+    if picks {
+        space = if is_word(s, name, "DeviceRGB") { 1 } else if is_word(s, name, "DeviceGray") { 0 } else if is_word(s, name, "DeviceCMYK") { 2 } else { 9 }
+        ok = space != 9
+        rgb = if space == 2 { color.Space.Cmyk.rgb([0.0, 0.0, 0.0, 1.0]) } else { [0.0, 0.0, 0.0] }
+    } else {
+        if !sets { space = if v is .FillGray | .StrokeGray { 0 } else if v is .FillRgb | .StrokeRgb { 1 } else { 2 } }
+        let want: u64 = if space == 0 { 1 } else if space == 1 { 3 } else { 4 }
+        if space == 9 { ok = false }
+        else if have < want { return }
+        else {
+            ok = true
+            if space == 2 {
+                rgb = color.Space.Cmyk.rgb([num[(have - 4) & 15], num[(have - 3) & 15], num[(have - 2) & 15], num[(have - 1) & 15]])
+            } else {
+                for q in 0..3u64 { rgb[q] = std.f64.clamp(num[(if space == 0 { have - 1 } else { have - 3 + q }) & 15], 0.0, 1.0).to_f32() }
+            }
+        }
+    }
+    if !m.text { m.end_run(false) }
+    // A film without colors of its own is in the color of the state when it began.
+    if m.film_on && m.tint == (if stroke { 2 } else { 1 }) && !m.text { m.close_film() }
+    if stroke { m.s.line = rgb; m.s.line_ok = ok; m.s.line_space = space; m.s.set |= S_LINE } else { m.s.fill = rgb; m.s.fill_ok = ok; m.s.fill_space = space; m.s.set |= S_FILL }
+    if m.text {
+        // One color per text object: another one half way needs the ordinary interpreter.
+        if m.specks.len() > 0 { m.text_ok = false }
+        if !m.text_ok { return }
+        if m.film_on && m.tint == (if stroke { 2 } else { 1 }) { m.close_film() }
+    }
+    if sets { m.hold(k, s, from, i, m.space_len[k]); return }
+    m.hold(k, s, from, i, 0)
+    m.space_len[k] = if picks { m.slot_len[k] } else { 0 }
+}
+
+
+
+/// [[verb]] for one or two ASCII bytes, seven bits each.
+const VERBS: [Verb; 16384] = build_verbs()
+fn build_verbs() -> [Verb; 16384] {
+    let t: [Verb; 16384] = [Verb.Unknown; 16384]
+    for b in 0u64..128 { for a in 1u64..128 { t[a | (b << 7)] = verb((a | (b << 8)).to_u32()) } }
+    t
+}

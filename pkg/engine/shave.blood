@@ -579,7 +579,7 @@ fn rows_of(q: Chain, parts: u64, bare: bool, box: geo.IRect, mut out: Vec<f32>) 
     let share = 1.0f32 / SUB.to_f32()
     let moved: u64 = MISSING_PART
     for p in 0..parts {
-        let part: view Part = q.parts[p]
+        let part: view ChainPart = q.parts[p]
         for g in 0..part.cores.len() {
             // Rows in pieces can come back to the fast form in blocks that look dead.
             while b0 < b1 && r.slow.is_empty() && r.idle(b0) { b0 += 8 }

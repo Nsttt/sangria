@@ -22,6 +22,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
         return 2
     }
     std.sys.Stdio.write_out("{\"paso\":\"motor\",\"nombre\":\"Sangría\",\"version\":\"$VERSION\"}\n")?
+    // SANGRIA_PLAIN=1 draws everything by the general path, to compare the fast ones with it.
+    let plain = std.sys.Env.var("SANGRIA_PLAIN") is .Some(_)
     let side = (std.num.parse_u64(args[1]) ?? 0).to_u32()
     let t0 = std.perf.now_ns()
     let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))
@@ -44,7 +46,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
                 for i in 3..args.len() {
                     let n = (std.num.parse_u64(args[i]) ?? 0).to_u32()
                     let t1 = std.perf.now_ns()
-                    let r = try engine.render(mut d, n, side)
+                    let r = try engine.render_as(mut d, n, side, plain)
                     let t2 = std.perf.now_ns()
                     match move r {
                         .Err(_) => { bad = 1; std.sys.Stdio.write_out("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"cannot draw the page\"}\n")? },

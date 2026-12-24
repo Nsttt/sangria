@@ -69,7 +69,7 @@ test "stars turn once around their center" {
 
 /// The same chain with every clip solved by counting windings.
 fn blunt(paths: [geo.Path], rgb: [Step], even_odd: bool) -> Chain {
-    let p = Part { rings: [], steps: [], edges: [], cores: [], drift: [], tables: [], cuts: [] }
+    let p = ChainPart { rings: [], steps: [], edges: [], cores: [], drift: [], tables: [], cuts: [] }
     for i in 0..paths.len() {
         let from = p.edges.len()
         for v in rast.flatten_in(paths[i], geo.Mat.identity(), 0.002, VIEW).lines { p.edges.push(v) }
@@ -81,7 +81,7 @@ fn blunt(paths: [geo.Path], rgb: [Step], even_odd: bool) -> Chain {
     Chain { flow: .None, parts: [move p], last: [0.2, 0.4, 0.6] }
 }
 fn sharp(paths: [geo.Path], rgb: [Step], even_odd: bool) -> Chain {
-    let p = Part { rings: [], steps: [], edges: [], cores: [], drift: [], tables: [], cuts: [] }
+    let p = ChainPart { rings: [], steps: [], edges: [], cores: [], drift: [], tables: [], cuts: [] }
     for i in 0..paths.len() {
         p.rings.push(ring_of(paths[i], geo.Mat.identity(), even_odd, VIEW, mut p.edges))
         p.steps.push(rgb[i])

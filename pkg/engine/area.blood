@@ -9,7 +9,7 @@ namespace engine
 /// Page pixels as intervals of samples. Column `i` takes the samples from `xs[i]` to `xs[i + 1]`, in units of
 /// `1 / 2^bits`; rows go by `ys`. `swap`: the rows of the image are columns of the page. `flip_x`, `flip_y`: the page
 /// runs against the columns, or the rows, of the image.
-struct Grid { xs: Vec<u64>, ys: Vec<u64>, bits: u32, swap: bool, flip_x: bool, flip_y: bool, w: u64, h: u64, out_w: u64, out_h: u64 }
+struct SampleGrid { xs: Vec<u64>, ys: Vec<u64>, bits: u32, swap: bool, flip_x: bool, flip_y: bool, w: u64, h: u64, out_w: u64, out_h: u64 }
 
 /// Most page pixels in one exact picture, and samples in one: past these the ordinary way copes better.
 const AREA_CELLS: u64 = 1 << 22
@@ -31,7 +31,7 @@ fn cuts(o: f64, k: f64, real: f64, n: u64, from: i32, to: i32, bits: u32) -> Vec
 
 /// None unless the image's sides run along those of the page. The picture has `w` x `h` samples, which stand for
 /// `rw` x `rh` (a decoder that leaves out detail rounds up).
-fn grid_of(at: Place, w: u64, h: u64, rw: f64, rh: f64) -> Option<Grid> {
+fn grid_of(at: Place, w: u64, h: u64, rw: f64, rh: f64) -> Option<SampleGrid> {
     let m = at.m
     let nx = at.box.w().to_u64()
     let ny = at.box.h().to_u64()
@@ -50,14 +50,14 @@ fn grid_of(at: Place, w: u64, h: u64, rw: f64, rh: f64) -> Option<Grid> {
     let (y0, y1) = if straight { (b.y0, b.y1) } else { (b.x0, b.x1) }
     // A row of one pixel, 255 times the samples in it, has to fit 32 bits.
     let bits: u32 = if w.to_f64() / std.f64.abs(kx) < 4000.0 { 12 } else { 4 }
-    .Some(Grid { xs: cuts(ox, kx, rw, w, x0, x1, bits), ys: cuts(oy, ky, rh, h, y0, y1, bits), bits: bits, swap: turned, flip_x: kx < 0.0, flip_y: ky < 0.0, w: w, h: h, out_w: nx, out_h: ny })
+    .Some(SampleGrid { xs: cuts(ox, kx, rw, w, x0, x1, bits), ys: cuts(oy, ky, rh, h, y0, y1, bits), bits: bits, swap: turned, flip_x: kx < 0.0, flip_y: ky < 0.0, w: w, h: h, out_w: nx, out_h: ny })
 }
 
 /// The same for `tw` x `th` blocks of whole samples, spread evenly.
-fn even_grid(w: u64, h: u64, tw: u64, th: u64) -> Option<Grid> {
+fn even_grid(w: u64, h: u64, tw: u64, th: u64) -> Option<SampleGrid> {
     if w == 0 || h == 0 || tw == 0 || th == 0 || tw > w || th > h || w > AREA_SPAN || h > AREA_SPAN || tw > AREA_CELLS * 4 / th { return .None }
     let bits: u32 = if w / tw < 4000 { 12 } else { 4 }
-    .Some(Grid { xs: [(i * w / tw) << bits for i in 0..tw + 1], ys: [(i * h / th) << bits for i in 0..th + 1], bits: bits, swap: false, flip_x: false, flip_y: false, w: w, h: h, out_w: tw, out_h: th })
+    .Some(SampleGrid { xs: [(i * w / tw) << bits for i in 0..tw + 1], ys: [(i * h / th) << bits for i in 0..th + 1], bits: bits, swap: false, flip_x: false, flip_y: false, w: w, h: h, out_w: tw, out_h: th })
 }
 
 /// What a row of samples is: one bit each, `n` bytes each, or something that has to be turned into RGB bytes first.
@@ -78,7 +78,7 @@ struct Area {
     sums: Vec<u64>
     line: Vec<u32>
 }
-fn Area.of(g: Grid, move form: Form, n: u64) -> Area { Area { form: move form, n: n, xs: g.xs.clone(), ys: g.ys.clone(), bits: g.bits, sums: [], line: [] } }
+fn Area.of(g: SampleGrid, move form: Form, n: u64) -> Area { Area { form: move form, n: n, xs: g.xs.clone(), ys: g.ys.clone(), bits: g.bits, sums: [], line: [] } }
 
 impl codec.RowFold for Area {
     fn fresh(proto: Self) -> Self { Area { form: proto.form.clone(), n: proto.n, xs: proto.xs.clone(), ys: proto.ys.clone(), bits: proto.bits, sums: [], line: [] } }
@@ -261,7 +261,7 @@ fn line_rgb(d: [u8], xs: [u64], bits: u32, mut out: [u32]) {
 /// The averages as 0..1, `n` per page pixel, in the order of the page. `levels` holds what 0 and 1 stand for, two
 /// numbers per component. A page pixel that no sample reaches takes the value next to it.
 @overflow(wrap)
-fn Area.means(s: Area, g: Grid, levels: [f64]) -> Vec<f32> needs { std.tasks.Tasks } {
+fn Area.means(s: Area, g: SampleGrid, levels: [f64]) -> Vec<f32> needs { std.tasks.Tasks } {
     let w = g.out_w
     let n = s.n
     let cols = s.xs.len() - 1
@@ -291,7 +291,7 @@ fn Area.means(s: Area, g: Grid, levels: [f64]) -> Vec<f32> needs { std.tasks.Tas
 
 /// Runs rows that are in memory through an [[Area]], on every worker. Missing bytes count as `pad`.
 @overflow(wrap)
-fn area_rows(move proto: Area, g: Grid, data: [u8], stride: u64, pad: u8) -> Area needs { std.tasks.Tasks } {
+fn area_rows(move proto: Area, g: SampleGrid, data: [u8], stride: u64, pad: u8) -> Area needs { std.tasks.Tasks } {
     let from = g.ys[0] >> g.bits
     let to = std.num.min(g.h, (g.ys[g.ys.len() - 1] >> g.bits) + 1)
     let whole = std.num.min(to, data.len() / std.num.max(1, stride))
@@ -327,7 +327,7 @@ const STREAM_MIN: u64 = 4_000_000
 
 /// The averages of an image still in the file, decoded without ever holding it. For anything out of the ordinary, None.
 /// `kind`: 0 the colors, 1 an opacity plane, 2 a stencil's opacity.
-fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, g: Grid, kind: u32) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
+fn area_stream(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, g: SampleGrid, kind: u32) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
     if !(o is .Stream(_)) { return .None }
     let w = g.w
     let h = g.h
