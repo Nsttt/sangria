@@ -1,0 +1,256 @@
+/// Groups made only of other groups' textures, composed two samples at a time in half precision: a look-up, a blend and a
+/// store per pair, with nothing kept in between. Eleven bits are plenty for what is averaged over sixteen samples at the end.
+namespace engine
+
+/// Can `scene` be composed by [[thin_replay]]? Only textures of groups, and modes that blend premultiplied colors.
+fn thin_scene(book: Book, scene: u32) -> bool {
+    let items = book.scenes[scene.to_u64()].items.view_of()
+    if items.is_empty() || items.len() > 4096 { return false }
+    for it in items {
+        if it.op is .Skip { continue }
+        if !(it.op is .Image) || it.source == NONE || it.shape != NONE || !(quick(it.blend) || (it.blend is .Normal)) { return false }
+        let .Still(u) = book.sources[it.source.to_u64()] else { return false }
+        let .Texture(t) = book.sources[u.texture.to_u64()] else { return false }
+        if t.thin.len() < t.w.to_u64() * t.h.to_u64() * 4 || t.w < 3 || t.h < 3 || !tame(u.inv) { return false }
+    }
+    true
+}
+/// Matrices that fixed point can follow.
+fn tame(m: geo.Mat) -> bool { std.f64.abs(m.a) < 4096.0 && std.f64.abs(m.b) < 4096.0 && std.f64.abs(m.c) + std.f64.abs(m.d) < 1.0e6 && std.f64.abs(m.e) + std.f64.abs(m.f) < 1.0e12 }
+
+priv const NIL16: f16 = 0.0
+priv const RED16: f16 = 0.3
+priv const GREEN16: f16 = 0.59
+priv const BLUE16: f16 = 0.11
+priv fn build_steps() -> [f16; 256] { let t = [NIL16; 256]; for i in 0..256u64 { t[i] = ((i.to_f32() + 0.5) / 256.0).to_f16() }; t }
+/// The place inside a texel, in 256 steps.
+priv const STEPS: [f16; 256] = build_steps()
+priv fn build_shares() -> [f16; 256] { let t = [NIL16; 256]; for i in 0..256u64 { t[i] = (i.to_f32() / 255.0).to_f16() }; t }
+priv const SHARES: [f16; 256] = build_shares()
+
+/// Two texels side by side, already mixed with the ones below them.
+@inline(always) @overflow(wrap)
+priv fn thin_pair(px: [f16], wide: u64, a: i64, b: i64) -> simd<f16, 8> {
+    let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
+    let top = std.simd.f16x8.load_slice(px, at)
+    let low = std.simd.f16x8.load_slice(px, at + wide * 4)
+    std.simd.f16x8.fma(low - top, std.simd.f16x8.splat(STEPS[((b >> 24) & 255).to_u64()]), top)
+}
+@inline(always)
+priv fn firsts(a: simd<f16, 8>, b: simd<f16, 8>) -> simd<f16, 8> { std.simd.f16x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)]) }
+@inline(always)
+priv fn seconds(a: simd<f16, 8>, b: simd<f16, 8>) -> simd<f16, 8> { std.simd.f16x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) }
+@inline(always)
+priv fn both(a: f16, b: f16) -> simd<f16, 8> { std.simd.f16x8.from_array([a, a, a, a, b, b, b, b]) }
+@inline(always)
+priv fn alphas(v: simd<f16, 8>) -> simd<f16, 8> { std.simd.f16x8.from_array([v.lane(3), v.lane(3), v.lane(3), v.lane(3), v.lane(7), v.lane(7), v.lane(7), v.lane(7)]) }
+
+/// The texture at two places.
+@inline(always) @overflow(wrap)
+priv fn thin_look(px: [f16], wide: u64, a: i64, b: i64, du: i64, dv: i64) -> simd<f16, 8> {
+    let v = thin_pair(px, wide, a, b)
+    let w = thin_pair(px, wide, a + du, b + dv)
+    let l = firsts(v, w)
+    std.simd.f16x8.fma(seconds(v, w) - l, both(STEPS[((a >> 24) & 255).to_u64()], STEPS[(((a + du) >> 24) & 255).to_u64()]), l)
+}
+
+priv const LAST16: simd<f16, 8> = std.simd.f16x8.from_array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+priv const TWICE16: simd<f16, 8> = std.simd.f16x8.from_array([2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0])
+priv const COLORS16: simd<f16, 8> = std.simd.f16x8.from_array([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0])
+
+/// [[mix_px]] for two pixels.
+@inline(always) @overflow(wrap)
+priv fn thin_mix(m: Blend, d: simd<f16, 8>, s: simd<f16, 8>) -> simd<f16, 8> {
+    let sa = alphas(s)
+    if m is .Normal { return s + (d - d * sa) }
+    if m is .Screen { return d + s - d * s }
+    let da = alphas(d)
+    let ds = d * sa
+    let sd = s * da
+    let rest = (d - ds) + (s - sd)
+    match m {
+        .Multiply => rest + d * s,
+        .Darken => rest + std.simd.f16x8.min(ds, sd),
+        .Lighten => rest + std.simd.f16x8.max(ds, sd),
+        .Difference => rest + std.simd.f16x8.abs(ds - sd) + da * sa * LAST16,
+        .Exclusion => rest + ds + sd - (d * s) * TWICE16,
+        .Luminosity => rest + thin_tint(ds, sd, da * sa),
+        _ => rest + thin_tint(sd, ds, da * sa),
+    }
+}
+/// [[tinted]] for two pixels: `top` holds the product of the alphas of each.
+@inline(always) @overflow(wrap)
+priv fn thin_tint(c: simd<f16, 8>, l: simd<f16, 8>, top: simd<f16, 8>) -> simd<f16, 8> {
+    let e = l - c
+    let y = (RED16 * e.lane(0) + GREEN16 * e.lane(1)) + BLUE16 * e.lane(2)
+    let z = (RED16 * e.lane(4) + GREEN16 * e.lane(5)) + BLUE16 * e.lane(6)
+    let r = c + both(y, z) * COLORS16
+    if std.simd.f16x8.reduce_min(r) < 0.0 || std.simd.f16x8.reduce_max(r - top) > 0.0 { return thin_clip(r, l, top) }
+    r
+}
+@inline(never) @overflow(wrap)
+priv fn thin_clip(r: simd<f16, 8>, l: simd<f16, 8>, top: simd<f16, 8>) -> simd<f16, 8> {
+    let c = std.simd.f16x8.to_array(r)
+    let k = std.simd.f16x8.to_array(l)
+    let t = std.simd.f16x8.to_array(top)
+    let a = std.simd.f32x4.to_array(clipped(std.simd.f32x4.from_array([c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()]), std.simd.f32x4.from_array([k[0].to_f32(), k[1].to_f32(), k[2].to_f32(), k[3].to_f32()]), t[0].to_f32()))
+    let b = std.simd.f32x4.to_array(clipped(std.simd.f32x4.from_array([c[4].to_f32(), c[5].to_f32(), c[6].to_f32(), c[7].to_f32()]), std.simd.f32x4.from_array([k[4].to_f32(), k[5].to_f32(), k[6].to_f32(), k[7].to_f32()]), t[4].to_f32()))
+    std.simd.f16x8.from_array([a[0].to_f16(), a[1].to_f16(), a[2].to_f16(), a[3].to_f16(), b[0].to_f16(), b[1].to_f16(), b[2].to_f16(), b[3].to_f16()])
+}
+
+/// One row of an item: `n` samples from `a`, `b` on over `dst`. `cov` is empty where nothing but `alpha` holds the paint back.
+@inline(always) @overflow(wrap)
+priv fn thin_run(m: Blend, px: [f16], wide: u64, a0: i64, b0: i64, du: i64, dv: i64, cov: [u8], alpha: f32, mut dst: [f16]) {
+    let n = dst.len() / 4
+    let a = a0
+    let b = b0
+    let k = std.simd.f16x8.splat(alpha.to_f16())
+    let i: u64 = 0
+    let masked = cov.len() >= n
+    while i + 2 <= n {
+        let s = thin_look(px, wide, a, b, du, dv) * k
+        if masked { s = s * both(SHARES[cov[i].to_u64()], SHARES[cov[i + 1].to_u64()]) }
+        std.simd.f16x8.store_slice(thin_mix(m, std.simd.f16x8.load_slice(dst, i * 4), s), mut dst, i * 4)
+        a += du * 2
+        b += dv * 2
+        i += 2
+    }
+    if i < n {
+        let s = thin_look(px, wide, a, b, 0, 0) * k
+        if masked { s = s * std.simd.f16x8.splat(SHARES[cov[i].to_u64()]) }
+        let d = std.simd.f16x4.load_slice(dst, i * 4)
+        let r = thin_mix(m, std.simd.f16x8.from_array([d.lane(0), d.lane(1), d.lane(2), d.lane(3), 0.0, 0.0, 0.0, 0.0]), s)
+        std.simd.f16x4.store_slice(std.simd.f16x4.from_array([r.lane(0), r.lane(1), r.lane(2), r.lane(3)]), mut dst, i * 4)
+    }
+}
+/// One loop per mode, so that none of them has to choose per sample.
+priv fn thin_row(m: Blend, px: [f16], wide: u64, a: i64, b: i64, du: i64, dv: i64, cov: [u8], alpha: f32, mut dst: [f16]) {
+    match m {
+        .Multiply => thin_run(.Multiply, px, wide, a, b, du, dv, cov, alpha, mut dst), .Screen => thin_run(.Screen, px, wide, a, b, du, dv, cov, alpha, mut dst),
+        .Difference => thin_run(.Difference, px, wide, a, b, du, dv, cov, alpha, mut dst), .Luminosity => thin_run(.Luminosity, px, wide, a, b, du, dv, cov, alpha, mut dst),
+        .Darken => thin_run(.Darken, px, wide, a, b, du, dv, cov, alpha, mut dst), .Lighten => thin_run(.Lighten, px, wide, a, b, du, dv, cov, alpha, mut dst),
+        .Exclusion => thin_run(.Exclusion, px, wide, a, b, du, dv, cov, alpha, mut dst), .Color => thin_run(.Color, px, wide, a, b, du, dv, cov, alpha, mut dst),
+        _ => thin_run(.Normal, px, wide, a, b, du, dv, cov, alpha, mut dst),
+    }
+}
+
+/// Where a row of pixels meets the inside of a texture `mw` by `mh` texels between centers: from which to which, and the
+/// place of the first in fixed point.
+@derive(Copy) struct Stretch { from: u64, to: u64, a: i64, b: i64 }
+@overflow(wrap)
+fn stretch_of(inv_: geo.Mat, x: i32, y: i32, n: u64, mw: f64, mh: f64) -> Stretch {
+    let du = fixed(inv_.a)
+    let dv = fixed(inv_.b)
+    let (u, v) = inv_.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+    let from: u64 = 0
+    let to = n
+    within(u - 0.5, inv_.a, 0.0, mw, n, mut from, mut to)
+    within(v - 0.5, inv_.b, 0.0, mh, n, mut from, mut to)
+    let a = 0i64
+    let b = 0i64
+    if from < to {
+        // The ends of a straight line in whole numbers say where all of it is.
+        a = fixed(u - 0.5 + inv_.a * from.to_f64())
+        b = fixed(v - 0.5 + inv_.b * from.to_f64())
+        while from < to && !(inside(a, mw) && inside(b, mh)) { a += du; b += dv; from += 1 }
+        while from < to && !(inside(a + du * (to - from - 1).to_i64(), mw) && inside(b + dv * (to - from - 1).to_i64(), mh)) { to -= 1 }
+    }
+    Stretch { from: from, to: to, a: a, b: b }
+}
+
+/// Composes a [[thin_scene]] over `px`, the pixels of `box`.
+@overflow(wrap)
+fn thin_replay(book: Book, scene: u32, box: geo.IRect, mut px: [f16], mut w: Worker) {
+    let saved = std.mem.take(mut w.smasks)
+    let wide = box.w().to_u64()
+    let stack: Vec<ClipEntry> = []
+    let m = std.mem.replace(mut w.mask, rast.Mask.new())
+    let i: i64 = -1
+    for it in book.scenes[scene.to_u64()].items {
+        i += 1
+        if it.op is .Skip { continue }
+        let b = it.box.meet(box)
+        if b.is_empty() || (it.clip != NONE && !clip_mask(book, it.clip, i, box, mut stack, mut w.scratch)) { continue }
+        if std.perf.now_ns() > book.deadline { break }
+        let .Still(u) = book.sources[it.source.to_u64()] else { continue }
+        let .Texture(t) = book.sources[u.texture.to_u64()] else { continue }
+        let masked = it.clip != NONE || it.smask != NONE
+        if masked { solid_mask(b, mut m); limit(book, it, stack, box, mut m, mut w); b = m.box; if b.is_empty() { continue } }
+        let n = b.w().to_u64()
+        let (mw, mh) = (t.w.to_f64() - 1.0, t.h.to_f64() - 1.0)
+        let du = fixed(u.inv.a)
+        let dv = fixed(u.inv.b)
+        for y in b.y0..b.y1 {
+            let r = stretch_of(u.inv, b.x0, y, n, mw, mh)
+            if r.from >= r.to { continue }
+            let at = (row_at(box, b.x0, y) + r.from) * 4
+            let none: [u8; 1] = [0]
+            let z = (y - b.y0).to_u64() * n
+            let cov: [u8] = if masked { m.data.view_of()[z + r.from..z + r.to] } else { none[0..0] }
+            thin_row(it.blend, t.thin, t.w.to_u64(), r.a, r.b, du, dv, cov, it.alpha, mut px[at..at + (r.to - r.from) * 4])
+        }
+    }
+    w.mask = move m
+    w.smasks = move saved
+}
+
+/// The mean over each page pixel of `x0..x1`, `y0..y1` of `SAMPLES` x `SAMPLES` samples, into rows `wide` pixels long.
+@overflow(wrap)
+fn thin_shrink(l: [f16], n: u64, rows: u64, mut out: [f32], wide: u64) {
+    let from = n * 16
+    let share = std.simd.f32x8.splat(1.0f32 / 16.0f32)
+    if l.len() < rows * 4 * from || out.len() < ((rows - 1) * wide + n) * 4 { return }
+    for y in 0..rows {
+        for x in 0..n {
+            let s = std.simd.f32x8.splat(0.0)
+            for j in 0..4u64 {
+                let at = (y * 4 + j) * from + x * 16
+                s = s + std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(l, at)) + std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(l, at + 8))
+            }
+            let q = s * share
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([q.lane(0) + q.lane(4), q.lane(1) + q.lane(5), q.lane(2) + q.lane(6), q.lane(3) + q.lane(7)]), mut out, (y * wide + x) * 4)
+        }
+    }
+}
+
+/// Single to half precision.
+@overflow(wrap)
+fn thin_of(px: [f32], mut out: [f16]) {
+    let n = std.num.min(px.len(), out.len())
+    let i: u64 = 0
+    while i + 4 <= n { std.simd.f16x4.store_slice(std.simd.f32x4.to_f16(std.simd.f32x4.load_slice(px, i)), mut out, i); i += 4 }
+    while i < n { out[i] = px[i].to_f16(); i += 1 }
+}
+
+/// A row of the texture at half the scale, border apart: `n` texels, from the rows `a` and `b` of the big one.
+@overflow(wrap)
+fn thin_halve(a: [f16], b: [f16], n: u64, mut out: [f16]) {
+    let q = std.simd.f16x4.splat(0.25)
+    for x in 0..n {
+        let s = std.simd.f16x8.load_slice(a, x * 8) + std.simd.f16x8.load_slice(b, x * 8)
+        std.simd.f16x4.store_slice(std.simd.f16x4.from_array([s.lane(0) + s.lane(4), s.lane(1) + s.lane(5), s.lane(2) + s.lane(6), s.lane(3) + s.lane(7)]) * q, mut out, x * 4)
+    }
+}
+
+/// [[sample_still]] for these textures.
+@overflow(wrap)
+fn still_thin(t: Texture, inv_: geo.Mat, box: geo.IRect, mut out: Vec<f32>) {
+    for i in 0..area4(box) { out[i] = 0.0f32 }
+    if t.thin.len() < t.w.to_u64() * t.h.to_u64() * 4 || t.w < 3 || t.h < 3 || !tame(inv_) { return }
+    let n = box.w().to_u64()
+    let du = fixed(inv_.a)
+    let dv = fixed(inv_.b)
+    for y in box.y0..box.y1 {
+        let r = stretch_of(inv_, box.x0, y, n, t.w.to_f64() - 1.0, t.h.to_f64() - 1.0)
+        let a = r.a
+        let b = r.b
+        let at = ((y - box.y0).to_u64() * n + r.from) * 4
+        for _ in r.from..r.to {
+            let v = std.simd.f16x8.to_f32(thin_look(t.thin, t.w.to_u64(), a, b, 0, 0))
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([v.lane(0), v.lane(1), v.lane(2), v.lane(3)]), mut out, at)
+            a += du
+            b += dv
+            at += 4
+        }
+    }
+}

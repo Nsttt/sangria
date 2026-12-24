@@ -71,6 +71,7 @@ fn Ctx.fine(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let blended = c.blended
     let grain = c.grain
     let size = c.size
+    let deep = c.deep
     c.blended = false
     c.dense = true
     c.grain = grain / k.to_f64()
@@ -78,6 +79,7 @@ fn Ctx.fine(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     c.form_body(mut d, res, f, q, depth)
     let sc = c.seal(move saved)
     c.blended = blended
+    c.deep = deep
     c.dense = false
     c.grain = grain
     c.size = size
@@ -124,14 +126,16 @@ fn Ctx.grouped(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: Stat
         c.blended = false
         c.grain = grain * std.f64.min(1.0, long / side.to_f64())
         c.size = [side + 2, side + 2]
+        let deep = c.deep
+        c.deep = 0
         // One clear texel all around: past its edge a form is transparent.
         c.form_body(mut d, res, f, plain_state(outer, to, geo.IRect { x0: 1, y0: 1, x1: s + 1, y1: s + 1 }), depth)
-        let sc = c.seal(move saved)
+        let sc = c.seal_kiln(move saved)
         c.blended = blended
         c.grain = grain
         c.size = size
-        c.book.sources.push(.Texture(Texture { w: side + 2, h: side + 2, px: rasterize_rgba(c.book, sc, side + 2, side + 2), inv: geo.Mat.identity() }))
-        at = (c.book.sources.len() - 1).to_u32()
+        at = c.kiln(Kiln { source: NONE, side: side + 2, scene: sc, level: c.deep + 1 })
+        c.deep = deep
         c.groups.insert(key, at)
     }
     let .Some(inv) = m.invert() else { return true }
@@ -142,15 +146,13 @@ fn Ctx.grouped(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: Stat
         let small = (id, key.1, half | (1u32 << 31) | (std.num.min(side, 65535) << 12))
         let next = c.groups.get_cloned(small) ?? NONE
         if next == NONE {
-            let px: Vec<f32> = []
-            if c.book.sources[at.to_u64()] is .Texture(t) { px = halve(t.px, half) }
-            c.form_px += px.len() / 4
-            c.book.sources.push(.Texture(Texture { w: half + 2, h: half + 2, px: move px, inv: geo.Mat.identity() }))
-            next = (c.book.sources.len() - 1).to_u32()
+            c.form_px += (half + 2).to_u64() * (half + 2).to_u64()
+            next = c.kiln(Kiln { source: NONE, side: half + 2, from: at, level: (c.levels.get_cloned(at) ?? 0) + 1 })
             c.groups.insert(small, next)
         }
         at = next
     }
+    c.deep = std.num.max(c.deep, c.levels.get_cloned(at) ?? 0)
     let z = half.to_f64() / side.to_f64()
     let look = inv.then(to).then(geo.Mat { a: z, d: z, e: 1.0 - z, f: 1.0 - z })
     let g = geo.Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }.transform(m)
@@ -158,25 +160,6 @@ fn Ctx.grouped(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: Stat
     c.book.sources.push(.Still(TileUse { texture: at, inv: look, taps: 1 }))
     c.push(Item { op: .Image, blend: outer.blend, clip: outer.clip, smask: outer.smask, alpha: outer.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: box })
     true
-}
-
-/// A square texture with a clear border at half its scale: `n` texels a side, border apart.
-@overflow(wrap)
-fn halve(px: [f32], n: u32) -> Vec<f32> {
-    let w = n.to_u64() + 2
-    let from = n.to_u64() * 2 + 2
-    let out: Vec<f32> = Vec.filled(w * w * 4, 0.0f32)
-    if px.len() < from * from * 4 { return out }
-    let q = std.simd.f32x4.splat(0.25)
-    for y in 0..n.to_u64() {
-        for x in 0..n.to_u64() {
-            let a = ((y * 2 + 1) * from + x * 2 + 1) * 4
-            let b = a + from * 4
-            let s = std.simd.f32x4.load_slice(px, a) + std.simd.f32x4.load_slice(px, a + 4) + std.simd.f32x4.load_slice(px, b) + std.simd.f32x4.load_slice(px, b + 4)
-            std.simd.f32x4.store_slice(s * q, mut out, ((y + 1) * w + x + 1) * 4)
-        }
-    }
-    out
 }
 
 /// The part of 0..n where `a + d * i` stays within `lo`..`hi`.
@@ -257,6 +240,7 @@ fn sample_still(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
     let n = box.w().to_u64()
     grow(mut out, area4(box))
     let wide = t.w.to_u64()
+    if !t.thin.is_empty() { still_thin(t, inv_, box, mut out); return }
     if t.px.len() < wide * t.h.to_u64() * 4 || t.w < 3 || t.h < 3 { return }
     let zero = std.simd.f32x4.splat(0.0)
     let px = t.px.view_of()
@@ -311,13 +295,22 @@ fn paint_fine(book: Book, u: FineUse, box: geo.IRect, mut out: Vec<f32>, mut w: 
     let wide = box.w().to_u64()
     grow(mut out, area4(box))
     let share = std.simd.f32x4.splat(1.0f32 / (k * k).to_f32())
+    let thin = SAMPLES == 4 && thin_scene(book, u.scene)
     let y0 = box.y0
     while y0 < box.y1 {
         let y1 = std.num.min(box.y1, y0 + FINE_H)
         let x0 = box.x0
         while x0 < box.x1 {
             let x1 = std.num.min(box.x1, x0 + FINE_W)
-            let l = Layer.clear(geo.IRect { x0: x0 * k, y0: y0 * k, x1: x1 * k, y1: y1 * k })
+            let part = geo.IRect { x0: x0 * k, y0: y0 * k, x1: x1 * k, y1: y1 * k }
+            if thin {
+                let half: Vec<f16> = Vec.filled(area4(part), NIL16)
+                thin_replay(book, u.scene, part, mut half.view_of_mut(), mut w)
+                thin_shrink(half, (x1 - x0).to_u64(), (y1 - y0).to_u64(), mut out.items.slice_mut(((y0 - box.y0).to_u64() * wide + (x0 - box.x0).to_u64()) * 4, out.len()), wide)
+                x0 = x1
+                continue
+            }
+            let l = Layer.clear(part)
             replay(book, u.scene, [], mut l, mut w)
             let from = (x1 - x0).to_u64() * n * 4
             for y in y0..y1 {

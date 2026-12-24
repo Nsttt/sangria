@@ -55,6 +55,8 @@ pub struct Clip {
 pub struct Texture {
     pub w: u32, pub h: u32,
     pub px: Vec<f32>,
+    /// The same in half precision, instead of `px`: textures of groups.
+    pub thin: Vec<f16> = [],
     pub inv: geo.Mat,
     pub wrap: bool = false,
     pub bilinear: bool = false,

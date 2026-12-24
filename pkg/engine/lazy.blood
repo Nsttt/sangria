@@ -130,8 +130,10 @@ fn Ctx.bake(mut c: Ctx) needs { std.tasks.Tasks } {
         c.book.scenes[k.to_u64()].items = move v
     }
     let todo = std.mem.take(mut c.ovens)
+    let kilns = std.mem.take(mut c.kilns)
+    c.kiln_ready(kilns)
     let level: u32 = 1
-    let left = todo.len()
+    let left = todo.len() + kilns.len()
     while left > 0 {
         let now = todo.filter { o => o.level == level }
         let book: view Book = c.book
@@ -148,7 +150,7 @@ fn Ctx.bake(mut c: Ctx) needs { std.tasks.Tasks } {
                 c.book.sources[o.source.to_u64()] = .Texture(Texture { w: o.w, h: o.h, px: std.mem.take(mut px), inv: geo.Mat.identity() })
             }
         }
-        left -= now.len()
+        left -= now.len() + c.fire(kilns, level)
         level += 1
     }
 }

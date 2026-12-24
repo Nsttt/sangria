@@ -80,6 +80,7 @@ pub struct Ctx {
     exact_cells: u64 = 0,
     /// Form tiles still to be drawn, how many of them are inside one another, and the most so far in what is being read.
     ovens: Vec<Oven>,
+    kilns: Vec<Kiln> = [],
     levels: Map<u32, u32>,
     deep: u32 = 0,
     /// Scenes put aside before their shapes were flattened.
