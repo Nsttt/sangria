@@ -564,168 +564,250 @@ fn device_ink(c: Ctx, space: u32, n: [f64]) -> Ink { Ink { space: space, rgb: c.
 
 const STACK: u64 = 64
 
+/// What one content stream keeps between operators.
+struct Frame {
+    s: State,
+    saved: Vec<State> = [],
+    num: Vec<f64> = [],
+    text: Vec<u8> = [],
+    // Array items between brackets, for TJ and d.
+    list: Vec<Tok> = [],
+    name: (u64, u64),
+    last: cos.Obj = .Null,
+    str_: (u64, u64),
+    path: geo.Path,
+    cur: [f64; 2] = [0.0, 0.0],
+    start: [f64; 2] = [0.0, 0.0],
+    pending: u8 = 0,
+    t: TextState,
+    marks: Vec<bool> = [],
+}
+fn Frame.new(s: State) -> Frame {
+    Frame { name: (0, 0), str_: (0, 0), s: s.clone(), path: geo.Path.new(), t: TextState { tm: geo.Mat.identity(), lm: geo.Mat.identity(), clip: [], clip_box: geo.IRect {}, clipping: false } }
+}
+
+/// Streams at least this long are tokenized in parallel first.
+const TAPE_MIN: u64 = 262_144
+
 /// Runs one content stream. `s0` is the state it starts with; nothing it does outlives it except the items.
 fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth: u32) needs { std.tasks.Tasks } {
     if depth > MAX_DEPTH + 4 || c.stopped { return }
-    let s = s0.clone()
-    let saved: Vec<State> = []
-    let num: Vec<f64> = []
-    let text: Vec<u8> = []
-    // Array items between brackets, for TJ and d.
-    let list: Vec<Tok> = []
-    let inside = false
-    let name: (u64, u64) = (0, 0)
-    let last: cos.Obj = .Null
-    let str_: (u64, u64) = (0, 0)
-    let path = geo.Path.new()
-    let cur: [f64; 2] = [0.0, 0.0]
-    let start: [f64; 2] = [0.0, 0.0]
-    let pending: u8 = 0
-    let t = TextState { tm: geo.Mat.identity(), lm: geo.Mat.identity(), clip: [], clip_box: geo.IRect {}, clipping: false }
-    let marks: Vec<bool> = []
+    let f = Frame.new(s0)
     let hidden0 = c.hidden
-    let at: u64 = 0
-    loop {
-        let tok = next(mut d, src, mut at, mut text)
-        let v: Verb = .Unknown
-        match tok {
-            .End => break,
-            .Num(x) => { if inside { list.push(tok) } else { if num.len() >= STACK { num.clear() }; num.push(x) }; continue },
-            .Name { a, b } => { name = (a, b); continue },
-            .Str { a, b } => { if inside { list.push(tok) } else { str_ = (a, b) }; continue },
-            .Open => { inside = true; list.clear(); continue },
-            .Shut => { inside = false; continue },
-            .Obj(o) => { last = o; continue },
-            .Verb(x) => v = x,
-        }
-        inside = false
-        c.steps += 1
-        if c.steps % 4096 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
-        if c.stopped { break }
-        let n = num.len()
-        match v {
-            .Move => if n >= 2 { cur = [num[n - 2], num[n - 1]]; start = cur; path.move_to(cur[0], cur[1]) },
-            .Line => if n >= 2 { cur = [num[n - 2], num[n - 1]]; if path.is_empty() { start = cur; path.move_to(cur[0], cur[1]) } else { path.line_to(cur[0], cur[1]) } },
-            .Curve => if n >= 6 {
-                if path.is_empty() { start = [num[n - 6], num[n - 5]]; path.move_to(start[0], start[1]) }
-                path.cubic_to(num[n - 6], num[n - 5], num[n - 4], num[n - 3], num[n - 2], num[n - 1]); cur = [num[n - 2], num[n - 1]]
-            },
-            .CurveV => if n >= 4 { if path.is_empty() { cur = [num[n - 4], num[n - 3]]; start = cur; path.move_to(cur[0], cur[1]) }; path.cubic_to(cur[0], cur[1], num[n - 4], num[n - 3], num[n - 2], num[n - 1]); cur = [num[n - 2], num[n - 1]] },
-            .CurveY => if n >= 4 { if path.is_empty() { start = [num[n - 4], num[n - 3]]; path.move_to(start[0], start[1]) }; path.cubic_to(num[n - 4], num[n - 3], num[n - 2], num[n - 1], num[n - 2], num[n - 1]); cur = [num[n - 2], num[n - 1]] },
-            .Close => if !path.is_empty() { path.close(); cur = start },
-            .Rect => if n >= 4 { path.rect(num[n - 4], num[n - 3], num[n - 2], num[n - 1]); cur = [num[n - 4], num[n - 3]]; start = cur },
-            .Save => if saved.len() < MAX_STATES { saved.push(s.clone()) },
-            .Restore => if saved.try_pop() is .Some(o) { s = move o },
-            .Concat => if n >= 6 { s.ctm = geo.Mat { a: num[n - 6], b: num[n - 5], c: num[n - 4], d: num[n - 3], e: num[n - 2], f: num[n - 1] }.then(s.ctm) },
-            .Width => if n >= 1 { s.width = std.f64.abs(num[n - 1]) },
-            .Cap => if n >= 1 { s.cap = cap_of(num[n - 1]) },
-            .Join => if n >= 1 { s.join = join_of(num[n - 1]) },
-            .Miter => if n >= 1 { s.miter = num[n - 1] },
-            .Dash => { let a: Vec<f64> = []; for q in list { if q is .Num(x) { a.push(x) } }; set_dash(mut s, move a, if n >= 1 { num[n - 1] } else { 0.0 }) },
-            .State => {
-                let gs = d.get(res, "ExtGState")
-                let o = d.get(gs, std.text.from_utf8_lossy(src[name.0..name.1]))
-                if is_dict(o) { c.set_state(mut d, res, o, mut s, depth) }
-            },
-            .Clip => pending = 1,
-            .EoClip => pending = 2,
-            .EndPath | .Fill | .EoFill | .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke => {
-                if (v is .CloseStroke | .CloseFillStroke | .CloseEoFillStroke) && !path.is_empty() { path.close() }
-                let eo = v is .EoFill | .EoFillStroke | .CloseEoFillStroke
-                let fills = !(v is .EndPath | .Stroke | .CloseStroke)
-                let lines = v is .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke
-                if !path.is_empty() {
-                    if fills && c.hidden == 0 { c.paint_edges(mut d, res, s, rast.flatten(path, s.ctm, TOL), eo, s.fill, s.fill_alpha, depth) }
-                    if lines && c.hidden == 0 { c.stroke_path(mut d, res, s, path, depth) }
-                    if pending != 0 { c.add_clip(mut s, rast.flatten(path, s.ctm, TOL), pending == 2) }
-                }
-                pending = 0
-                path.clear()
-            },
-            .Shade => if c.hidden == 0 && !s.clip_box.is_empty() {
-                let sh = d.get(res, "Shading")
-                let o = d.get(sh, std.text.from_utf8_lossy(src[name.0..name.1]))
-                if s.ctm.invert() is .Some(inv) {
-                    if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, s.ctm.mean_scale())) is .Some(g) {
-                        let q = g.clone()
-                        q.background = .None
-                        c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: s.ctm }))
-                        c.push(Item { op: .Shade, blend: s.blend, clip: s.clip, smask: s.smask, alpha: s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: s.clip_box })
-                    }
-                }
-            },
-            .FillGray => if n >= 1 && !c.locked { s.fill = device_ink(c, 0, num[n - 1..n]) },
-            .StrokeGray => if n >= 1 && !c.locked { s.line = device_ink(c, 0, num[n - 1..n]) },
-            .FillRgb => if n >= 3 && !c.locked { s.fill = device_ink(c, 1, num[n - 3..n]) },
-            .StrokeRgb => if n >= 3 && !c.locked { s.line = device_ink(c, 1, num[n - 3..n]) },
-            .FillCmyk => if n >= 4 && !c.locked { s.fill = device_ink(c, 2, num[n - 4..n]) },
-            .StrokeCmyk => if n >= 4 && !c.locked { s.line = device_ink(c, 2, num[n - 4..n]) },
-            .FillSpace | .StrokeSpace => if !c.locked {
-                let k = c.pick_space(mut d, res, std.text.from_utf8_lossy(src[name.0..name.1]))
-                if k != NONE { let i = c.ink_in(k); if v is .FillSpace { s.fill = i } else { s.line = i } }
-            },
-            .FillColor => if !c.locked { s.fill = c.set_color(mut d, res, s.fill, num, std.text.from_utf8_lossy(src[name.0..name.1])) },
-            .StrokeColor => if !c.locked { s.line = c.set_color(mut d, res, s.line, num, std.text.from_utf8_lossy(src[name.0..name.1])) },
-            .Do => c.xobject(mut d, res, std.text.from_utf8_lossy(src[name.0..name.1]), s, depth),
-            .Inline => at = c.inline_image(mut d, res, src, at, s, depth),
-            .BeginText => { t.tm = geo.Mat.identity(); t.lm = geo.Mat.identity(); t.clip.clear() },
-            .EndText => if !t.clip.is_empty() {
-                let e = rast.Edges { lines: std.mem.take(mut t.clip), box: t.clip_box }
-                c.add_clip(mut s, move e, false)
-            },
-            .CharSpace => if n >= 1 { s.char_space = num[n - 1] },
-            .WordSpace => if n >= 1 { s.word_space = num[n - 1] },
-            .Scale => if n >= 1 { s.scale = num[n - 1] / 100.0 },
-            .Leading => if n >= 1 { s.leading = num[n - 1] },
-            .Rise => if n >= 1 { s.rise = num[n - 1] },
-            .TextMode => if n >= 1 { s.mode = num[n - 1].to_i64() },
-            .Font => {
-                let fl = d.get(res, "Font")
-                let raw = d.get_raw(fl, std.text.from_utf8_lossy(src[name.0..name.1]))
-                s.font = c.font_of(mut d, raw)
-                if n >= 1 { s.size = num[n - 1] }
-            },
-            .TextMove | .TextMoveLead => if n >= 2 {
-                if v is .TextMoveLead { s.leading = -num[n - 1] }
-                t.lm = geo.Mat.translate(num[n - 2], num[n - 1]).then(t.lm); t.tm = t.lm
-            },
-            .NextLine => { t.lm = geo.Mat.translate(0.0, -s.leading).then(t.lm); t.tm = t.lm },
-            .TextMatrix => if n >= 6 { t.lm = geo.Mat { a: num[n - 6], b: num[n - 5], c: num[n - 4], d: num[n - 3], e: num[n - 2], f: num[n - 1] }; t.tm = t.lm },
-            .ShowText | .QuoteText | .QuoteSpaced => {
-                if v is .QuoteSpaced && n >= 2 { s.word_space = num[n - 2]; s.char_space = num[n - 1] }
-                if !(v is .ShowText) { t.lm = geo.Mat.translate(0.0, -s.leading).then(t.lm); t.tm = t.lm }
-                c.show(mut d, res, mut s, mut t, text.view_of()[str_.0..str_.1], depth)
-            },
-            .ShowArray => {
-                let vertical = s.font != NONE && c.fonts[s.font.to_u64()].vertical
-                for q in list {
-                    if q is .Str { a, b } { c.show(mut d, res, mut s, mut t, text.view_of()[a..b], depth) }
-                    else if q is .Num(x) { let k = -x / 1000.0 * s.size; t.tm = (if vertical { geo.Mat.translate(0.0, k) } else { geo.Mat.translate(k * s.scale, 0.0) }).then(t.tm) }
-                }
-            },
-            .Glyph1 => { c.locked = true },
-            .BeginMark => if marks.len() < MAX_STATES { marks.push(false) },
-            .BeginProps => if marks.len() < MAX_STATES {
-                // Tag and properties: `name` holds the last name read, so /OC /MC0 BDC leaves MC0 there.
-                let hide = false
-                if last is .Null {
-                    let pl = d.get(res, "Properties")
-                    let raw = d.get_raw(pl, std.text.from_utf8_lossy(src[name.0..name.1]))
-                    if !(raw is .Null) { let o = d.resolve(raw); let ty = d.get(o, "Type"); let tn = d.name(ty); if tn == "OCG" || tn == "OCMD" { hide = !d.oc_visible(raw) } }
-                }
-                marks.push(hide)
-                if hide { c.hidden += 1 }
-            },
-            .EndMark => if marks.try_pop() is .Some(true) { c.hidden -= 1 },
-            .Glyph0 | .Nop | .Unknown => {},
-        }
-        num.clear()
-        text.clear()
-        list.clear()
-        last = .Null
-        str_ = (0, 0)
+    if src.len() < TAPE_MIN {
+        let at: u64 = 0
+        while c.step(mut d, res, src, mut f, mut at, depth) {}
+    } else {
+        for t in tapes(src, 131_072) { if !c.play(mut d, res, src, mut f, t, depth) { break } }
     }
     c.hidden = hidden0
+}
+
+/// Runs a tape; false when the page has to stop.
+fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t: Tape, depth: u32) -> bool needs { std.tasks.Tasks } {
+    let k: u64 = 0
+    let slow: u64 = 0
+    let run: u64 = 0
+    let v = t.nums.view_of()
+    for op in t.ops {
+        if op == T_LINE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; if f.path.is_empty() { f.start = [x, y]; f.path.move_to(x, y) } else { f.path.line_to(x, y) } }
+        else if op == T_MOVE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; f.start = [x, y]; f.path.move_to(x, y) }
+        else if op == T_CURVE {
+            if f.path.is_empty() { f.start = [v[k], v[k + 1]]; f.path.move_to(v[k], v[k + 1]) }
+            f.path.cubic_to(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5]); f.cur = [v[k + 4], v[k + 5]]; k += 6
+        }
+        else if op == T_CLOSE { if !f.path.is_empty() { f.path.close(); f.cur = f.start } }
+        else if op == T_RECT { f.path.rect(v[k], v[k + 1], v[k + 2], v[k + 3]); f.cur = [v[k], v[k + 1]]; f.start = f.cur; k += 4 }
+        else if op == T_CURVE_V {
+            if f.path.is_empty() { f.cur = [v[k], v[k + 1]]; f.start = f.cur; f.path.move_to(v[k], v[k + 1]) }
+            f.path.cubic_to(f.cur[0], f.cur[1], v[k], v[k + 1], v[k + 2], v[k + 3]); f.cur = [v[k + 2], v[k + 3]]; k += 4
+        }
+        else if op == T_CURVE_Y {
+            if f.path.is_empty() { f.start = [v[k], v[k + 1]]; f.path.move_to(v[k], v[k + 1]) }
+            f.path.cubic_to(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 2], v[k + 3]); f.cur = [v[k + 2], v[k + 3]]; k += 4
+        }
+        else if op == T_STROKE || op == T_FILL { c.exec(mut d, res, src, mut f, if op == T_FILL { .Fill } else { .Stroke }, 0, depth); if !c.tick() { return false } }
+        else if op == T_SEGMENTS {
+            let n = t.runs[run]
+            run += 1
+            c.segments(mut d, res, mut f, v[k..k + n * 4], depth)
+            k += n * 4
+            if !c.tick() { return false }
+        }
+        else {
+            let (a, b) = t.slow[slow]
+            slow += 1
+            let at = a
+            while at < b { if !c.step(mut d, res, src, mut f, mut at, depth) { if c.stopped { return false }; break } }
+        }
+    }
+    true
+}
+
+/// Counts one operator and watches the clock.
+fn Ctx.tick(mut c: Ctx) -> bool {
+    c.steps += 1
+    if c.steps % 4096 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
+    !c.stopped
+}
+
+/// `m l S` once per four numbers.
+fn Ctx.segments(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, v: [f64], depth: u32) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i + 3 < v.len() {
+        // A path already begun goes with the first stroke, as `m` only starts a new subpath.
+        f.path.move_to(v[i], v[i + 1])
+        f.path.line_to(v[i + 2], v[i + 3])
+        c.exec(mut d, res, [], mut f, .Stroke, 0, depth)
+        if !c.tick() { return }
+        i += 4
+    }
+}
+
+/// Reads tokens up to and including one operator and runs it; false at the end of the stream.
+fn Ctx.step(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, mut at: u64, depth: u32) -> bool needs { std.tasks.Tasks } {
+    f.num.clear()
+    f.text.clear()
+    f.list.clear()
+    f.last = .Null
+    f.str_ = (0, 0)
+    let inside = false
+    loop {
+        let tok = next(mut d, src, mut at, mut f.text)
+        match tok {
+            .End => return false,
+            .Num(x) => { if inside { f.list.push(tok) } else { if f.num.len() >= STACK { f.num.clear() }; f.num.push(x) } },
+            .Name { a, b } => { f.name = (a, b) },
+            .Str { a, b } => { if inside { f.list.push(tok) } else { f.str_ = (a, b) } },
+            .Open => { inside = true; f.list.clear() },
+            .Shut => { inside = false },
+            .Obj(o) => { f.last = o },
+            .Verb(v) => {
+                if v is .Inline { at = c.inline_image(mut d, res, src, at, f.s, depth) } else { c.exec(mut d, res, src, mut f, v, at, depth) }
+                return c.tick()
+            },
+        }
+    }
+}
+
+fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v: Verb, at: u64, depth: u32) needs { std.tasks.Tasks } {
+    let n = f.num.len()
+    match v {
+        .Move => if n >= 2 { f.cur = [f.num[n - 2], f.num[n - 1]]; f.start = f.cur; f.path.move_to(f.cur[0], f.cur[1]) },
+        .Line => if n >= 2 { f.cur = [f.num[n - 2], f.num[n - 1]]; if f.path.is_empty() { f.start = f.cur; f.path.move_to(f.cur[0], f.cur[1]) } else { f.path.line_to(f.cur[0], f.cur[1]) } },
+        .Curve => if n >= 6 {
+            if f.path.is_empty() { f.start = [f.num[n - 6], f.num[n - 5]]; f.path.move_to(f.start[0], f.start[1]) }
+            f.path.cubic_to(f.num[n - 6], f.num[n - 5], f.num[n - 4], f.num[n - 3], f.num[n - 2], f.num[n - 1]); f.cur = [f.num[n - 2], f.num[n - 1]]
+        },
+        .CurveV => if n >= 4 { if f.path.is_empty() { f.cur = [f.num[n - 4], f.num[n - 3]]; f.start = f.cur; f.path.move_to(f.cur[0], f.cur[1]) }; f.path.cubic_to(f.cur[0], f.cur[1], f.num[n - 4], f.num[n - 3], f.num[n - 2], f.num[n - 1]); f.cur = [f.num[n - 2], f.num[n - 1]] },
+        .CurveY => if n >= 4 { if f.path.is_empty() { f.start = [f.num[n - 4], f.num[n - 3]]; f.path.move_to(f.start[0], f.start[1]) }; f.path.cubic_to(f.num[n - 4], f.num[n - 3], f.num[n - 2], f.num[n - 1], f.num[n - 2], f.num[n - 1]); f.cur = [f.num[n - 2], f.num[n - 1]] },
+        .Close => if !f.path.is_empty() { f.path.close(); f.cur = f.start },
+        .Rect => if n >= 4 { f.path.rect(f.num[n - 4], f.num[n - 3], f.num[n - 2], f.num[n - 1]); f.cur = [f.num[n - 4], f.num[n - 3]]; f.start = f.cur },
+        .Save => if f.saved.len() < MAX_STATES { f.saved.push(f.s.clone()) },
+        .Restore => if f.saved.try_pop() is .Some(o) { f.s = move o },
+        .Concat => if n >= 6 { f.s.ctm = geo.Mat { a: f.num[n - 6], b: f.num[n - 5], c: f.num[n - 4], d: f.num[n - 3], e: f.num[n - 2], f: f.num[n - 1] }.then(f.s.ctm) },
+        .Width => if n >= 1 { f.s.width = std.f64.abs(f.num[n - 1]) },
+        .Cap => if n >= 1 { f.s.cap = cap_of(f.num[n - 1]) },
+        .Join => if n >= 1 { f.s.join = join_of(f.num[n - 1]) },
+        .Miter => if n >= 1 { f.s.miter = f.num[n - 1] },
+        .Dash => { let a: Vec<f64> = []; for q in f.list { if q is .Num(x) { a.push(x) } }; set_dash(mut f.s, move a, if n >= 1 { f.num[n - 1] } else { 0.0 }) },
+        .State => {
+            let gs = d.get(res, "ExtGState")
+            let o = d.get(gs, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            if is_dict(o) { c.set_state(mut d, res, o, mut f.s, depth) }
+        },
+        .Clip => f.pending = 1,
+        .EoClip => f.pending = 2,
+        .EndPath | .Fill | .EoFill | .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke => {
+            if (v is .CloseStroke | .CloseFillStroke | .CloseEoFillStroke) && !f.path.is_empty() { f.path.close() }
+            let eo = v is .EoFill | .EoFillStroke | .CloseEoFillStroke
+            let fills = !(v is .EndPath | .Stroke | .CloseStroke)
+            let lines = v is .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke
+            if !f.path.is_empty() {
+                if fills && c.hidden == 0 { c.paint_edges(mut d, res, f.s, rast.flatten(f.path, f.s.ctm, TOL), eo, f.s.fill, f.s.fill_alpha, depth) }
+                if lines && c.hidden == 0 { c.stroke_path(mut d, res, f.s, f.path, depth) }
+                if f.pending != 0 { c.add_clip(mut f.s, rast.flatten(f.path, f.s.ctm, TOL), f.pending == 2) }
+            }
+            f.pending = 0
+            f.path.clear()
+        },
+        .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() {
+            let sh = d.get(res, "Shading")
+            let o = d.get(sh, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            if f.s.ctm.invert() is .Some(inv) {
+                if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
+                    let q = g.clone()
+                    q.background = .None
+                    c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: f.s.ctm }))
+                    c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: f.s.clip_box })
+                }
+            }
+        },
+        .FillGray => if n >= 1 && !c.locked { f.s.fill = device_ink(c, 0, f.num[n - 1..n]) },
+        .StrokeGray => if n >= 1 && !c.locked { f.s.line = device_ink(c, 0, f.num[n - 1..n]) },
+        .FillRgb => if n >= 3 && !c.locked { f.s.fill = device_ink(c, 1, f.num[n - 3..n]) },
+        .StrokeRgb => if n >= 3 && !c.locked { f.s.line = device_ink(c, 1, f.num[n - 3..n]) },
+        .FillCmyk => if n >= 4 && !c.locked { f.s.fill = device_ink(c, 2, f.num[n - 4..n]) },
+        .StrokeCmyk => if n >= 4 && !c.locked { f.s.line = device_ink(c, 2, f.num[n - 4..n]) },
+        .FillSpace | .StrokeSpace => if !c.locked {
+            let k = c.pick_space(mut d, res, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            if k != NONE { let i = c.ink_in(k); if v is .FillSpace { f.s.fill = i } else { f.s.line = i } }
+        },
+        .FillColor => if !c.locked { f.s.fill = c.set_color(mut d, res, f.s.fill, f.num, std.text.from_utf8_lossy(src[f.name.0..f.name.1])) },
+        .StrokeColor => if !c.locked { f.s.line = c.set_color(mut d, res, f.s.line, f.num, std.text.from_utf8_lossy(src[f.name.0..f.name.1])) },
+        .Do => c.xobject(mut d, res, std.text.from_utf8_lossy(src[f.name.0..f.name.1]), f.s, depth),
+        .Inline => {},
+        .BeginText => { f.t.tm = geo.Mat.identity(); f.t.lm = geo.Mat.identity(); f.t.clip.clear() },
+        .EndText => if !f.t.clip.is_empty() {
+            let e = rast.Edges { lines: std.mem.take(mut f.t.clip), box: f.t.clip_box }
+            c.add_clip(mut f.s, move e, false)
+        },
+        .CharSpace => if n >= 1 { f.s.char_space = f.num[n - 1] },
+        .WordSpace => if n >= 1 { f.s.word_space = f.num[n - 1] },
+        .Scale => if n >= 1 { f.s.scale = f.num[n - 1] / 100.0 },
+        .Leading => if n >= 1 { f.s.leading = f.num[n - 1] },
+        .Rise => if n >= 1 { f.s.rise = f.num[n - 1] },
+        .TextMode => if n >= 1 { f.s.mode = f.num[n - 1].to_i64() },
+        .Font => {
+            let fl = d.get(res, "Font")
+            let raw = d.get_raw(fl, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+            f.s.font = c.font_of(mut d, raw)
+            if n >= 1 { f.s.size = f.num[n - 1] }
+        },
+        .TextMove | .TextMoveLead => if n >= 2 {
+            if v is .TextMoveLead { f.s.leading = -f.num[n - 1] }
+            f.t.lm = geo.Mat.translate(f.num[n - 2], f.num[n - 1]).then(f.t.lm); f.t.tm = f.t.lm
+        },
+        .NextLine => { f.t.lm = geo.Mat.translate(0.0, -f.s.leading).then(f.t.lm); f.t.tm = f.t.lm },
+        .TextMatrix => if n >= 6 { f.t.lm = geo.Mat { a: f.num[n - 6], b: f.num[n - 5], c: f.num[n - 4], d: f.num[n - 3], e: f.num[n - 2], f: f.num[n - 1] }; f.t.tm = f.t.lm },
+        .ShowText | .QuoteText | .QuoteSpaced => {
+            if v is .QuoteSpaced && n >= 2 { f.s.word_space = f.num[n - 2]; f.s.char_space = f.num[n - 1] }
+            if !(v is .ShowText) { f.t.lm = geo.Mat.translate(0.0, -f.s.leading).then(f.t.lm); f.t.tm = f.t.lm }
+            c.show(mut d, res, mut f.s, mut f.t, f.text.view_of()[f.str_.0..f.str_.1], depth)
+        },
+        .ShowArray => {
+            let vertical = f.s.font != NONE && c.fonts[f.s.font.to_u64()].vertical
+            for q in f.list {
+                if q is .Str { a, b } { c.show(mut d, res, mut f.s, mut f.t, f.text.view_of()[a..b], depth) }
+                else if q is .Num(x) { let k = -x / 1000.0 * f.s.size; f.t.tm = (if vertical { geo.Mat.translate(0.0, k) } else { geo.Mat.translate(k * f.s.scale, 0.0) }).then(f.t.tm) }
+            }
+        },
+        .Glyph1 => { c.locked = true },
+        .BeginMark => if f.marks.len() < MAX_STATES { f.marks.push(false) },
+        .BeginProps => if f.marks.len() < MAX_STATES {
+            // Tag and properties: `name` holds the last name read, so /OC /MC0 BDC leaves MC0 there.
+            let hide = false
+            if f.last is .Null {
+                let pl = d.get(res, "Properties")
+                let raw = d.get_raw(pl, std.text.from_utf8_lossy(src[f.name.0..f.name.1]))
+                if !(raw is .Null) { let o = d.resolve(raw); let ty = d.get(o, "Type"); let tn = d.name(ty); if tn == "OCG" || tn == "OCMD" { hide = !d.oc_visible(raw) } }
+            }
+            f.marks.push(hide)
+            if hide { c.hidden += 1 }
+        },
+        .EndMark => if f.marks.try_pop() is .Some(true) { c.hidden -= 1 },
+        .Glyph0 | .Nop | .Unknown => {},
+    }
 }
 
 /// BI ... ID data EI. Returns the position after EI.
