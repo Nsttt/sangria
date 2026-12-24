@@ -107,6 +107,7 @@ pub struct Machine { a: Asm, kernels: Vec<u32>, shapes: Vec<u32>, entries: Vec<u
 
 pub fn Program.assemble(mut p: Program, mut c: Compiler, engine: Engine) {
     let runs = c.runs()
+    let idle = c.idle_loops(runs, p.outputs.to_u64())
     let cost: u64 = 0
     for r in runs {
         let nodes: u64 = 0
@@ -146,7 +147,7 @@ pub fn Program.assemble(mut p: Program, mut c: Compiler, engine: Engine) {
         }
         if whole && r.0 == rc.end { p.relay_end(mut n, mut l, rc, mut relay) }
         if r.2 > 1 {
-            p.add_loop(mut c, mut n, mut l, r)
+            p.add_loop(mut c, mut n, mut l, r, idle)
         } else if item.narrow {
             p.add_instance(c, mut n, mut l, item.frag)
         } else {
@@ -296,12 +297,13 @@ pub fn Program.add_kernel(mut p: Program, c: Compiler, mut n: Machine, mut l: La
     for b in before { p.binds.push(offset_of(b)) }
     for m in made { p.binds.push(offset_of(m)) }
 }
-pub fn Program.add_loop(mut p: Program, mut c: Compiler, mut n: Machine, mut l: Layout, r: (u64, u64, u64)) {
+pub fn Program.add_loop(mut p: Program, mut c: Compiler, mut n: Machine, mut l: Layout, r: (u64, u64, u64), idle: [u64]) {
     for v in 0..l.rep.len() { p.widen(mut n, mut l, v) }
     let id = c.fuse(r.0, r.1).to_u64()
     let f = c.frags.get_view(id)
     let .Some(f) = f else { return }
     let x = Loop.of(Kernel.lower(c.code[f.at..f.at + 2 * f.nodes], f.nodes, f.ins, f.outs))
+    x.idle = x.reads_nothing(r.0, idle)
     p.close(mut n)
     let at = n.a.w.len().to_u32()
     if n.on && n.a.looped(mut x) { x.entry = n.entry(at) }
@@ -388,8 +390,8 @@ pub fn Program.follow(p: Program, from: u64, n: u64, mut ws: Work) {
 }
 
 /// Reusable memory for running programs; one per thread.
-pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv stay: Vec<u32>, priv done: Vec<u32>, priv keys: Vec<(u64, u64, u32)>, priv point: Vec<f64> }
-pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], stay: [], done: [], keys: [], point: [] } }
+pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv stay: Vec<u32>, priv done: Vec<u32>, priv keys: Vec<Cycle>, priv open: Vec<u32>, priv point: Vec<f64> }
+pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], stay: [], done: [], keys: [], open: [], point: [] } }
 
 /// Is this program run by native code, at least in part?
 pub fn Program.is_native(p: Program) -> bool { p.native != 0 }
@@ -454,11 +456,17 @@ priv fn Program.walk(p: Program, from: u64, to: u64, n: u64, mut ws: Work) needs
             S_CHAIN => if ws.fast { p.enter(mut ws.mem, s.a.to_u64(), n) } else { p.follow(s.a.to_u64(), n, mut ws) }
             S_KERNEL => p.kernels[s.a.to_u64()].interpret(mut ws.mem, p.binds[s.b.to_u64()..], p.temp, n)
             S_SHAPE => p.shapes[s.a.to_u64()].interpret(p.consts[s.c.to_u64()..], mut ws.lanes, p.binds[s.b.to_u64()..], p.temp, n)
-            S_LOOP => p.run_loop(s, n, mut ws)
+            S_LOOP => { let _ = p.loop_step(s, s.c.to_u64(), std.u64.MAX, n, mut ws) }
             S_WIDEN => p.widen_lanes(s, n, mut ws)
             _ => p.narrow_lanes(s, n, mut ws)
         }
     }
+}
+/// Runs the loop of step `s` for `total` rounds, or `limit` or a few more: see [[Program.spin]].
+priv fn Program.loop_step(p: Program, s: Step, total: u64, limit: u64, n: u64, mut ws: Work) -> u64 needs { Jit } {
+    let l = p.loops.get_view(s.a.to_u64())
+    let .Some(l) = l else { return 0 }
+    p.spin(l, p.binds[s.b.to_u64()..], total, limit, n, mut ws)
 }
 priv fn Program.collect(p: Program, n: u64, ws: Work, mut out: Vec<f64>) {
     for r in p.results {

@@ -36,6 +36,8 @@ const M_ATAN: u8 = 24
 const M_POW: u8 = 25
 const M_LN: u8 = 26
 const M_LOG: u8 = 27
+/// |a - b| in one rounding, like the two steps it stands for. Native too.
+const M_GAP: u8 = 28
 
 /// One step. `flag` marks boolean results.
 @derive(Copy) pub struct Ins { op: u8, flag: bool, a: u32, b: u32, c: u32, k: f64 }
@@ -45,7 +47,7 @@ pub struct Kernel { code: Vec<Ins>, ins: u32, outs: Vec<u32>, last: Vec<u32>, sl
 
 pub fn Kernel.push(mut k: Kernel, op: u8, a: u32, b: u32, c: u32) -> u32 {
     k.code.push(Ins { op: op, flag: op == M_LT || op == M_EQ, a: a, b: b, c: c, k: 0.0 })
-    if op >= M_SHIFT { k.native = false }
+    if op >= M_SHIFT && op != M_GAP { k.native = false }
     (k.code.len() - 1).to_u32()
 }
 pub fn Kernel.constant(mut k: Kernel, v: f64) -> u32 {
@@ -131,6 +133,7 @@ pub fn Kernel.lower(code: [u64], nodes: u64, ins: u32, outs: Vec<u32>) -> Kernel
         })
     }
     for o in outs { k.outs.push(at[o.to_u64()]) }
+    k.join_gaps()
     k.live()
     k
 }
@@ -175,8 +178,42 @@ pub fn Kernel.divide(mut k: Kernel, x: u32, y: u32, known: f64, rest: bool) -> u
     let e = k.push(M_EQ, d, z, 0)
     k.push(M_SEL, e, z, r)
 }
-@inline priv fn uses(op: u8) -> u32 { if op <= M_K { 0 } else if op == M_FMA || op == M_SEL { 3 } else if (op >= M_NEG && op <= M_TRUNC) || op == M_NOT || op == M_BITS || op == M_WHOLE || op >= M_LN { 1 } else { 2 } }
+@inline priv fn uses(op: u8) -> u32 { if op <= M_K { 0 } else if op == M_FMA || op == M_SEL { 3 } else if (op >= M_NEG && op <= M_TRUNC) || op == M_NOT || op == M_BITS || op == M_WHOLE || op == M_LN || op == M_LOG { 1 } else { 2 } }
 
+/// Turns differences that are only read for their size into [[M_GAP]].
+pub fn Kernel.join_gaps(mut k: Kernel) {
+    let n = k.code.len()
+    let reads: Vec<u32> = Vec.filled(n, 0)
+    let any = false
+    for c in k.code {
+        let u = uses(c.op)
+        if u >= 1 { reads[c.a.to_u64()] += 1 }
+        if u >= 2 { reads[c.b.to_u64()] += 1 }
+        if u >= 3 { reads[c.c.to_u64()] += 1 }
+        if c.op == M_ABS && k.code[c.a.to_u64()].op == M_SUB { any = true }
+    }
+    if !any { return }
+    for o in k.outs { reads[o.to_u64()] += 1 }
+    let to: Vec<u32> = []
+    let code: Vec<Ins> = []
+    for i in 0..n {
+        let c = k.code[i]
+        let u = uses(c.op)
+        if c.op == M_ABS && k.code[c.a.to_u64()].op == M_SUB && reads[c.a.to_u64()] == 1 {
+            let at = to[c.a.to_u64()]
+            code[at.to_u64()].op = M_GAP
+            to.push(at)
+            continue
+        }
+        to.push(code.len().to_u32())
+        if u >= 1 { c.a = to[c.a.to_u64()] }
+        if u >= 2 { c.b = to[c.b.to_u64()] }
+        if u >= 3 { c.c = to[c.c.to_u64()] }
+        code.push(c)
+    }
+    for o in mut k.outs { o = to[o.to_u64()] }
+    k.code = move code
+}
 /// Finds the last use of each result and shares temporaries between results that do not live together.
 pub fn Kernel.live(mut k: Kernel) {
     let n = k.code.len()
@@ -317,6 +354,7 @@ pub fn Kernel.place(k: Kernel, x: u32, mut mem: [f64], binds: [u32], temp: u64, 
         M_ATAN => map_each(mut mem, d, a, b, len, { x, y => atan_deg(x, y) })
         M_POW => map_each(mut mem, d, a, b, len, { x, y => std.f64.pow(x, y) })
         M_LN => map_each(mut mem, d, a, b, len, { x, _ => std.f64.ln(x) })
+        M_GAP => map2(mut mem, d, a, b, len, { x, y => std.simd.f64x4.abs(x - y) })
         _ => map_each(mut mem, d, a, b, len, { x, _ => std.f64.log10(x) })
     }
 }

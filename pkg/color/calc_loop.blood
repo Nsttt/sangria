@@ -15,8 +15,9 @@ const C_STEADY: u8 = 3
 @derive(Copy) pub struct Role { class: u8, cond: u32, flip: bool, gain: f64 }
 
 /// `kernel` has every variable as a result. `lanes` is how many lanes the native code takes
-/// together, 0 without it; `chain` is the place of its links in the stream.
-pub struct Loop { kernel: Kernel, roles: Vec<Role>, lanes: u32, entry: u32, chain: u64, counters: bool }
+/// together, 0 without it; `chain` is the place of its links in the stream. `idle` says that nobody reads its state
+/// afterwards, only its counters.
+pub struct Loop { kernel: Kernel, roles: Vec<Role>, lanes: u32, entry: u32, chain: u64, counters: bool, idle: bool = false }
 
 /// The constant step gains when `x` is input `slot` plus a constant.
 priv fn gain_of(k: Kernel, x: u32, slot: u32) -> Option<f64> {
@@ -207,14 +208,41 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
         let careful = a.w.len()
         a.put(0xb500_0000 | 15)
         for v in 0..vectors { for j in 0..vars { let h = home[v.to_u64() * vars + j]; if h != NONE { a.rr(add_offset(STR_Q, v), h, pointer(first[j])) } } }
+        let limit = one_limit(l, guard, skip)
         let held = a.take()
-        a.put(V_ONES | held)
+        // One chain of comparisons for every other vector, if there is room, so that nobody waits for it.
+        let other = if limit is .Some(_) && vectors > 1 && a.free.popcount() > 8 { a.take() } else { held }
+        if limit is .Some(m) {
+            let edge = if m.1 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+            a.literal(held, edge.to_bits(), edge.to_bits())
+            if other != held { a.mov(other, held) }
+        } else {
+            a.put(V_ONES | held)
+        }
+        // Results that can be written straight to the registers of the state come last.
+        let late = late_steps(l, guard, skip)
+        let rb = r.clone()
+        for x in late {
+            let c = k.code[x.to_u64()]
+            rb.last[c.a.to_u64()] = end
+            if uses(c.op) >= 2 { rb.last[c.b.to_u64()] = end }
+        }
         let bare = a.w.len()
-        for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Bare, 0, held) }
+        for v in 0..vectors { a.round(l, guard, skip, mut rb, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Bare, 0, if v % 2 == 0 { held } else { other }, limit, late) }
         a.put(0xf100_0610)
         a.branch_to(B_NE, bare)
         a.put(0xf940_0810)
         a.put(0xf100_0610)
+        if limit is .Some(m) {
+            if other != held {
+                a.rrr(if m.1 { V_FMAX } else { V_FMIN }, held, held, other)
+                a.give(other)
+            }
+            // The most (or least) of all the rounds against the limit; a NaN fails.
+            let e = a.use_value(k, mut r, m.2)
+            if m.1 { a.rrr(V_FCMGT, held, e, held) } else { a.rrr(V_FCMGT, held, held, e) }
+            a.done(k, mut r, m.2)
+        }
         // uminp, then x14 + 1 is 0 when every bit is set.
         a.rrr(0x6ea0_ac00, held, held, held)
         a.put(0x9e66_000e | (held << 5))
@@ -235,14 +263,14 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
         a.patch(careful)
     }
     let top = a.w.len()
-    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Careful, 0, 0) }
+    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Careful, 0, 0, .None, []) }
     a.put(0xf100_0610)
     a.branch_to(B_NE, top)
     a.patch(over)
     if joined is .Some(at) { a.w[at] = a.w[at] | (a.w.len() - at).to_u32() }
     let live = a.take()
     a.put(V_ZERO | live)
-    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Check, period, live) }
+    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Check, period, live, .None, []) }
     // Done when no lane is still going.
     a.rrr(V_UMAXP, live, live, live)
     a.put(0x9e66_0010 | (live << 5))
@@ -280,19 +308,73 @@ priv fn one_guard(l: Loop, guard: [Option<(u32, u32, bool)>]) -> Option<bool> {
     for x in l.roles { if x.class == C_COUNTER && (x.cond != cond || x.flip != flip) { return .None } }
     if cond == NONE { .None } else { .Some(flip) }
 }
+/// Steps that give a new value of the state, one instruction each, that nobody else reads and that read no old value.
+priv fn late_steps(l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool]) -> Vec<u32> {
+    let k = l.kernel
+    let reads: Vec<u32> = Vec.filled(k.code.len(), 0)
+    for i in 0..k.code.len() {
+        if skip[i] { continue }
+        let c = k.code[i]
+        let u = uses(c.op)
+        if u >= 1 { reads[c.a.to_u64()] += 1 }
+        if u >= 2 { reads[c.b.to_u64()] += 1 }
+        if u >= 3 { reads[c.c.to_u64()] += 1 }
+    }
+    for j in 0..l.roles.len() {
+        if l.roles[j].class == C_STATE { reads[(match guard[j] { .Some(g) => g.0, .None => k.outs[j] }).to_u64()] += 1 }
+        if l.roles[j].class == C_COUNTER { reads[l.roles[j].cond.to_u64()] += 1 }
+        if guard[j] is .Some(g) { reads[g.1.to_u64()] += 1 }
+    }
+    let out: Vec<u32> = []
+    for j in 0..l.roles.len() {
+        if l.roles[j].class != C_STATE { continue }
+        let x = match guard[j] { .Some(g) => g.0, .None => k.outs[j] }
+        let c = k.code[x.to_u64()]
+        let one = (c.op >= M_ADD && c.op <= M_DIV) || (c.op >= M_NEG && c.op <= M_TRUNC) || c.op == M_GAP
+        if !one || reads[x.to_u64()] != 1 { continue }
+        let old = is_state(l, c.a) || (uses(c.op) >= 2 && is_state(l, c.b))
+        if !old { out.push(x) }
+    }
+    out
+}
+priv fn is_state(l: Loop, x: u32) -> bool {
+    let c = l.kernel.code[x.to_u64()]
+    c.op == M_IN && l.roles[c.a.to_u64()].class == C_STATE
+}
+/// When the only condition of a loop is `x < constant` (true) or `constant < x` (false) and nothing else reads it: its step,
+/// which of the two and the constant. Then it is enough to know the most (or the least) that x was.
+priv fn one_limit(l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool]) -> Option<(u32, bool, u32)> {
+    if one_guard(l, guard) != .Some(false) { return .None }
+    let cond = NONE
+    for g in guard { if g is .Some(x) { cond = x.1 } }
+    if cond == NONE { return .None }
+    let k = l.kernel
+    for i in 0..k.code.len() {
+        if skip[i] { continue }
+        let c = k.code[i]
+        let u = uses(c.op)
+        if (u >= 1 && c.a == cond) || (u >= 2 && c.b == cond) || (u >= 3 && c.c == cond) { return .None }
+    }
+    for g in guard { if g is .Some(x) { if x.0 == cond { return .None } } }
+    let c = k.code[cond.to_u64()]
+    if c.op != M_LT { return .None }
+    if k.code[c.b.to_u64()].op == M_K && k.code[c.a.to_u64()].op != M_K { return .Some((cond, true, c.b)) }
+    if k.code[c.a.to_u64()].op == M_K && k.code[c.b.to_u64()].op != M_K { return .Some((cond, false, c.a)) }
+    .None
+}
 /// `Careful` keeps the lanes whose condition fails. `Check` also finds the lanes that repeat and notes their period, and
 /// `live` gathers those that do not. `Bare` lets every lane go on and clears the lanes of `live` whose condition fails.
 @derive(Copy, Eq) priv enum Round { Careful, Check, Bare }
 
 /// One round for vector `v` of the group.
-pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool], mut r: Alloc, home: [u32], first: [u32], v: u32, mode: Round, period: u32, live: u32) {
+pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool], mut r: Alloc, home: [u32], first: [u32], v: u32, mode: Round, period: u32, live: u32, limit: Option<(u32, bool, u32)>, late: [u32]) {
     let check = mode is .Check
     let bare = mode is .Bare
     let k = l.kernel
     let end = k.code.len().to_u32()
     for i in 0..k.code.len() {
         let c = k.code[i]
-        if skip[i] || a.failed { continue }
+        if skip[i] || a.failed || has(late, i.to_u32()) { continue }
         if c.op == M_IN {
             let j = c.a.to_u64()
             let class = l.roles[j].class
@@ -305,6 +387,12 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
                 if c.flag { a.mask_of(d) }
                 r.reg[i] = d
             }
+        } else if limit is .Some(m) && m.0.to_u64() == i {
+            // `live` keeps the most (or least) that was compared.
+            r.at = i.to_u32()
+            let x = if m.1 { c.a } else { c.b }
+            a.rrr(if m.1 { V_FMAX } else { V_FMIN }, live, live, a.use_value(k, mut r, x))
+            a.done(k, mut r, x)
         } else if c.op != M_K {
             a.step(k, mut r, i)
         }
@@ -316,6 +404,7 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
     for j in 0..l.roles.len() {
         if l.roles[j].class != C_STATE { fresh.push(NONE); continue }
         let x = match guard[j] { .Some(g) => g.0, .None => k.outs[j] }
+        if has(late, x) { fresh.push(NONE); continue }
         let c = k.code[x.to_u64()]
         let from = a.use_value(k, mut r, x)
         if c.op == M_IN && l.roles[c.a.to_u64()].class == C_STATE {
@@ -377,7 +466,7 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
         if fresh[j] == NONE { continue }
         if guard[j] is .Some(g) {
             if bare {
-                if !tested {
+                if !tested && limit is .None {
                     let m = a.use_value(k, mut r, g.1)
                     a.rrr(if g.2 { V_BIC } else { V_AND }, live, live, m)
                     tested = true
@@ -390,6 +479,17 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
         } else {
             a.mov(home[j], fresh[j])
         }
+    }
+    for j in 0..l.roles.len() {
+        // Nobody reads the old values any more.
+        if l.roles[j].class != C_STATE || late.is_empty() { continue }
+        let x = match guard[j] { .Some(g) => g.0, .None => k.outs[j] }
+        if !has(late, x) { continue }
+        a.step(k, mut r, x.to_u64())
+        let at = a.w.len() - 1
+        a.w[at] = (a.w[at] & ~31u32) | home[j]
+        r.at = end
+        a.done(k, mut r, x)
     }
     for d in owned { a.give(d) }
     for i in 0..k.code.len() { a.done(k, mut r, i.to_u32()) }
@@ -434,4 +534,8 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
     a.give(p)
     a.give(back)
     a.give(same)
+}
+@inline priv fn has(v: [u32], x: u32) -> bool {
+    for y in v { if y == x { return true } }
+    false
 }

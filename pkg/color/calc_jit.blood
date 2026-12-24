@@ -76,6 +76,9 @@ const V_SUB: u32 = 0x4ee0_d400
 const V_MUL: u32 = 0x6e60_dc00
 const V_DIV: u32 = 0x6e60_fc00
 const V_FMLA: u32 = 0x4e60_cc00
+const V_FABD: u32 = 0x6ee0_d400
+const V_FMAX: u32 = 0x4e60_f400
+const V_FMIN: u32 = 0x4ee0_f400
 const V_NEG: u32 = 0x6ee0_f800
 const V_ABS: u32 = 0x4ee0_f800
 const V_SQRT: u32 = 0x6ee1_f800
@@ -259,6 +262,7 @@ pub fn Asm.step(mut a: Asm, k: Kernel, mut r: Alloc, i: u64) {
         M_SUB => a.rrr(V_SUB, d, x, y)
         M_MUL => a.rrr(V_MUL, d, x, y)
         M_DIV => a.rrr(V_DIV, d, x, y)
+        M_GAP => a.rrr(V_FABD, d, x, y)
         M_NEG => a.rr(V_NEG, d, x)
         M_ABS => a.rr(V_ABS, d, x)
         M_SQRT => a.rr(V_SQRT, d, x)
