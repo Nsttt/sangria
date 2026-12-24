@@ -101,7 +101,12 @@ pub fn row_solid(mut dst: [f32], cov: [u8], rgb: [f32; 3], alpha: f32, m: Blend)
                 if std.simd.boolx16.all(v == std.simd.u8x16.splat(0)) { i += 16; continue }
                 if alpha >= 1.0 && std.simd.boolx16.all(v == std.simd.u8x16.splat(255)) {
                     let e = i + 16
-                    while i < e { std.simd.f32x4.store_slice(src, mut dst, i * 4); i += 1 }
+                    let two = std.simd.f32x8.from_array([rgb[0], rgb[1], rgb[2], 1.0, rgb[0], rgb[1], rgb[2], 1.0])
+                    while i < e {
+                        std.simd.f32x8.store_slice(two, mut dst, i * 4)
+                        std.simd.f32x8.store_slice(two, mut dst, i * 4 + 8)
+                        i += 4
+                    }
                     continue
                 }
             }
@@ -229,11 +234,30 @@ fn on_white(mut px: [f32]) {
     }
 }
 
+@inline(always)
+fn whole_u8(v: simd<f32, 4>, zero: simd<f32, 4>, top: simd<f32, 4>) -> simd<u32, 4> { std.simd.f32x4.to_u32(std.simd.f32x4.min(std.simd.f32x4.max(v, zero), top)) }
+
 /// Float RGBA (over white) to RGB bytes, rounding to nearest.
 @overflow(wrap)
 pub fn row_rgb8(src: [f32], mut dst: [u8]) {
     let n = std.num.min(src.len() / 4, dst.len() / 3)
-    for i in 0..n {
+    let done: u64 = 0
+    // Four pixels at a time: their bytes go side by side in the lanes, one lane per color, and are then sorted by pixel.
+    let sorted = std.simd.u8x16.from_array([0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 255, 255, 255, 255])
+    let k = std.simd.f32x4.splat(255.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let zero = std.simd.f32x4.splat(0.0)
+    let bytes = [0u8; 16]
+    while done + 6 <= n {
+        let a = whole_u8(std.simd.f32x4.load_slice(src, done * 4) * k + half, zero, k)
+        let b = whole_u8(std.simd.f32x4.load_slice(src, done * 4 + 4) * k + half, zero, k)
+        let c = whole_u8(std.simd.f32x4.load_slice(src, done * 4 + 8) * k + half, zero, k)
+        let d = whole_u8(std.simd.f32x4.load_slice(src, done * 4 + 12) * k + half, zero, k)
+        std.simd.u32x4.store(a | (b << std.simd.u32x4.splat(8)) | (c << std.simd.u32x4.splat(16)) | (d << std.simd.u32x4.splat(24)), mut bytes, 0)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), sorted), mut dst, done * 3)
+        done += 4
+    }
+    for i in done..n {
         for c in 0..3u64 {
             let v = src[i * 4 + c] * 255.0f32 + 0.5f32
             dst[i * 3 + c] = std.f32.clamp(v, 0.0, 255.0).to_u8()

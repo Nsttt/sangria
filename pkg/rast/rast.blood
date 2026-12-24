@@ -37,6 +37,8 @@ pub struct Scratch {
     priv dense: Dense = Dense {}
 }
 pub fn Scratch.new() -> Scratch { Scratch { cells: [], edges: [] } }
+/// About how much memory it holds.
+pub fn Scratch.bytes(s: Scratch) -> u64 { (s.cells.len() + s.tags.len() + s.heads.cap() + s.links.cap() + s.ids.cap()) * 4 + (s.edges.cap() + s.bits.len()) * 8 + s.dense.bytes() }
 
 /// Flattened, device-space edges, so one path can be drawn by many bands without flattening again.
 /// `lines` holds x0, y0, x1, y1 per edge in the original direction; `box` bounds them.

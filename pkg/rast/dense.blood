@@ -38,6 +38,7 @@ struct Dense {
     keys: Vec<u32> = []
     base: Vec<i32> = []
 }
+fn Dense.bytes(d: Dense) -> u64 { (d.down.cap() + d.up.cap() + d.down_all.cap() + d.up_all.cap() + d.count.cap() + d.hits.cap() + d.lines.cap() + d.keys.cap() + d.base.cap()) * 4 + d.grid.cap() * 2 + d.out.cap() }
 
 /// Paints the rows of `sh` when they cross dense tiles, or answers false without touching anything.
 @overflow(wrap)

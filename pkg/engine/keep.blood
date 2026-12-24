@@ -38,6 +38,7 @@ pub struct Keep {
     loans: Vec<FriezeLoan> = [],
     fonts: Vec<Font> = [],
     font_ids: Map<u64, u32>,
+    crew: Vec<Worker> = [],
     page: u64 = 0,
     mended: bool = false,
 }
@@ -265,3 +266,19 @@ fn Ctx.borrow_keep(mut c: Ctx, move k: Keep) {
     c.keeping = true
     c.keep = move k
 }
+
+// ---- workers ----
+
+/// A worker nobody is using, or a new one.
+fn crew_take(idle: std.sync.Mutex<Vec<Worker>>) -> Worker {
+    let one = idle.with { mut v => v.try_pop() }
+    match move one { .Some(w) => move w, .None => Worker.new() }
+}
+fn crew_put(idle: std.sync.Mutex<Vec<Worker>>, move w: Worker) { idle.with { mut v => v.push(move w) } }
+
+/// Workers for the next page: what they remember of this one goes, and so do those that grew too much.
+fn crew_rest(mut crew: Vec<Worker>) {
+    crew.retain { w => w.scratch.bytes() + (w.rows.cap() + w.band.cap()) * 4 + w.mask.data.cap() + w.bits.cap() < CREW_BYTES }
+    for i in 0..crew.len() { crew[i].kept = Kept {} }
+}
+const CREW_BYTES: u64 = 8_388_608
