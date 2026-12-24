@@ -417,6 +417,35 @@ test "a tree that is one long way down" {
     }
 }
 
+/// What the quick look at a node says is what reading it key by key says, or nothing.
+test "ordinary nodes read at once" {
+    let plain: Vec<str> = [
+        "<< /Type /Pages /Kids [12 0 R 345678 0 R] /Count 99 /Parent 7 0 R >>", "<</Kids[12 0 R 3 0 R]/Count 5/Type/Pages/Parent 7 0 R>>",
+        "<<\n/Parent 7 0 R\n/Count 1234567\n/Kids [1 0 R]\n/Type /Pages\n>>", "<</Count 3 /Kids[ 5 0 R 6 0 R 7 0 R ]/Parent 9 0 R/Type /Pages >>",
+    ]
+    let odd: Vec<str> = [
+        "<</Type/Pages/Kids[1 0 R 2 0 R]/Count 5>>", "<</Type/Pages/Kids[1 0 R 2 0 R]/Count 5/Parent 7 0 R/Rotate 90>>", "<</Type/Pages/Kids[1 0 R 2 0 R]/Count 5 0 R/Parent 7 0 R>>",
+        "<</Type/Pages/Kids[1 0 R 2 0 R]/Count 5.5/Parent 7 0 R>>", "<</Type/Pagesx/Kids[1 0 R 2 0 R]/Count 5/Parent 7 0 R>>", "<</Type/Pages/Kids[1 0 R 2 1 R]/Count 5/Parent 7 0 R>>",
+        "<</Type/Pages/Kids[1 0 R (x)]/Count 5/Parent 7 0 R>>", "<</Type/Pages/Kids[1 0 R 2 0 Rx]/Count 5/Parent 7 0 R>>", "<</Type/Pages/Kidsy[1 0 R]/Count 5/Parent 7 0 R>>",
+        "<</Type/Pages/Kids[]/Count 5/Parent 7 0 R>>", "<</Type/Pages/Kids[1 0 R 2 0 R]/Count 5/Count 6>>", "<</Type/Pages/Kids[1 0 R/Count 5/Parent 7 0 R>>", "<</Type/Pages/Kids[1 0 R]/Count/Parent 7 0 R>>",
+    ]
+    let i: u64 = 0
+    for list in [plain, odd] {
+        for s in list {
+            let b: Vec<u8> = []
+            b.push_bytes(s)
+            let end = b.len()
+            for _ in 0..SLACK { b.push(0) }
+            let at = std.bytes.find(b, 0, end, b"/Kids")
+            let a = plain_node(b, 0, at, end)
+            let c = read_node(b, 0, end)
+            if i < 4 { assert a.count > 0 }
+            if a.count > 0 { assert a.count == c.count && a.rest == c.rest }
+            i += 1
+        }
+    }
+}
+
 test "optional content" {
     provide { std.tasks.PoolTasks } {
         let f = file_of([

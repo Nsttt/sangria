@@ -298,7 +298,7 @@ fn combine(move px: Vec<f32>, w: u64, h: u64, a: [f32], aw: u64, ah: u64, mut si
 }
 
 /// Texels of an image and where its corner texel sits. The matrix is worked out for each use.
-struct Raster { w: u64, h: u64, px: Vec<f32>, smooth: bool, ratio: f64 }
+struct Raster { w: u64, h: u64, px: Vec<f32>, smooth: bool, ratio: f64, real: [f64; 2] = [0.0, 0.0] }
 
 /// Decodes image `o` for drawing at about `dw` x `dh` pixels. Stencils take their color from `ink`.
 fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, dw: f64, dh: f64, ink: [f32; 3]) -> Option<Raster> needs { std.tasks.Tasks } {
@@ -308,6 +308,7 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
     let .Some(s) = samples(mut d, res, o, move src, stencil, spare) else { return .None }
     let w = s.w
     let h = s.h
+    let part = [s.rw / w.to_f64(), s.rh / h.to_f64()]
     let px: Vec<f32> = []
     let size: (u64, u64) = (0, 0)
     let fx = block(w, dw)
@@ -330,8 +331,8 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
             let im = d.get(mask, "ImageMask")
             let hard = !(sm is .Stream(_)) && im is .Bool(true)
             let ms = read(mut d, mask, MAX_STREAM)
-            let part = std.num.min(block(std.num.max(0, int_of(mut d, mask, "Width", 0)).to_u64(), dw), block(std.num.max(0, int_of(mut d, mask, "Height", 0)).to_u64(), dh))
-            if samples(mut d, res, mask, move ms, hard, part) is .Some(q) {
+            let spare = std.num.min(block(std.num.max(0, int_of(mut d, mask, "Width", 0)).to_u64(), dw), block(std.num.max(0, int_of(mut d, mask, "Height", 0)).to_u64(), dh))
+            if samples(mut d, res, mask, move ms, hard, spare) is .Some(q) {
                 let mw = q.w
                 let mh = q.h
                 // An explicit mask's painted samples are the ones that show; its plane already says so.
@@ -353,12 +354,12 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
     }
     let iv = image_key(mut d, o, "Interpolate", "I")
     let ratio = std.f64.max(size.0.to_f64() / std.f64.max(1.0, dw), size.1.to_f64() / std.f64.max(1.0, dh))
-    .Some(Raster { w: size.0, h: size.1, px: move px, smooth: iv is .Bool(true), ratio: ratio })
+    .Some(Raster { w: size.0, h: size.1, px: move px, smooth: iv is .Bool(true), ratio: ratio, real: [size.0.to_f64() * part[0], size.1.to_f64() * part[1]] })
 }
 
 /// Device pixels to texels for an image on the unit square under `m`; image space has y up and its first row on top.
-fn texels(m: geo.Mat, w: u64, h: u64) -> geo.Mat {
-    let unit = geo.Mat { a: 1.0 / w.to_f64(), d: -1.0 / h.to_f64(), f: 1.0 }
+fn texels(m: geo.Mat, w: f64, h: f64) -> geo.Mat {
+    let unit = geo.Mat { a: 1.0 / w, d: -1.0 / h, f: 1.0 }
     unit.then(m).invert() ?? geo.Mat { a: 0.0, d: 0.0 }
 }
 fn taps_for(ratio: f64) -> u32 { if ratio > 2.0 { 6 } else if ratio > 1.0 { 4 } else { 2 } }

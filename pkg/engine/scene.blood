@@ -53,6 +53,8 @@ pub struct Texture {
     pub inv: geo.Mat,
     pub wrap: bool = false,
     pub bilinear: bool = false,
+    /// Texels, whole or not, to the whole of the image, when that is not `w` by `h`: a decoder that leaves out detail rounds up.
+    pub real: [f64; 2] = [0.0, 0.0],
     /// Samples per side and pixel, for reductions.
     pub taps: u32 = 1,
 }
