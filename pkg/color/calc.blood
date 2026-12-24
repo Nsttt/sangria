@@ -35,6 +35,8 @@ pub struct Program {
     priv native: u64
     /// Lanes for temporaries after the variables, and where the variables of loops begin.
     priv temp: u64, priv scratch: u64, priv size: u64
+    /// The part of it that is a recurrence, which the GPU can do too.
+    priv relay: Option<Relay>
 }
 
 /// How to run a program: `Auto` writes native code when the program is long enough to repay it.
@@ -59,7 +61,7 @@ pub fn Program.compile_with(src: [u8], domain: [f64], outputs: u32, engine: Engi
     if inputs > 64 || outputs > 64 { fail .Unsupported }
     let c = Compiler {
         t: lex(src)?, g: Graph.new(), stack: [], code: [], frags: [], index: Map.new(), states: [], state_index: Map.new(), items: [], memo: [],
-        narrow: Narrow.new(), complex: false, broken: false, final: 0, marks: [], work: [],
+        narrow: Narrow.new(), turns: Recur.new(), complex: false, broken: false, final: 0, marks: [], work: [],
     }
     let first = State { vars: [], stack: [], ranged: false }
     for i in 0..inputs {
@@ -74,7 +76,7 @@ pub fn Program.compile_with(src: [u8], domain: [f64], outputs: u32, engine: Engi
     if !c.complex && c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
     let p = Program {
         code: [], regs: 0, outputs: outputs, inputs: inputs.to_u32(), tokens: .None, steps: [], kernels: [], loops: [], shapes: [], binds: [],
-        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD,
+        consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD, relay: .None,
     }
     if c.complex {
         p.tokens = .Some(std.mem.replace(mut c.t, Tokens { op: [], val: [] }))
@@ -131,8 +133,18 @@ pub fn Program.assemble(mut p: Program, mut c: Compiler, engine: Engine) {
         l.place.push(i)
         l.rep.push(REP_WIDE)
     }
+    let rc = std.mem.replace(mut c.turns, Recur.new())
+    let relay = Relay { turns: Recur.new(), before: 0, after: 0, x0: 0, y0: 0, x: 0, y: 0 }
+    let whole = rc.is_whole(c.items.len()) && c.inputs_are(2)
     for r in runs {
         let item = c.items[r.0]
+        if whole && r.0 == rc.first {
+            p.close(mut n)
+            relay.before = p.steps.len()
+            relay.x0 = l.place[rc.x0.to_u64()]
+            relay.y0 = l.place[rc.y0.to_u64()]
+        }
+        if whole && r.0 == rc.end { p.relay_end(mut n, mut l, rc, mut relay) }
         if r.2 > 1 {
             p.add_loop(mut c, mut n, mut l, r)
         } else if item.narrow {
@@ -140,6 +152,11 @@ pub fn Program.assemble(mut p: Program, mut c: Compiler, engine: Engine) {
         } else {
             p.add_kernel(c, mut n, mut l, mut known, item.frag)
         }
+    }
+    if whole {
+        if rc.end == c.items.len() { p.relay_end(mut n, mut l, rc, mut relay) }
+        relay.turns = move rc
+        p.relay = .Some(move relay)
     }
     // Results from the top of the stack.
     let s = c.final.to_u64()
@@ -153,6 +170,15 @@ pub fn Program.assemble(mut p: Program, mut c: Compiler, engine: Engine) {
     p.finish(mut n, l)
     p.code = std.mem.take(mut c.code)
 }
+/// Leaves both values of the recurrence in f64 lanes, where whoever did it has to put them.
+priv fn Program.relay_end(mut p: Program, mut n: Machine, mut l: Layout, rc: Recur, mut relay: Relay) {
+    for v in 0..l.rep.len() { p.widen(mut n, mut l, v) }
+    p.close(mut n)
+    relay.after = p.steps.len()
+    relay.x = l.place[rc.x.to_u64()]
+    relay.y = l.place[rc.y.to_u64()]
+}
+priv fn Compiler.inputs_are(c: Compiler, n: u64) -> bool { !c.states.is_empty() && c.states[0].vars.len() == n }
 /// Notes where a piece of code begins and returns its number.
 pub fn Machine.entry(mut n: Machine, at: u32) -> u32 {
     n.entries.push(at)
@@ -417,7 +443,13 @@ pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64
         let to = ws.mem.slice_mut(at, at + n)
         let _ = to.copy_from(xs[j * n..(j + 1) * n])
     }
-    for s in p.steps {
+    p.walk(0, p.steps.len(), n, mut ws)
+    p.collect(n, ws, mut out)
+}
+/// Runs steps from..to over `n` lanes.
+priv fn Program.walk(p: Program, from: u64, to: u64, n: u64, mut ws: Work) needs { Jit } {
+    for i in from..to {
+        let s = p.steps[i]
         match s.op {
             S_CHAIN => if ws.fast { p.enter(mut ws.mem, s.a.to_u64(), n) } else { p.follow(s.a.to_u64(), n, mut ws) }
             S_KERNEL => p.kernels[s.a.to_u64()].interpret(mut ws.mem, p.binds[s.b.to_u64()..], p.temp, n)
@@ -427,12 +459,45 @@ pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64
             _ => p.narrow_lanes(s, n, mut ws)
         }
     }
+}
+priv fn Program.collect(p: Program, n: u64, ws: Work, mut out: Vec<f64>) {
     for r in p.results {
         if r.v == NONE { for _ in 0..n { out.push(r.k) } } else {
             let at = offset_of(r.v).to_u64()
             for i in 0..n { out.push(ws.mem[at + i] + 0.0) }
         }
     }
+}
+/// The first part of a program with a relay: adds to `states` the two values of each point, 16 bits each.
+pub fn Program.run_head(p: Program, r: Relay, xs: [f64], n: u64, mut ws: Work, mut states: Vec<u32>) needs { Jit } {
+    if n == 0 || n > BATCH { return }
+    if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
+    ws.fast = p.native != 0 && Jit.on()
+    for j in 0..p.inputs.to_u64() {
+        let at = offset_of(j.to_u32()).to_u64()
+        let to = ws.mem.slice_mut(at, at + n)
+        let _ = to.copy_from(xs[j * n..(j + 1) * n])
+    }
+    p.walk(0, r.before, n, mut ws)
+    let x = offset_of(r.x0).to_u64()
+    let y = offset_of(r.y0).to_u64()
+    for i in 0..n { states.push(ws.mem[x + i].to_u32() | (ws.mem[y + i].to_u32() << 16)) }
+}
+/// The last part, for the points whose values after the recurrence are `states`.
+pub fn Program.run_tail(p: Program, r: Relay, states: [u32], mut ws: Work, mut out: Vec<f64>) needs { Jit } {
+    out.clear()
+    let n = states.len()
+    if n == 0 || n > BATCH { return }
+    if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
+    ws.fast = p.native != 0 && Jit.on()
+    let x = offset_of(r.x).to_u64()
+    let y = offset_of(r.y).to_u64()
+    for i in 0..n {
+        ws.mem[x + i] = (states[i] & 0xffff).to_f64()
+        ws.mem[y + i] = (states[i] >> 16).to_f64()
+    }
+    p.walk(r.after, p.steps.len(), n, mut ws)
+    p.collect(n, ws, mut out)
 }
 /// Runs a program exactly as it is written, one operator after another, on `n` points laid out as for [[Program.run]]. This is
 /// the meaning that compiled programs must keep, and tests compare them with it.

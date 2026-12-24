@@ -205,6 +205,7 @@ priv fn Shading.plane_image(s: Shading, inv: geo.Mat, box: geo.IRect) -> Vec<f32
     let total = 4 * box.w().to_u64() * box.h().to_u64()
     let out: Vec<f32> = Vec.filled(total, 0.0)
     let .Some(k) = s.to_domain(inv) else { return out }
+    if s.plane_with_gpu(k, box, mut out) { return out }
     let first: Vec<Work> = []
     let pool = Mutex.new(move first)
     std.tasks.par_for_chunks_mut(mut out, 4 * PLANE_JOB, { job, mut part => s.plane_job(k, box, job, pool, mut part) })

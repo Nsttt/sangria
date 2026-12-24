@@ -60,7 +60,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if a.len() == 2 && a[0] == "check" {
         let src: Option<str> = try std.sys.Fs.read_text(a[1])
         let .Some(src) = src else { return 1 }
-        provide { Native, Arm } {
+        provide { Native, Metal, Arm } {
             let e = differ(src, [-3.0, 200.0, 0.0, 100.0], 3, 260, 1)
             std.sys.Stdio.eprintln(e)
             let p = try color.Program.compile_with(src, [-3.0, 200.0, 0.0, 100.0], 3, .Interpret)
@@ -75,7 +75,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let src = try std.sys.Fs.read(a[1])
     let .Ok(src) = src else { return 1 }
     let interpret = a[a.len() - 1] == "interpret"
-    provide { Native, Arm, std.tasks.PoolTasks } {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
         if a[0] == "plane" {
             let side = number(a, 12)
             let domain = [number(a, 2), number(a, 3), number(a, 4), number(a, 5)]

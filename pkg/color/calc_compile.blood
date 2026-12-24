@@ -42,6 +42,7 @@ pub struct Compiler {
     items: Vec<Item>
     memo: Vec<Memo>
     narrow: Narrow
+    turns: Recur
     /// The stack depends on operands: run it with [[direct]].
     complex: bool
     /// A certain underflow or overflow of the stack.
@@ -352,7 +353,9 @@ pub fn Compiler.run(mut c: Compiler, move first: State) {
         }
         if c.complex || c.broken { return }
         let after = c.leave(mut outs)
+        if ranged && !short { c.turns.follow(c.g, c.states[state.to_u64()].vars, outs, c.items.len()) }
         if ranged && !short && c.lower_narrow(state, outs) {
+            c.turns.narrowed(c.items.len())
             c.items.push(Item { frag: (c.narrow.instances.len() - 1).to_u32(), narrow: true, from: from.to_u32(), to: at.to_u32() })
             state = c.state_id(move after)
             c.final = state

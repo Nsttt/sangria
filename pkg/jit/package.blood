@@ -5,5 +5,5 @@ Package {
     name: "jit"
     entry: "jit.main"
     deps: [ Dep { name: "color" }, Dep { name: "geo" }, ]
-    ffi: Ffi { symbols: ["mmap", "pthread_jit_write_protect_np", "sys_icache_invalidate", "bsearch", "memcpy"] }
+    ffi: Ffi { symbols: ["mmap", "pthread_jit_write_protect_np", "sys_icache_invalidate", "bsearch", "memcpy", "memmove", "calloc", "dlopen", "dlsym", "dispatch_semaphore_create", "dispatch_semaphore_signal", "dispatch_semaphore_wait", "dispatch_get_global_queue", "dispatch_async_f", "sangria_metal_open", "objc_getClass", "sel_registerName", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_msgSend", "pthread_create", "pthread_join"], macos: Link { libs: ["objc"] } }
 }

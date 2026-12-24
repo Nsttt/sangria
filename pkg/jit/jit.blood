@@ -14,7 +14,7 @@ pub shareable extern service Native {
 const ALL: i32 = 7
 const PRIVATE_JIT: i32 = 0x1802
 
-pub layer Arm: color.Jit needs { Native } {
+pub layer Arm: color.Jit needs { Native, Metal } {
     fn on() -> bool { std.os.macos() }
     fn install(code: [u32]) -> u64 {
         if !std.os.macos() || code.is_empty() { return 0 }
@@ -31,4 +31,12 @@ pub layer Arm: color.Jit needs { Native } {
         if !std.os.macos() || code == 0 || mem.is_empty() || stream.is_empty() { return }
         let _ = Native.enter(mut mem, stream, 1, 4, code)
     }
+    fn gpu_start(source: [u8], name: [u8]) -> u64 { metal_start(source, name) }
+    fn gpu_state(g: u64) -> u32 { metal_state(g) }
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64) { metal_buffer(g, bytes) }
+    fn gpu_write(to: u64, from: [u32]) { if std.os.macos() && to != 0 && !from.is_empty() { let _ = Metal.put(to, from, from.len() * 4) } }
+    fn gpu_read(from: u64, mut to: [u32]) { if std.os.macos() && from != 0 && !to.is_empty() { let _ = Metal.take(mut to, from, to.len() * 4) } }
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 { metal_run(g, buffers, words, threads) }
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32 { metal_poll(g, job, wait) }
+    fn gpu_release(g: u64, o: u64) { metal_release(g, o) }
 }
