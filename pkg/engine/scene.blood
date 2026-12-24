@@ -73,6 +73,8 @@ pub struct SoftMask {
     pub transfer: Vec<u8>,
     pub box: geo.IRect,
     pub parent: u32 = NONE,
+    /// Pixels of the painted surface to one of `scene`, each way.
+    pub step: i32 = 1,
 }
 
 pub struct Scene { pub items: Vec<Item> }

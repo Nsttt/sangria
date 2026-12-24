@@ -117,39 +117,36 @@ fn sample_cell(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
     let h = t.h.to_f64()
     let wide = t.w.to_u64() + 1
     if t.px.len() < wide * (t.h.to_u64() + 1) * 4 { return }
-    let (fw, fh) = (w.to_f32(), h.to_f32())
-    let (iw, ih) = (1.0f32 / fw, 1.0f32 / fh)
-    let (du, dv) = (wrapped(inv_.a, w).to_f32(), wrapped(inv_.b, h).to_f32())
-    let (mw, mh) = (t.w.to_u64() - 1, t.h.to_u64() - 1)
+    let (du, dv) = (fixed(wrapped(inv_.a, w)), fixed(wrapped(inv_.b, h)))
+    let (ew, eh) = (t.w.to_i64() << FRACTION, t.h.to_i64() << FRACTION)
     let px = t.px.view_of()
     for y in box.y0..box.y1 {
         let r = (y - box.y0).to_u64() * n
         let cov = m.data.view_of()[r..r + n]
-                let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
-        let u0 = wrapped(u, w).to_f32()
-        let v0 = wrapped(v, h).to_f32()
+        let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let a = std.num.min(fixed(wrapped(u, w)), ew - 1)
+        let b = std.num.min(fixed(wrapped(v, h)), eh - 1)
         for i in 0..n {
-            if cov[i] == 0 { continue }
-            let k = i.to_f32()
-            let a = u0 + du * k
-            let b = v0 + dv * k
-            a = a - fw * std.f32.floor(a * iw)
-            b = b - fh * std.f32.floor(b * ih)
-            let x = std.num.min(std.f32.max(a, 0.0).to_u64(), mw)
-            let y = std.num.min(std.f32.max(b, 0.0).to_u64(), mh)
-            let at = (y * wide + x) * 4
-            let p = std.simd.f32x4.load_slice(px, at)
-            let q = std.simd.f32x4.load_slice(px, at + 4)
-            let s = std.simd.f32x4.load_slice(px, at + wide * 4)
-            let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
-            let ku = std.simd.f32x4.splat(a - x.to_f32())
-            let top = p + (q - p) * ku
-            let low = s + (z - s) * ku
-            std.simd.f32x4.store_slice(top + (low - top) * std.simd.f32x4.splat(b - y.to_f32()), mut out, (r + i) * 4)
+            if cov[i] != 0 {
+                let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
+                let p = std.simd.f32x4.load_slice(px, at)
+                let q = std.simd.f32x4.load_slice(px, at + 4)
+                let s = std.simd.f32x4.load_slice(px, at + wide * 4)
+                let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
+                let ku = std.simd.f32x4.splat((a & FRACTION_MASK).to_f32() * FRACTION_STEP)
+                let kv = std.simd.f32x4.splat((b & FRACTION_MASK).to_f32() * FRACTION_STEP)
+                let top = std.simd.f32x4.fma(q - p, ku, p)
+                let low = std.simd.f32x4.fma(z - s, ku, s)
+                std.simd.f32x4.store_slice(std.simd.f32x4.fma(low - top, kv, top), mut out, (r + i) * 4)
+            }
+            // Both steps are less than the texture is long.
+            a += du
+            b += dv
+            if a >= ew { a -= ew }
+            if b >= eh { b -= eh }
         }
     }
 }
-
 
 /// Most texels all the cells of a page may take; past that they are drawn small.
 const CELL_POOL: u64 = 16_000_000

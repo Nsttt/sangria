@@ -194,37 +194,53 @@ fn sample_still(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
     if t.px.len() < wide * t.h.to_u64() * 4 || t.w < 3 || t.h < 3 { return }
     let zero = std.simd.f32x4.splat(0.0)
     let px = t.px.view_of()
-    let (du, dv) = (inv_.a.to_f32(), inv_.b.to_f32())
-    let (mw, mh) = (t.w.to_u64() - 2, t.h.to_u64() - 2)
+    let (mw, mh) = (t.w.to_f64() - 1.0, t.h.to_f64() - 1.0)
+    if !(std.f64.abs(inv_.a) < 4096.0) || !(std.f64.abs(inv_.b) < 4096.0) || !(std.f64.abs(inv_.c) + std.f64.abs(inv_.d) < 1.0e6) || !(std.f64.abs(inv_.e) + std.f64.abs(inv_.f) < 1.0e12) {
+        for i in 0..area4(box) { out[i] = 0.0f32 }
+        return
+    }
+    let du = fixed(inv_.a)
+    let dv = fixed(inv_.b)
     for y in box.y0..box.y1 {
         let r = (y - box.y0).to_u64() * n
         let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
         let from: u64 = 0
         let to = n
-        within(u - 0.5, inv_.a, 0.0, mw.to_f64() + 0.999, n, mut from, mut to)
-        within(v - 0.5, inv_.b, 0.0, mh.to_f64() + 0.999, n, mut from, mut to)
+        within(u - 0.5, inv_.a, 0.0, mw, n, mut from, mut to)
+        within(v - 0.5, inv_.b, 0.0, mh, n, mut from, mut to)
+        // The ends of a straight line in whole numbers say where all of it is.
+        let a = 0i64
+        let b = 0i64
+        if from < to {
+            a = fixed(u - 0.5 + inv_.a * from.to_f64())
+            b = fixed(v - 0.5 + inv_.b * from.to_f64())
+            while from < to && !(inside(a, mw) && inside(b, mh)) { a += du; b += dv; from += 1 }
+            while from < to && !(inside(a + du * (to - from - 1).to_i64(), mw) && inside(b + dv * (to - from - 1).to_i64(), mh)) { to -= 1 }
+        }
         for i in 0..from { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
         for i in to..n { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
-        let u0 = (u - 0.5).to_f32()
-        let v0 = (v - 0.5).to_f32()
         for i in from..to {
-            let k = i.to_f32()
-            let a = std.f32.max(0.0, u0 + du * k)
-            let b = std.f32.max(0.0, v0 + dv * k)
-            let x = std.num.min(a.to_u64(), mw)
-            let y = std.num.min(b.to_u64(), mh)
-            let at = (y * wide + x) * 4
+            let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
             let p = std.simd.f32x4.load_slice(px, at)
             let q = std.simd.f32x4.load_slice(px, at + 4)
             let s = std.simd.f32x4.load_slice(px, at + wide * 4)
             let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
-            let ku = std.simd.f32x4.splat(a - x.to_f32())
-            let top = p + (q - p) * ku
-            let low = s + (z - s) * ku
-            std.simd.f32x4.store_slice(top + (low - top) * std.simd.f32x4.splat(b - y.to_f32()), mut out, (r + i) * 4)
+            let ku = std.simd.f32x4.splat((a & FRACTION_MASK).to_f32() * FRACTION_STEP)
+            let kv = std.simd.f32x4.splat((b & FRACTION_MASK).to_f32() * FRACTION_STEP)
+            let top = std.simd.f32x4.fma(q - p, ku, p)
+            let low = std.simd.f32x4.fma(z - s, ku, s)
+            std.simd.f32x4.store_slice(std.simd.f32x4.fma(low - top, kv, top), mut out, (r + i) * 4)
+            a += du
+            b += dv
         }
     }
 }
+/// Texture coordinates in fixed point: exact sums, and the texel and the place inside it come apart with a shift and a mask.
+const FRACTION: i64 = 32
+const FRACTION_MASK: i64 = 4294967295
+const FRACTION_STEP: f32 = 2.3283064365386963e-10
+@inline fn fixed(v: f64) -> i64 { std.f64.round(v * 4294967296.0).to_i64() }
+@inline fn inside(v: i64, top: f64) -> bool { v >= 0 && (v >> FRACTION).to_f64() < top }
 
 /// Pixels composed at a time: few enough for all their samples to stay in cache.
 const FINE_W: i32 = 64

@@ -365,14 +365,22 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     let blended = c.blended
     let hidden = c.hidden
     c.hidden = 0
+    // Inside finely sampled groups a mask is as sharp as it would be on the page.
+    let step = if c.dense && std.num.min(c.size[0], c.size[1]) >= 256 { MASK_STEP } else { 1 }
     let q = State { ctm: s.ctm, clip_box: page_box(s) }
+    if step > 1 { q.ctm = s.ctm.then(geo.Mat.scale(1.0 / step.to_f64(), 1.0 / step.to_f64())); q.clip_box = coarse_box(q.clip_box, step) }
+    let size = c.size
+    if step > 1 { c.size = [size[0] / step.to_u32() + 2, size[1] / step.to_u32() + 2] }
+    c.grain *= step.to_f64()
     c.form(mut d, res, g, q, depth + 1, true)
     c.hidden = hidden
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
     let sc = c.seal(move saved)
+    c.size = size
+    c.grain /= step.to_f64()
     c.blended = blended
-    c.book.smasks.push(SoftMask { scene: sc, luminosity: lumi, backdrop: back, transfer: move table, box: box })
+    c.book.smasks.push(SoftMask { scene: sc, luminosity: lumi, backdrop: back, transfer: move table, box: box, step: step })
     (c.book.smasks.len() - 1).to_u32()
 }
 fn page_box(s: State) -> geo.IRect { s.clip_box }
