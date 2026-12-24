@@ -1,0 +1,44 @@
+namespace engine
+
+fn total(v: Vec<Tape>) -> (u64, f64, u64, u64) {
+    let n: u64 = 0
+    let sum = 0.0
+    let slow: u64 = 0
+    let segs: u64 = 0
+    for t in v { n += t.nums.len(); for x in t.nums { sum += x }; slow += t.slow.len(); for r in t.runs { segs += r } }
+    (n, sum, slow, segs)
+}
+
+test "a tape keeps operands, slow operators and stroke runs" {
+    let s = b"1 2 m 3 4 l S 5 6 m 7 8 l S\n0.5 g 1 2 3 4 re f (a) m) Tj /X Do 9 9 m 1 1 l h f"
+    provide { std.tasks.PoolTasks } {
+        let v = tapes(s, 1000)
+        assert v.len() == 1
+        assert v[0].runs[0] == 2
+        assert v[0].nums.len() == 8 + 4 + 4
+        assert v[0].slow.len() == 4
+    }
+}
+
+test "chunked tapes equal the serial one wherever the boundaries fall, strings and comments included" (seed: u64, mut random: std.Tape) {
+    let s = std.bytes.Bytes.new()
+    for _ in 0..200u64 {
+        match random.pick(8) {
+            0 => s.push_str("(text m 1 2 l \\) (in) S) Tj "),
+            1 => s.push_str("% 3 4 m comment S\n"),
+            2 => s.push_str("/Name gs\n"),
+            3 => { s.push_u64(random.pick(1000)); s.push_str(" 7.25 m 8 -9 l S\n") },
+            4 => { s.push_u64(random.pick(1000)); s.push_str(" .5 +3 -4.0 re f\n") },
+            5 => s.push_str("[1 (S m) 2] TJ "),
+            6 => s.push_str("1 2 3 4 5 6 c h "),
+            _ => s.push_str("<41 42> Tj q 1 0 0 1 5 5 cm Q "),
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        let one = total(tapes(s, 1_000_000))
+        for c in [50u64, 97, 333, 1000] {
+            let many = tapes(s, c)
+            assert total(many) == one
+        }
+    }
+}

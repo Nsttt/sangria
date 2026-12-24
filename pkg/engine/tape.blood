@@ -1,0 +1,163 @@
+/// Content streams as a compact tape of numeric operators, tokenized by every worker at once.
+///
+/// A worker starts at a guess: just after the first operator past its chunk boundary. The guess is right exactly when the
+/// lexer of the chunk before, which always runs to the end of an operator, stops at that same byte, because the lexer has no
+/// other state there. A chunk whose guess was wrong (the boundary fell in a string, a comment or an inline image) is
+/// tokenized again from the right place, so the tape always equals the serial one.
+namespace engine
+
+/// Tape codes. Every code below `SLOW` takes the fixed number of operands in `ARITY`.
+pub const T_MOVE: u8 = 0
+pub const T_LINE: u8 = 1
+pub const T_CURVE: u8 = 2
+pub const T_CURVE_V: u8 = 3
+pub const T_CURVE_Y: u8 = 4
+pub const T_CLOSE: u8 = 5
+pub const T_RECT: u8 = 6
+pub const T_STROKE: u8 = 7
+pub const T_FILL: u8 = 8
+/// Anything else: its bytes are in `slow` and go through the ordinary interpreter.
+pub const T_SLOW: u8 = 9
+/// A run of `x y m x y l S`: `runs` has how many, four numbers each.
+pub const T_SEGMENTS: u8 = 10
+
+pub struct Tape {
+    pub start: u64,
+    pub end: u64,
+    pub ops: Vec<u8>,
+    pub nums: Vec<f64>,
+    pub slow: Vec<(u64, u64)>,
+    pub runs: Vec<u64>,
+}
+fn Tape.at(start: u64) -> Tape { Tape { start: start, end: start, ops: [], nums: [], slow: [], runs: [] } }
+
+/// Skips a string, hex string or dictionary that opens at `i`; answers the position after it.
+@overflow(wrap)
+fn skip_group(s: [u8], i: u64) -> u64 {
+    let n = s.len()
+    let k = i
+    if s[k] == '(' {
+        let depth: u64 = 1
+        k += 1
+        while k < n && depth > 0 {
+            let c = s[k]
+            if c == 92 { k += 1 } else if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+            k += 1
+        }
+        return std.num.min(k, n)
+    }
+    k + 1
+}
+
+/// Tokenizes operators from `t.end` until one of them ends at or after `stop`.
+@overflow(wrap)
+fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
+    let n = s.len()
+    let i = t.end
+    let num: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let have: u64 = 0
+    let plain = true
+    let begin = i
+    while i < n {
+        let c = s[i]
+        let k = CLASS[c.to_u64()]
+        if k == 4 {
+            let v = number(s, mut i)
+            if have < 6 { num[have] = v }
+            have += 1
+            continue
+        }
+        if k == 1 { i += 1; continue }
+        if k == 2 {
+            if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
+            plain = false
+            if c == '(' { i = skip_group(s, i); continue }
+            if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
+            i += 1
+            continue
+        }
+        let a = i
+        while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
+        let code = T_SLOW
+        if plain {
+            if i - a == 1 {
+                if c == 'l' && have == 2 { code = T_LINE } else if c == 'm' && have == 2 { code = T_MOVE } else if c == 'c' && have == 6 { code = T_CURVE }
+                else if c == 'v' && have == 4 { code = T_CURVE_V } else if c == 'y' && have == 4 { code = T_CURVE_Y } else if c == 'h' && have == 0 { code = T_CLOSE }
+                else if c == 'S' && have == 0 { code = T_STROKE } else if (c == 'f' || c == 'F') && have == 0 { code = T_FILL }
+            } else if i - a == 2 && c == 'r' && s[a + 1] == 'e' && have == 4 { code = T_RECT }
+        }
+        if code == T_SLOW {
+            // An inline image is data up to EI: only the interpreter knows how to walk it, so the chunk stops being trustworthy.
+            if i - a == 2 && c == 'B' && s[a + 1] == 'I' { t.slow.push((begin, n)); t.ops.push(T_SLOW); t.end = n; return }
+            t.slow.push((begin, i))
+            t.ops.push(T_SLOW)
+        } else {
+            let m = t.ops.len()
+            if code == T_STROKE && m >= 2 && t.ops[m - 1] == T_LINE && t.ops[m - 2] == T_MOVE {
+                t.ops.truncate(m - 2)
+                if m >= 3 && t.ops[m - 3] == T_SEGMENTS { let r = t.runs.len() - 1; t.runs[r] += 1 }
+                else { t.ops.push(T_SEGMENTS); t.runs.push(1) }
+            } else {
+                for q in 0..have { t.nums.push(num[q]) }
+                t.ops.push(code)
+            }
+        }
+        have = 0
+        plain = true
+        begin = i
+        t.end = i
+        if i >= stop { return }
+    }
+    // Operands with no operator at the end of the stream mean nothing.
+    t.end = n
+}
+
+/// Position just after the first operator that starts at or after `from`.
+@overflow(wrap)
+fn after_operator(s: [u8], from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    // The boundary may cut a token in two.
+    while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
+    while i < n {
+        let c = s[i]
+        let k = CLASS[c.to_u64()]
+        if k == 0 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; return i }
+        if k == 4 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
+        if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
+        if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
+        if c == '(' { i = skip_group(s, i); continue }
+        i += 1
+    }
+    n
+}
+
+pub fn tapes(s: [u8], chunk: u64) -> Vec<Tape> needs { std.tasks.Tasks } {
+    let parts = std.num.max(1, s.len() / chunk)
+    let size = s.len() / parts
+    let idx: Vec<u64> = [i for i in 0..parts]
+    let v = std.tasks.par_map_dynamic(idx, 1) { i =>
+        let from = if i == 0 { 0u64 } else { after_operator(s, i * size) }
+        let t = Tape.at(from)
+        let stop = if i + 1 == parts { s.len() } else { (i + 1) * size }
+        // `stop` is where the next chunk starts guessing: the operator that crosses it is still ours.
+        if i + 1 == parts { t.fill(s, s.len()) } else if from < s.len() { t.fill(s, after_operator(s, stop)) }
+        t
+    }
+    // Stitch: every chunk must begin where the one before it stopped.
+    let out: Vec<Tape> = []
+    let at: u64 = 0
+    let k: u64 = 0
+    for t in move v {
+        k += 1
+        if at >= s.len() { break }
+        if t.start == at { at = t.end; out.push(move t); continue }
+        if t.end <= at { continue }
+        let r = Tape.at(at)
+        r.fill(s, if k == parts { s.len() } else { t.end })
+        at = r.end
+        out.push(move r)
+    }
+    if at < s.len() { let r = Tape.at(at); r.fill(s, s.len()); out.push(move r) }
+    out
+}
