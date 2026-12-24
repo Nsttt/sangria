@@ -33,3 +33,14 @@ engine: interp.blood (operators), lex/tape (tokenizers), lazy (parallel flatteni
 compositing), chain (clip chains), dots (runs of tiny strokes and polygons), relate (shape against box), image, text, res, engine.
 Scoring: ../tools/score.py (--sets everyday real conformance stability; add --case NAME), ../tools/mon.sh BINARY "babel 1" ... (time
 and mean difference with the reference), ../tools/cmp.py and show.py (pictures), ../tools/prof.sh (profile), ../tools/dump.py (PDF).
+
+## Nested content
+- cell.blood: a pattern cell is drawn once on a multiple of its device size and convolved, wrapping around, with the parallelogram a
+  pixel covers in it; one linear look-up per pixel then gives the mean over that pixel. When a pixel is a whole number of texels the
+  look-ups fall on exact means. Cells under 0.3 page pixels (`DUST`, through `Ctx.grain`) are only their mean color. Uncolored cells are
+  drawn in white and tinted, if the result is indeed all white. Cells of 64 pixels or more, or a few, are still run in place.
+- fine.blood: three or more isolated blending groups nested in one another are composed at 4 x 4 samples per pixel, band by band
+  (`Source.Fine`), with inner groups as mipmapped textures (`Ctx.grouped`) and soft masks worked out at page resolution (`SoftMask.step`).
+  Blending is not linear, so mixing means is not the mean of the mix. Knockout groups never become textures.
+- Small forms used often (`Ctx.tile`) are read with four linear look-ups per pixel (`Source.Quad`).
+- Known gap: two cells run in place that meet inside a pixel let the backdrop through (thin lines along big turned cells).
