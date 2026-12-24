@@ -1,0 +1,77 @@
+/// Entropy-coded data with its byte stuffing removed, split at restart markers.
+namespace dct
+
+/// Bytes `start..end` of the clean data. `num` is the restart marker's number before it.
+@derive(Copy) pub struct Seg { pub start: u64, pub end: u64, pub num: u64 }
+
+pub struct Entropy { pub data: Vec<u8>, pub segs: Vec<Seg>, pub end: u64 }
+
+/// Reads a scan's data at `at`, up to the first marker that isn't a restart. `end` is that
+/// marker's position in `d`, or the file's length.
+pub fn read_entropy(d: [u8], at: u64) -> Entropy {
+    let out = Entropy { data: Vec.with_capacity<u8>(d.len() - at + 8), segs: [], end: d.len() }
+    let start: u64 = 0
+    let num: u64 = 0
+    let p = at
+    while p < d.len() {
+        let q = d.find_byte(p, d.len(), 0xff)
+        if q > p { out.data.push_bytes(d[p..q]) }
+        p = q
+        if p + 1 >= d.len() { break }
+        let code = d[p + 1]
+        if code == 0 { out.data.push(0xff); p += 2 }
+        else if code == 0xff { p += 1 }
+        else if code >= 0xd0 && code <= 0xd7 {
+            out.segs.push(Seg { start, end: out.data.len(), num })
+            start = out.data.len()
+            num = (code & 7).to_u64()
+            p += 2
+        } else {
+            out.end = p
+            break
+        }
+    }
+    out.segs.push(Seg { start, end: out.data.len(), num })
+    out
+}
+
+pub fn Entropy.seg(e: Entropy, i: u64) -> [u8] { e.data.view_of()[e.segs[i].start..e.segs[i].end] }
+
+/// Every interval of `every` MCUs is present, with its marker in sequence.
+pub fn Entropy.in_order(e: Entropy, every: u64, total: u64) -> bool {
+    if every == 0 || e.segs.len() != div_up(total, every) { return false }
+    for i in 1..e.segs.len() { if e.segs[i].num != ((i - 1) & 7) { return false } }
+    true
+}
+
+/// Which segment serial decoding is in. `empty` marks an interval whose data is missing, and `dry`
+/// that decoding has already run out of data since the last interval that had some. libjpeg reads
+/// one MCU of zero bits before it gives up and leaves the rest blank, so that is what happens here.
+@derive(Copy)
+pub struct Cursor { pub seg: u64, pub empty: bool, pub dry: bool, next: u64, expect: u64 }
+
+pub fn Cursor.new() -> Cursor { Cursor { seg: 0, empty: false, dry: false, next: 1, expect: 0 } }
+
+pub fn Cursor.data(c: Cursor, e: Entropy) -> [u8] {
+    let s = e.segs[c.seg]
+    e.data.view_of()[s.start..(if c.empty { s.start } else { s.end })]
+}
+
+/// Moves to the next interval. A marker one or two ahead of its turn means intervals were lost and
+/// one or two behind means a stale one, as in libjpeg's resync.
+pub fn Cursor.restart(mut c: Cursor, e: Entropy) {
+    let want = c.expect
+    c.expect = (want + 1) & 7
+    while c.next < e.segs.len() {
+        let gap = (e.segs[c.next].num + 8 - want) & 7
+        if gap == 1 || gap == 2 { break }
+        let i = c.next
+        c.next += 1
+        if gap == 6 || gap == 7 { continue }
+        c.seg = i
+        c.empty = false
+        c.dry = false
+        return
+    }
+    c.empty = true
+}

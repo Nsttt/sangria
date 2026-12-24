@@ -1,0 +1,81 @@
+/// The decoder's tables and state.
+namespace dct
+
+/// Zigzag position to row-major position. Entries past 63 catch runs that overshoot a block.
+pub const NATURAL: [u8; 128] = {
+    let zig: [u8; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ]
+    let out: [u8; 128] = [63; 128]
+    for i in 0..64 { out[i] = zig[i] }
+    out
+}
+
+pub struct Comp {
+    pub id: u8,
+    pub h: u64,
+    pub v: u64,
+    pub tq: u64,
+    /// The quantizer, row-major, copied when the component's first scan starts.
+    pub quant: [i16; 64] = [1; 64],
+    pub latched: bool = false,
+    /// Blocks that hold samples, and blocks rounded up to whole MCUs.
+    pub real_x: u64 = 0,
+    pub real_y: u64 = 0,
+    pub alloc_x: u64 = 0,
+    pub alloc_y: u64 = 0,
+    /// Samples one block makes on each side (8 unless the decode is scaled).
+    pub size: u64 = 8,
+    /// Where this component's rows start inside one MCU row's strip, and how long a row is.
+    pub offset: u64 = 0,
+    pub stride: u64 = 0,
+    /// Samples the component really has at this scale.
+    pub down_w: u64 = 0,
+    pub down_h: u64 = 0,
+    /// Progressive only: AC coefficients, `Decoder.band_rows` MCU rows a piece.
+    pub bands: Vec<Band> = [],
+}
+
+pub struct Decoder {
+    pub w: u64,
+    pub h: u64,
+    pub precision: u64,
+    pub progressive: bool,
+    pub adobe: bool,
+    pub adobe_transform: u64,
+    pub restart: u64,
+    pub comps: Vec<Comp>,
+    pub hmax: u64,
+    pub vmax: u64,
+    /// MCUs across and down for scans with several components.
+    pub mcus_x: u64,
+    pub mcus_y: u64,
+    /// Bytes of plane one MCU row takes, all components together.
+    pub strip: u64,
+    /// Row-major quantizers.
+    pub quants: [[i16; 64]; 4],
+    pub quant_set: [bool; 4],
+    pub dc: Vec<Huffman>,
+    pub ac: Vec<Huffman>,
+    /// Progressive only: each component's DC terms.
+    pub dc_planes: Vec<Vec<i16>>,
+    pub band_rows: u64,
+    /// Where parsing goes on after the frame header.
+    pub at: u64,
+}
+
+@derive(Copy)
+pub struct ScanComp { pub comp: u64, pub dc: u64, pub ac: u64 }
+
+pub struct Scan {
+    pub comps: Vec<ScanComp>,
+    pub ss: u64,
+    pub se: u64,
+    pub ah: u64,
+    pub al: u64,
+}
+
+pub fn div_up(a: u64, b: u64) -> u64 { if b == 0 { 0 } else { (a + b - 1) / b } }

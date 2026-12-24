@@ -1,0 +1,198 @@
+/// Inverse DCTs, dequantizing on the way in and writing level-shifted bytes.
+/// The 8x8 butterfly over `i32x8` columns started from Blood's `pkg/image/jpeg` (MIT); it is the
+/// integer transform of libjpeg's jidctint, and the 4x4 and 2x2 ones are jidctred's.
+namespace dct
+
+@inline(always)
+priv fn s8(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Row `i`, dequantized. Damaged files can overflow 16 bits here and after the first pass; both
+/// wrap, as in libjpeg-turbo's vector code, so that even their garbage looks the same.
+@inline(always)
+@overflow(wrap)
+priv fn row8(c: [i16], q: view [i16; 64], i: u64) -> simd<i32, 8> {
+    std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(c, i * 8) * std.simd.i16x8.load_slice(q[0..64], i * 8))
+}
+
+@inline(always)
+priv fn narrow8(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16()])
+}
+
+/// One pass over eight columns, rounding away `shift` bits.
+@inline(always)
+@overflow(wrap)
+priv fn pass8(v: [simd<i32, 8>; 8], shift: i32) -> [simd<i32, 8>; 8] {
+    let z1 = (v[2] + v[6]) * s8(4433)
+    let t2 = z1 - v[6] * s8(15137)
+    let t3 = z1 + v[2] * s8(6270)
+    let bias = s8(1 << (shift - 1))
+    let t0 = ((v[0] + v[4]) << s8(13)) + bias
+    let t1 = ((v[0] - v[4]) << s8(13)) + bias
+    let s_71 = v[7] + v[1]
+    let s_53 = v[5] + v[3]
+    let s_73 = v[7] + v[3]
+    let s_51 = v[5] + v[1]
+    let z5 = (s_73 + s_51) * s8(9633)
+    let a = z5 - s_73 * s8(16069)
+    let b = z5 - s_51 * s8(3196)
+    let c = s_71 * s8(-7373)
+    let d = s_53 * s8(-20995)
+    let o0 = v[7] * s8(2446) + c + a
+    let o1 = v[5] * s8(16819) + d + b
+    let o2 = v[3] * s8(25172) + d + a
+    let o3 = v[1] * s8(12299) + c + b
+    finish8(t0 + t3, t1 + t2, t1 - t2, t0 - t3, o0, o1, o2, o3, shift)
+}
+
+/// `pass8` when rows 4 to 7 are zero.
+@inline(always)
+@overflow(wrap)
+priv fn pass8_top(v0: simd<i32, 8>, v1: simd<i32, 8>, v2: simd<i32, 8>, v3: simd<i32, 8>, shift: i32) -> [simd<i32, 8>; 8] {
+    let t0 = (v0 << s8(13)) + s8(1 << (shift - 1))
+    let t2 = v2 * s8(4433)
+    let t3 = v2 * s8(10703)
+    finish8(t0 + t3, t0 + t2, t0 - t2, t0 - t3,
+        v1 * s8(2260) - v3 * s8(6436), v1 * s8(6437) - v3 * s8(11362),
+        v1 * s8(9633) - v3 * s8(2259), v1 * s8(11363) + v3 * s8(9633), shift)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn finish8(e0: simd<i32, 8>, e1: simd<i32, 8>, e2: simd<i32, 8>, e3: simd<i32, 8>,
+    o0: simd<i32, 8>, o1: simd<i32, 8>, o2: simd<i32, 8>, o3: simd<i32, 8>, shift: i32) -> [simd<i32, 8>; 8] {
+    let n = s8(shift)
+    [(e0 + o3) >> n, (e1 + o2) >> n, (e2 + o1) >> n, (e3 + o0) >> n,
+        (e3 - o0) >> n, (e2 - o1) >> n, (e1 - o2) >> n, (e0 - o3) >> n]
+}
+
+/// Rows to columns, through 16 bits.
+@inline(always)
+priv fn transpose8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let (a0, a1) = zip8(narrow8(v[0]), narrow8(v[4])); let (a2, a3) = zip8(narrow8(v[1]), narrow8(v[5]))
+    let (a4, a5) = zip8(narrow8(v[2]), narrow8(v[6])); let (a6, a7) = zip8(narrow8(v[3]), narrow8(v[7]))
+    let (b0, b1) = zip8(a0, a4); let (b2, b3) = zip8(a1, a5)
+    let (b4, b5) = zip8(a2, a6); let (b6, b7) = zip8(a3, a7)
+    let (c0, c1) = zip8(b0, b4); let (c2, c3) = zip8(b1, b5)
+    let (c4, c5) = zip8(b2, b6); let (c6, c7) = zip8(b3, b7)
+    [std.simd.i32x8.widen_i16(c0), std.simd.i32x8.widen_i16(c1), std.simd.i32x8.widen_i16(c2), std.simd.i32x8.widen_i16(c3),
+        std.simd.i32x8.widen_i16(c4), std.simd.i32x8.widen_i16(c5), std.simd.i32x8.widen_i16(c6), std.simd.i32x8.widen_i16(c7)]
+}
+
+@inline(always)
+priv fn zip8(x: simd<i16, 8>, y: simd<i16, 8>) -> (simd<i16, 8>, simd<i16, 8>) {
+    let a = x.to_array(); let b = y.to_array()
+    (std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]]),
+        std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clip8(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.clamp(v + s8(128), 0, 255) }
+
+/// Stores eight vectors of eight samples, each vector a column of the output.
+@inline(always)
+@overflow(wrap)
+priv fn store8(c: [simd<i32, 8>; 8], mut dst: [u8], at: u64, stride: u64) {
+    let lo = (clip8(c[0]) | (clip8(c[1]) << s8(8)) | (clip8(c[2]) << s8(16)) | (clip8(c[3]) << s8(24))).to_array()
+    let hi = (clip8(c[4]) | (clip8(c[5]) << s8(8)) | (clip8(c[6]) << s8(16)) | (clip8(c[7]) << s8(24))).to_array()
+    for y in 0..8u64 {
+        std.bytes.store_u64_le_slice(mut dst, at + y * stride, lo[y].to_u32().to_u64() | (hi[y].to_u32().to_u64() << 32))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fits(dst: [u8], at: u64, stride: u64, size: u64) -> bool {
+    stride < 1 << 32 && stride * (size - 1) + size <= dst.len() && at <= dst.len() - (stride * (size - 1) + size)
+}
+
+/// Writes one block of `size` x `size` samples at `at`. `last` is the zigzag index of the last
+/// coefficient that may be non-zero, `dc` the DC term (`c[0]` is ignored), and `deep` marks 12-bit data.
+@overflow(wrap)
+pub fn idct(c: [i16], last: u64, dc_in: i32, q: view [i16; 64], deep: bool, size: u64, mut dst: [u8], at: u64, stride: u64) {
+    if c.len() < 64 || !fits(dst, at, stride, size) { return }
+    let dc = (dc_in.to_i16().to_i32() * q[0].to_i32()).to_i16().to_i32()
+    if last == 0 || size == 1 {
+        let v = if deep { (dc + 64) >> 7 } else { ((dc << 2).to_i16().to_i32() + 16) >> 5 }
+        let byte = std.num.clamp(v + 128, 0, 255).to_u8()
+        if size == 8 {
+            let word = byte.to_u64() * 0x0101010101010101
+            for y in 0..8u64 { std.bytes.store_u64_le_slice(mut dst, at + y * stride, word) }
+        } else {
+            for y in 0..size { for x in 0..size { dst[at + y * stride + x] = byte } }
+        }
+        return
+    }
+    if size == 4 { idct4(c, dc, q, deep, mut dst, at, stride); return }
+    if size == 2 { idct2(c, dc, q, deep, mut dst, at, stride); return }
+    // 12-bit samples keep one fraction bit between passes instead of two.
+    let (s1, s2) = if deep { (12i32, 21i32) } else { (11i32, 18i32) }
+    let r0 = with_dc(row8(c, q, 0), dc)
+    if last < 10 {
+        // Everything sits in the top left 4x4.
+        let m = pass8_top(r0, row8(c, q, 1), row8(c, q, 2), row8(c, q, 3), s1)
+        let t = transpose8(m)
+        store8(pass8_top(t[0], t[1], t[2], t[3], s2), mut dst, at, stride)
+        return
+    }
+    let m = pass8([r0, row8(c, q, 1), row8(c, q, 2), row8(c, q, 3), row8(c, q, 4), row8(c, q, 5), row8(c, q, 6), row8(c, q, 7)], s1)
+    store8(pass8(transpose8(m), s2), mut dst, at, stride)
+}
+
+@inline(always)
+priv fn with_dc(v: simd<i32, 8>, dc: i32) -> simd<i32, 8> {
+    let a = v.to_array()
+    a[0] = dc
+    std.simd.i32x8.from_array(a)
+}
+
+@overflow(wrap)
+priv fn idct4(c: [i16], dc: i32, q: view [i16; 64], deep: bool, mut dst: [u8], at: u64, stride: u64) {
+    let (s1, s2) = if deep { (13i32, 22i32) } else { (12i32, 19i32) }
+    let m = half4(with_dc(row8(c, q, 0), dc), row8(c, q, 1), row8(c, q, 2), row8(c, q, 3), row8(c, q, 5), row8(c, q, 6), row8(c, q, 7), s1)
+    let t = transpose8([m[0], m[1], m[2], m[3], s8(0), s8(0), s8(0), s8(0)])
+    let o = half4(t[0], t[1], t[2], t[3], t[5], t[6], t[7], s2)
+    for x in 0..4u64 {
+        let col = clip8(o[x]).to_array()
+        for y in 0..4u64 { dst[at + y * stride + x] = col[y].to_u8() }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn half4(v0: simd<i32, 8>, v1: simd<i32, 8>, v2: simd<i32, 8>, v3: simd<i32, 8>, v5: simd<i32, 8>, v6: simd<i32, 8>, v7: simd<i32, 8>, shift: i32) -> [simd<i32, 8>; 4] {
+    let bias = s8(1 << (shift - 1))
+    let n = s8(shift)
+    let t0 = (v0 << s8(14)) + bias
+    let t2 = v2 * s8(15137) - v6 * s8(6270)
+    let e0 = t0 + t2
+    let e1 = t0 - t2
+    let o0 = v7 * s8(-1730) + v5 * s8(11893) - v3 * s8(17799) + v1 * s8(8697)
+    let o1 = v7 * s8(-4176) - v5 * s8(4926) + v3 * s8(7373) + v1 * s8(20995)
+    [(e0 + o1) >> n, (e1 + o0) >> n, (e1 - o0) >> n, (e0 - o1) >> n]
+}
+
+@overflow(wrap)
+priv fn idct2(c: [i16], dc: i32, q: view [i16; 64], deep: bool, mut dst: [u8], at: u64, stride: u64) {
+    let (s1, s2) = if deep { (14i32, 23i32) } else { (13i32, 20i32) }
+    let m = half2(with_dc(row8(c, q, 0), dc), row8(c, q, 1), row8(c, q, 3), row8(c, q, 5), row8(c, q, 7), s1)
+    let t = transpose8([m[0], m[1], s8(0), s8(0), s8(0), s8(0), s8(0), s8(0)])
+    let o = half2(t[0], t[1], t[3], t[5], t[7], s2)
+    let a = clip8(o[0]).to_array()
+    let b = clip8(o[1]).to_array()
+    dst[at] = a[0].to_u8()
+    dst[at + 1] = b[0].to_u8()
+    dst[at + stride] = a[1].to_u8()
+    dst[at + stride + 1] = b[1].to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn half2(v0: simd<i32, 8>, v1: simd<i32, 8>, v3: simd<i32, 8>, v5: simd<i32, 8>, v7: simd<i32, 8>, shift: i32) -> [simd<i32, 8>; 2] {
+    let n = s8(shift)
+    let e = (v0 << s8(15)) + s8(1 << (shift - 1))
+    let o = v1 * s8(29692) - v3 * s8(10426) + v5 * s8(6967) - v7 * s8(5906)
+    [(e + o) >> n, (e - o) >> n]
+}

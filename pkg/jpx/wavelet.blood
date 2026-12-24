@@ -1,0 +1,430 @@
+/// Inverse wavelet transforms (T.800 annex F).
+///
+/// A level's output rows are cut into groups. Each group fetches the subband rows it depends on
+/// (mirrored at the edges), so groups share nothing but read-only input and run side by side.
+/// One row of the horizontal filter works on separate even and odd arrays with room at both ends
+/// for the mirrored samples.
+namespace jpx
+
+/// One row of code-blocks of a band, dequantized. Only one of the three is in use, `s` when 16 bits
+/// are enough for the 5/3 path; all are empty when every block was.
+pub struct Strip { pub s: Vec<i16>, pub i: Vec<i32>, pub f: Vec<f32> }
+
+/// A rectangle of samples in resolution coordinates.
+pub struct Plane { pub x0: u64, pub y0: u64, pub w: u64, pub h: u64, pub i: Vec<i32>, pub f: Vec<f32> }
+
+/// Where a band's rows are: strip `first + j` holds block row `j`.
+@derive(Copy)
+pub struct Rows { pub first: u64, pub y0: u64, pub w: u64, pub cy: u64, pub cbh: u64 }
+
+pub fn Rows.of(b: Band, first: u64) -> Rows { Rows { first, y0: b.y0, w: b.x1 - b.x0, cy: b.cy, cbh: b.cbh } }
+
+/// Strip number and first sample of row `y` of the band.
+@inline
+@overflow(wrap)
+priv fn Rows.find(r: Rows, y: u64) -> (u64, u64) {
+    let v = r.y0 + y
+    let j = (v >> r.cbh) - r.cy
+    let top = std.num.max((r.cy + j) << r.cbh, r.y0)
+    (r.first + j, (v - top) * r.w)
+}
+
+/// Samples kept free on each side of the horizontal filter's arrays.
+const EDGE: u64 = 16
+
+/// `v` mirrored into `lo..hi`, which holds at least two positions.
+@inline
+@overflow(wrap)
+priv fn mirror(v: i64, lo: i64, hi: i64) -> i64 {
+    let p = v
+    while true {
+        if p < lo { p = 2 * lo - p } else if p >= hi { p = 2 * (hi - 1) - p } else { return p }
+    }
+    p
+}
+
+/// The even and odd samples of `x0..x1`: how many, and each array's first index counted from
+/// `x0 / 2`.
+@derive(Copy)
+priv struct Halves { evens: u64, odds: u64, shift: u64 }
+
+@inline
+priv fn halves(x0: u64, x1: u64) -> Halves {
+    Halves { evens: ceil_div(x1, 2) - ceil_div(x0, 2), odds: x1 / 2 - x0 / 2, shift: x0 & 1 }
+}
+
+/// Mirrors both arrays of a line outwards. In `even[EDGE + k]` and `odd[EDGE + k]` sit positions
+/// `2k` and `2k + 1`, counted from the even number at or below the line's start.
+@inline
+@overflow(wrap)
+priv fn mirror_ends<T: std.Copy>(mut even: [T], mut odd: [T], shift: u64, w: u64) {
+    let lo = shift.to_i64()
+    let hi = (shift + w).to_i64()
+    let e = EDGE.to_i64()
+    let last = (hi + 1) / 2
+    for n in 1..5i64 {
+        // Evens and odds just before the start and just after the end.
+        let a = mirror(-2 * n + (if lo == 1 { 2 } else { 0 }), lo, hi)
+        even[(e - n + lo).to_u64()] = even[(e + a / 2).to_u64()]
+        let b = mirror(-2 * n + 1, lo, hi)
+        odd[(e - n).to_u64()] = odd[(e + b / 2).to_u64()]
+        let c = (last + n - 1) * 2
+        even[(e + last + n - 1).to_u64()] = even[(e + mirror(c, lo, hi) / 2).to_u64()]
+        let k = hi / 2 + n - 1
+        odd[(e + k).to_u64()] = odd[(e + mirror(k * 2 + 1, lo, hi) / 2).to_u64()]
+    }
+}
+
+/// One decomposition level: its output rectangle and the bands that go in besides the LL one.
+pub struct Level { pub x0: u64, pub y0: u64, pub w: u64, pub h: u64, hl: Rows, lh: Rows, hh: Rows }
+
+pub fn Level.of(res: Resolution, hl: Rows, lh: Rows, hh: Rows) -> Level {
+    Level { x0: res.x0, y0: res.y0, w: res.x1 - res.x0, h: res.y1 - res.y0, hl, lh, hh }
+}
+
+/// The rectangle of a plane that needs no filtering.
+pub fn Level.flat(p: Plane) -> Level {
+    let none = Rows { first: 0, y0: 0, w: 0, cy: 0, cbh: 0 }
+    Level { x0: p.x0, y0: p.y0, w: p.w, h: p.h, hl: none, lh: none, hh: none }
+}
+
+/// Whether two levels cover the same samples.
+pub fn Level.matches(a: Level, b: Level) -> bool { a.x0 == b.x0 && a.y0 == b.y0 && a.w == b.w && a.h == b.h }
+
+/// A component before its last level: `low` goes through `out`'s filters unless `filtered` is false.
+pub struct Final { pub out: Level, pub low: Plane, pub filtered: bool, pub reversible: bool }
+
+/// Whether a stage may use the pool, or is itself one of the pool's tasks.
+@derive(Copy, Eq)
+pub enum Spread { Alone, Shared }
+
+/// Undoes one decomposition level. `low` is the LL band; `st` holds the other three.
+pub fn synthesize(low: Plane, set: Level, reversible: bool, st: Vec<Strip>, spread: Spread) -> Plane needs { std.tasks.Tasks } {
+    let w = set.w
+    let h = set.h
+    let out = Plane { x0: set.x0, y0: set.y0, w, h, i: [], f: [] }
+    if w == 0 || h == 0 { return out }
+    // Groups of about 512 KB, big enough that the few extra rows each one filters don't matter.
+    let rows = std.num.max(16, (131072 / w + 1) & ~1u64)
+    if reversible {
+        out.i = Vec.filled<i32>(w * h, 0)
+        let all = out.i.view_of_mut()
+        if spread == .Shared && w * h > 65536 { std.tasks.par_for_chunks_mut(mut all, rows * w) { g, mut part => group53(set, low, st, g * rows, mut part) } }
+        else { all.chunks_mut_each(rows * w) { g, mut part => group53(set, low, st, g * rows, mut part) } }
+    } else {
+        out.f = Vec.filled<f32>(w * h, 0.0)
+        let all = out.f.view_of_mut()
+        if spread == .Shared && w * h > 65536 { std.tasks.par_for_chunks_mut(mut all, rows * w) { g, mut part => group97(set, low, st, g * rows, mut part) } }
+        else { all.chunks_mut_each(rows * w) { g, mut part => group97(set, low, st, g * rows, mut part) } }
+    }
+    out
+}
+
+/// Copies row `y` of a band to `dst[at..]`, or zeros if its strip is empty.
+@inline
+pub fn fetch_i(st: Vec<Strip>, r: Rows, y: u64, mut dst: [i32], at: u64) {
+    if r.w == 0 { return }
+    let (s, from) = r.find(y)
+    if !st[s].s.is_empty() { widen(mut dst[at..at + r.w], st[s].s.view_of()[from..from + r.w]) }
+    else if !st[s].i.is_empty() { copy_i(mut dst[at..at + r.w], st[s].i.view_of()[from..from + r.w]) }
+    else { fill_i(mut dst[at..at + r.w]) }
+}
+
+@inline
+@overflow(wrap)
+priv fn widen(mut d: [i32], s: [i16]) {
+    let n = std.num.min(d.len(), s.len())
+    let x: u64 = 0
+    while x + 8 <= n { std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(s, x)).store_slice(mut d, x); x += 8 }
+    while x < n { d[x] = s[x].to_i32(); x += 1 }
+}
+
+@inline
+priv fn fill_i(mut d: [i32]) { d.fill(0) }
+@inline
+pub fn copy_i(mut d: [i32], s: [i32]) { let _ = d.copy_from(s) }
+
+@inline
+pub fn fetch_f(st: Vec<Strip>, r: Rows, y: u64, mut dst: [f32], at: u64) {
+    if r.w == 0 { return }
+    let (s, from) = r.find(y)
+    let src = st[s].f.view_of()
+    if src.is_empty() { fill_f(mut dst[at..at + r.w]) } else { copy_f(mut dst[at..at + r.w], src[from..from + r.w]) }
+}
+
+@inline
+priv fn fill_f(mut d: [f32]) { d.fill(0.0) }
+@inline
+pub fn copy_f(mut d: [f32], s: [f32]) { let _ = d.copy_from(s) }
+
+/// Horizontally filtered row at position `v` of the level (even: low-pass rows, odd: high-pass),
+/// into `dst[0..w]`. Positions outside the level are mirrored into it.
+@overflow(wrap)
+priv fn row53(l: Level, low: Plane, st: Vec<Strip>, v: i64, mut even: [i32], mut odd: [i32], mut dst: [i32]) {
+    let y = if l.h == 1 { l.y0 } else { mirror(v, l.y0.to_i64(), (l.y0 + l.h).to_i64()).to_u64() }
+    let hv = halves(l.x0, l.x0 + l.w)
+    if (y & 1) == 0 {
+        let k = y / 2 - ceil_div(l.y0, 2)
+        copy_i(mut even[EDGE + hv.shift..EDGE + hv.shift + low.w], low.i.view_of()[k * low.w..(k + 1) * low.w])
+        fetch_i(st, l.hl, k, mut odd, EDGE)
+    } else {
+        let k = y / 2 - l.y0 / 2
+        fetch_i(st, l.lh, k, mut even, EDGE + hv.shift)
+        fetch_i(st, l.hh, k, mut odd, EDGE)
+    }
+    if l.w == 1 {
+        dst[0] = if hv.shift == 0 { even[EDGE] } else { odd[EDGE] / 2 }
+        return
+    }
+    mirror_ends<i32>(mut even, mut odd, hv.shift, l.w)
+    let n = hv.shift + l.w
+    lift53(mut even, mut odd, n / 2 + 1)
+    weave_i(even, odd, hv.shift, l.w, mut dst)
+}
+
+/// Both lifting steps over `count` pairs, plus the even sample past the end.
+@overflow(wrap)
+priv fn lift53(mut even: [i32], mut odd: [i32], count: u64) {
+    let two = std.simd.i32x8.splat(2)
+    let one = std.simd.i32x8.splat(1)
+    let k: u64 = 0
+    while k <= count {
+        let a = std.simd.i32x8.load_slice(odd, EDGE + k - 1)
+        let b = std.simd.i32x8.load_slice(odd, EDGE + k)
+        (std.simd.i32x8.load_slice(even, EDGE + k) - ((a + b + two) >> two)).store_slice(mut even, EDGE + k)
+        k += 8
+    }
+    k = 0
+    while k <= count {
+        let a = std.simd.i32x8.load_slice(even, EDGE + k)
+        let b = std.simd.i32x8.load_slice(even, EDGE + k + 1)
+        (std.simd.i32x8.load_slice(odd, EDGE + k) + ((a + b) >> one)).store_slice(mut odd, EDGE + k)
+        k += 8
+    }
+}
+
+/// Interleaves the arrays back into `w` samples, dropping the first when the line starts odd.
+@overflow(wrap)
+priv fn weave_i(even: [i32], odd: [i32], shift: u64, w: u64, mut dst: [i32]) {
+    let x: u64 = 0
+    if shift == 1 { dst[0] = odd[EDGE]; x = 1 }
+    let k = EDGE + shift
+    let e = even[k..]
+    let o = odd[k..]
+    let j: u64 = 0
+    while x + 16 <= w {
+        let a = std.simd.i32x8.load_slice(e, j).to_array()
+        let b = std.simd.i32x8.load_slice(o, j).to_array()
+        std.simd.i32x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]]).store_slice(mut dst, x)
+        std.simd.i32x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]).store_slice(mut dst, x + 8)
+        x += 16
+        j += 8
+    }
+    while x < w {
+        dst[x] = e[j]
+        if x + 1 < w { dst[x + 1] = o[j] }
+        x += 2
+        j += 1
+    }
+}
+
+/// Rows `first..` of the level's output, relative to its top.
+@overflow(wrap)
+pub fn group53(l: Level, low: Plane, st: Vec<Strip>, first: u64, mut out: [i32]) {
+    let w = l.w
+    let room = w / 2 + EDGE * 2 + 16
+    let even = Vec.filled<i32>(room, 0)
+    let odd = Vec.filled<i32>(room, 0)
+    let count = out.len() / w
+    if l.h == 1 {
+        row53(l, low, st, l.y0.to_i64(), mut even, mut odd, mut out)
+        if (l.y0 & 1) == 1 { for x in 0..w { out[x] = out[x] / 2 } }
+        return
+    }
+    // Rows by role: high-pass above and below, and the finished even row above.
+    let rows: Vec<Vec<i32>> = []
+    for _ in 0..4u64 { rows.push(Vec.filled<i32>(w, 0)) }
+    let a = (l.y0 + first).to_i64()
+    let b = a + count.to_i64()
+    let e = a - (a & 1)
+    let up: u64 = 0
+    let down: u64 = 1
+    let above: u64 = 2
+    let here: u64 = 3
+    row53(l, low, st, e - 1, mut even, mut odd, mut rows[up])
+    let started = false
+    while e <= b {
+        row53(l, low, st, e + 1, mut even, mut odd, mut rows[down])
+        row53(l, low, st, e, mut even, mut odd, mut rows[here])
+        let cur = std.mem.take(mut rows[here])
+        let done = std.mem.take(mut rows[above])
+        update53(rows[up], rows[down], mut cur)
+        if e < b && e >= a { let y = (e - a).to_u64(); copy_i(mut out[y * w..(y + 1) * w], cur) }
+        if started && e - 1 >= a { let y = (e - 1 - a).to_u64(); predict53(rows[up], done, cur, mut out[y * w..(y + 1) * w]) }
+        started = true
+        rows[here] = done
+        rows[above] = cur
+        let t = up
+        up = down
+        down = t
+        e += 2
+    }
+}
+
+/// `c -= (a + b + 2) >> 2`.
+@overflow(wrap)
+priv fn update53(a: [i32], b: [i32], mut c: [i32]) {
+    let n = c.len()
+    if a.len() < n || b.len() < n { return }
+    let two = std.simd.i32x8.splat(2)
+    let x: u64 = 0
+    while x + 8 <= n {
+        let s = std.simd.i32x8.load_slice(a, x) + std.simd.i32x8.load_slice(b, x) + two
+        (std.simd.i32x8.load_slice(c, x) - (s >> two)).store_slice(mut c, x)
+        x += 8
+    }
+    while x < n { c[x] = c[x] - ((a[x] + b[x] + 2) >> 2); x += 1 }
+}
+
+/// `out = h + ((a + b) >> 1)`.
+@overflow(wrap)
+priv fn predict53(h: [i32], a: [i32], b: [i32], mut out: [i32]) {
+    let n = out.len()
+    if a.len() < n || b.len() < n || h.len() < n { return }
+    let one = std.simd.i32x8.splat(1)
+    let x: u64 = 0
+    while x + 8 <= n {
+        let s = std.simd.i32x8.load_slice(a, x) + std.simd.i32x8.load_slice(b, x)
+        (std.simd.i32x8.load_slice(h, x) + (s >> one)).store_slice(mut out, x)
+        x += 8
+    }
+    while x < n { out[x] = h[x] + ((a[x] + b[x]) >> 1); x += 1 }
+}
+
+const ALPHA: f32 = 1.586134342
+const BETA: f32 = 0.052980118
+const GAMMA: f32 = -0.882911075
+const DELTA: f32 = -0.443506852
+const LOW: f32 = 1.230174105
+/// 2 / K: the high-pass bands' nominal gain of two rides here instead of in the step size.
+const HIGH: f32 = 1.625732422
+
+/// `c[i] += k * (a[i] + b[i])`.
+@inline(always)
+@overflow(wrap)
+priv fn lift97(a: [f32], b: [f32], mut c: [f32], k: f32) {
+    let n = c.len()
+    if a.len() < n || b.len() < n { return }
+    let kv = std.simd.f32x8.splat(k)
+    let x: u64 = 0
+    while x + 8 <= n {
+        let s = std.simd.f32x8.load_slice(a, x) + std.simd.f32x8.load_slice(b, x)
+        s.fma(kv, std.simd.f32x8.load_slice(c, x)).store_slice(mut c, x)
+        x += 8
+    }
+    while x < n { c[x] = c[x] + (a[x] + b[x]) * k; x += 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scale(mut c: [f32], k: f32) {
+    let kv = std.simd.f32x8.splat(k)
+    let x: u64 = 0
+    while x + 8 <= c.len() { (std.simd.f32x8.load_slice(c, x) * kv).store_slice(mut c, x); x += 8 }
+    while x < c.len() { c[x] = c[x] * k; x += 1 }
+}
+
+/// `row53` for the 9/7 filter. Vertical scaling is folded in through `gain`.
+@overflow(wrap)
+priv fn row97(l: Level, low: Plane, st: Vec<Strip>, v: i64, mut even: [f32], mut odd: [f32], mut dst: [f32]) {
+    let y = if l.h == 1 { l.y0 } else { mirror(v, l.y0.to_i64(), (l.y0 + l.h).to_i64()).to_u64() }
+    let hv = halves(l.x0, l.x0 + l.w)
+    if (y & 1) == 0 {
+        let k = y / 2 - ceil_div(l.y0, 2)
+        copy_f(mut even[EDGE + hv.shift..EDGE + hv.shift + low.w], low.f.view_of()[k * low.w..(k + 1) * low.w])
+        fetch_f(st, l.hl, k, mut odd, EDGE)
+    } else {
+        let k = y / 2 - l.y0 / 2
+        fetch_f(st, l.lh, k, mut even, EDGE + hv.shift)
+        fetch_f(st, l.hh, k, mut odd, EDGE)
+    }
+    let gain = if l.h == 1 { 1.0f32 } else if (y & 1) == 0 { LOW } else { HIGH }
+    if l.w == 1 {
+        dst[0] = (if hv.shift == 0 { even[EDGE] } else { odd[EDGE] }) * gain
+        return
+    }
+    let n = hv.shift + l.w
+    scale(mut even[EDGE..EDGE + n / 2 + 1], LOW * gain)
+    scale(mut odd[EDGE..EDGE + n / 2 + 1], HIGH * gain)
+    mirror_ends<f32>(mut even, mut odd, hv.shift, l.w)
+    // Each step reaches one pair less far out than the one before.
+    let m = n / 2 + 1
+    lift97(odd[EDGE - 2..], odd[EDGE - 1..], mut even[EDGE - 1..EDGE + m + 2], DELTA)
+    lift97(even[EDGE - 1..], even[EDGE..], mut odd[EDGE - 1..EDGE + m + 1], GAMMA)
+    lift97(odd[EDGE - 1..], odd[EDGE..], mut even[EDGE..EDGE + m + 1], BETA)
+    lift97(even[EDGE..], even[EDGE + 1..], mut odd[EDGE..EDGE + m], ALPHA)
+    weave_f(even, odd, hv.shift, l.w, mut dst)
+}
+
+@overflow(wrap)
+priv fn weave_f(even: [f32], odd: [f32], shift: u64, w: u64, mut dst: [f32]) {
+    let x: u64 = 0
+    if shift == 1 { dst[0] = odd[EDGE]; x = 1 }
+    let k = EDGE + shift
+    let e = even[k..]
+    let o = odd[k..]
+    let j: u64 = 0
+    while x + 16 <= w {
+        let a = std.simd.f32x8.load_slice(e, j).to_array()
+        let b = std.simd.f32x8.load_slice(o, j).to_array()
+        std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]]).store_slice(mut dst, x)
+        std.simd.f32x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]).store_slice(mut dst, x + 8)
+        x += 16
+        j += 8
+    }
+    while x < w {
+        dst[x] = e[j]
+        if x + 1 < w { dst[x + 1] = o[j] }
+        x += 2
+        j += 1
+    }
+}
+
+@overflow(wrap)
+pub fn group97(l: Level, low: Plane, st: Vec<Strip>, first: u64, mut out: [f32]) {
+    let w = l.w
+    let room = w / 2 + EDGE * 2 + 16
+    let even = Vec.filled<f32>(room, 0.0)
+    let odd = Vec.filled<f32>(room, 0.0)
+    let count = out.len() / w
+    if l.h == 1 {
+        row97(l, low, st, l.y0.to_i64(), mut even, mut odd, mut out)
+        return
+    }
+    // A window of rows, four more than wanted on each side; row `i` of it is position `top + i`.
+    let top = (l.y0 + first).to_i64() - 4
+    let win: Vec<Vec<f32>> = []
+    for i in 0..count + 8 {
+        let r = Vec.filled<f32>(w, 0.0)
+        row97(l, low, st, top + i.to_i64(), mut even, mut odd, mut r)
+        win.push(r)
+    }
+    let par = (top & 1).to_u64()
+    // The four steps run as one sweep, each two rows behind the one before.
+    for i in 1..count + 11 {
+        step97(mut win, i, par, DELTA, 1, count + 7, 0)
+        if i >= 2 { step97(mut win, i - 1, par, GAMMA, 2, count + 6, 1) }
+        if i >= 3 { step97(mut win, i - 2, par, BETA, 3, count + 5, 0) }
+        if i >= 4 { step97(mut win, i - 3, par, ALPHA, 4, count + 4, 1) }
+    }
+    for y in 0..count { copy_f(mut out[y * w..(y + 1) * w], win[y + 4]) }
+}
+
+/// Lifts row `i` of the window from its neighbours if it is in `lo..hi` and of the right parity.
+@inline
+priv fn step97(mut win: Vec<Vec<f32>>, i: u64, par: u64, k: f32, lo: u64, hi: u64, odd: u64) {
+    if i < lo || i >= hi || ((i + par) & 1) != odd { return }
+    let c = std.mem.take(mut win[i])
+    lift97(win[i - 1], win[i + 1], mut c, k)
+    win[i] = c
+}

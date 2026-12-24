@@ -1,0 +1,143 @@
+/// The JP2 file format (T.800 annex I): colour, palette and channel boxes around the codestream.
+namespace jpx
+
+@derive(Copy)
+pub struct Channel { pub index: u64, pub kind: u64, pub assoc: u64 }
+
+@derive(Copy)
+pub struct Mapping { pub comp: u64, pub palette: bool, pub column: u64 }
+
+/// `from..to` is the codestream. The rest is empty for a raw codestream.
+pub struct File {
+    pub from: u64,
+    pub to: u64,
+    pub space: Space,
+    pub ycc: bool,
+    /// Palette entries row by row, already scaled to 8 bits.
+    pub palette: Vec<u8>,
+    pub columns: u64,
+    pub maps: Vec<Mapping>,
+    pub channels: Vec<Channel>,
+}
+
+@inline
+pub fn be(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    v
+}
+
+@derive(Copy)
+priv struct BoxAt { kind: u64, from: u64, to: u64 }
+
+/// The box at `at`, cut to `end`. A bad length runs to `end`.
+priv fn box_at(d: [u8], at: u64, end: u64) -> Option<BoxAt> {
+    if at + 8 > end { return .None }
+    let len = be(d, at, 4)
+    let kind = be(d, at + 4, 4)
+    let from = at + 8
+    if len == 1 { len = be(d, at + 8, 8); from = at + 16 }
+    if from > end { return .None }
+    let to = if len < from - at || len > end - at { end } else { at + len }
+    .Some(BoxAt { kind, from, to })
+}
+
+const JP2H: u64 = 0x6a703268
+const JP2C: u64 = 0x6a703263
+const COLR: u64 = 0x636f6c72
+const PCLR: u64 = 0x70636c72
+const CMAP: u64 = 0x636d6170
+const CDEF: u64 = 0x63646566
+const SOC_SIZ: [u8; 4] = b"\xff\x4f\xff\x51"
+
+pub fn read_boxes(d: [u8]) -> File fails { Error } {
+    let f = File { from: 0, to: d.len(), space: .Unknown, ycc: false, palette: [], columns: 0, maps: [], channels: [] }
+    if d.starts_with(SOC_SIZ) { return f }
+    let at: u64 = 0
+    let found = false
+    while box_at(d, at, d.len()) is .Some(b) {
+        if b.kind == JP2H { read_header_boxes(d, b, mut f) }
+        if b.kind == JP2C && !found { f.from = b.from; f.to = b.to; found = true }
+        at = b.to
+    }
+    if found && f.to > f.from && d[f.from..f.to].starts_with(SOC_SIZ[0..2]) { return f }
+    // Boxes that lead nowhere: look for the codestream itself.
+    let p = d.find(0, d.len(), SOC_SIZ)
+    if p >= d.len() { fail .Malformed }
+    f.from = p
+    f.to = d.len()
+    f
+}
+
+priv fn read_header_boxes(d: [u8], outer: BoxAt, mut f: File) {
+    let at = outer.from
+    let coloured = false
+    while box_at(d, at, outer.to) is .Some(b) {
+        let s = d[b.from..b.to]
+        if b.kind == COLR && !coloured && s.len() >= 3 {
+            // Only the first colour specification counts.
+            coloured = true
+            if s[0] == 1 && s.len() >= 7 { read_space(be(s, 3, 4), mut f) }
+            else if s.len() >= 23 { f.space = icc_space(be(s, 19, 4)) }
+        } else if b.kind == PCLR { read_palette(s, mut f) }
+        else if b.kind == CMAP {
+            f.maps.clear()
+            for i in 0..s.len() / 4 { f.maps.push(Mapping { comp: be(s, i * 4, 2), palette: s[i * 4 + 2] == 1, column: s[i * 4 + 3].to_u64() }) }
+        } else if b.kind == CDEF {
+            f.channels.clear()
+            let n = std.num.min(be(s, 0, 2), (s.len() - std.num.min(s.len(), 2)) / 6)
+            for i in 0..n { f.channels.push(Channel { index: be(s, 2 + i * 6, 2), kind: be(s, 4 + i * 6, 2), assoc: be(s, 6 + i * 6, 2) }) }
+        }
+        at = b.to
+    }
+}
+
+/// EnumCS values of T.800 table I.10 and T.801 table M.25.
+priv fn read_space(cs: u64, mut f: File) {
+    f.space = if cs == 16 || cs == 20 || cs == 21 { .Rgb }
+        else if cs == 17 || cs == 0 || cs == 15 { .Gray }
+        else if cs == 12 { .Cmyk }
+        else if cs == 14 { .Lab }
+        else if cs == 18 { f.ycc = true; .Rgb }
+        else { .Unknown }
+}
+
+/// The data colour space an ICC profile's header names.
+priv fn icc_space(sig: u64) -> Space {
+    if sig == 0x52474220 { .Rgb } else if sig == 0x47524159 { .Gray } else if sig == 0x434d594b { .Cmyk } else if sig == 0x4c616220 { .Lab } else { .Unknown }
+}
+
+priv fn read_palette(s: [u8], mut f: File) {
+    if s.len() < 3 { return }
+    let rows = be(s, 0, 2)
+    let columns = s[2].to_u64()
+    if rows == 0 || rows > 1024 || columns == 0 || s.len() < 3 + columns { return }
+    f.palette.clear()
+    f.columns = columns
+    let at = 3 + columns
+    // Some writers declare fewer bits than their one-byte entries use.
+    let narrow = true
+    for c in 0..columns { if s[3 + c] >= 8 { narrow = false } }
+    let lies = false
+    if narrow { for i in at..std.num.min(s.len(), at + rows * columns) { if s[i].to_u64() >> (s[3 + (i - at) % columns].to_u64() + 1) != 0 { lies = true } } }
+    for _ in 0..rows {
+        for c in 0..columns {
+            let depth = s[3 + c]
+            let bits = if lies { 8 } else { (depth & 127).to_u64() + 1 }
+            let bytes = (bits + 7) / 8
+            let v = be(s, at, bytes)
+            if bits > 38 { v = 0 } else if (depth & 128) != 0 { v = (v + (1u64 << (bits - 1))) & ((1u64 << bits) - 1) }
+            f.palette.push(to_byte(v, bits))
+            at += bytes
+        }
+    }
+}
+
+/// A sample of `bits` bits as a byte.
+@inline
+pub fn to_byte(v: u64, bits: u64) -> u8 {
+    if bits == 8 { return std.num.min(v, 255).to_u8() }
+    if bits > 8 { return std.num.min(v >> std.num.min(bits - 8, 63), 255).to_u8() }
+    let max = (1u64 << bits) - 1
+    ((std.num.min(v, max) * 255 + max / 2) / max).to_u8()
+}

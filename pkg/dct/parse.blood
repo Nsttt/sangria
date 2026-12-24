@@ -1,0 +1,211 @@
+/// Markers: everything outside the entropy-coded data.
+namespace dct
+
+const SOF0: u8 = 0xc0
+const DHT: u8 = 0xc4
+const SOI: u8 = 0xd8
+const EOI: u8 = 0xd9
+const SOS: u8 = 0xda
+const DQT: u8 = 0xdb
+const DNL: u8 = 0xdc
+const DRI: u8 = 0xdd
+const APP14: u8 = 0xee
+
+@inline
+pub fn be16(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+
+/// The next marker at or after `at`, as its code and the position after it. Junk is skipped.
+pub fn next_marker(d: [u8], at: u64) -> Option<(u8, u64)> {
+    let p = at
+    while p < d.len() {
+        p = d.find_byte(p, d.len(), 0xff)
+        while p < d.len() && d[p] == 0xff { p += 1 }
+        if p >= d.len() { return .None }
+        if d[p] != 0 { return .Some((d[p], p + 1)) }
+        p += 1
+    }
+    .None
+}
+
+priv fn new_decoder() -> Decoder {
+    Decoder {
+        w: 0, h: 0, precision: 8, progressive: false, adobe: false, adobe_transform: 0, restart: 0, comps: [],
+        hmax: 1, vmax: 1, mcus_x: 0, mcus_y: 0, strip: 0, quants: [[1; 64]; 4], quant_set: [false; 4],
+        dc: [Huffman.empty(), Huffman.empty(), Huffman.empty(), Huffman.empty()],
+        ac: [Huffman.empty(), Huffman.empty(), Huffman.empty(), Huffman.empty()],
+        dc_planes: [], band_rows: 1, at: 0,
+    }
+}
+
+/// Reads up to and including the frame header.
+pub fn parse_header(d: [u8]) -> Decoder fails { Error } {
+    let dec = new_decoder()
+    // Junk before SOI is skipped; a file without SOI starts at its first marker.
+    let at: u64 = 0
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        i = d.find_byte(i, d.len(), 0xff)
+        if i + 1 < d.len() && d[i + 1] == SOI { at = i + 2; break }
+        i += 1
+    }
+    while next_marker(d, at) is .Some(m) {
+        let (code, body) = m
+        at = body
+        if code >= SOF0 && code <= 0xcf && code != DHT && code != 0xc8 && code != 0xcc {
+            parse_frame(d, body, code, mut dec)?
+            dec.at = body + segment_len(d, body)
+            return dec
+        }
+        if code == SOS { fail .Malformed }
+        at = parse_misc(d, body, code, mut dec)
+    }
+    fail .Malformed
+}
+
+/// A segment's length field, cut to what the file holds.
+pub fn segment_len(d: [u8], body: u64) -> u64 {
+    let n = be16(d, body)
+    if n < 2 { return 0 }
+    std.num.min(n, d.len() - std.num.min(body, d.len()))
+}
+
+/// Tables and application data. Returns where the next marker search starts.
+pub fn parse_misc(d: [u8], body: u64, code: u8, mut dec: Decoder) -> u64 {
+    if code == SOI || code == EOI || code == 1 || (code >= 0xd0 && code <= 0xd7) { return body }
+    let n = segment_len(d, body)
+    if n < 2 { return body }
+    let seg = d[body + 2..body + n]
+    if code == DQT { parse_dqt(seg, mut dec) }
+    else if code == DHT { parse_dht(seg, mut dec) }
+    else if code == DRI { if seg.len() >= 2 { dec.restart = be16(seg, 0) } }
+    else if code == APP14 {
+        if seg.len() >= 12 && seg.starts_with(b"Adobe") {
+            dec.adobe = true
+            dec.adobe_transform = seg[11].to_u64()
+        }
+    }
+    body + n
+}
+
+priv fn parse_dqt(seg: [u8], mut dec: Decoder) {
+    let p: u64 = 0
+    while p < seg.len() {
+        let pq = (seg[p] >> 4).to_u64()
+        let tq = (seg[p] & 3).to_u64()
+        p += 1
+        let size: u64 = if pq == 0 { 1 } else { 2 }
+        let have = std.num.min((seg.len() - p) / size, 64)
+        if have == 0 { return }
+        let table: [i16; 64] = [1; 64]
+        for i in 0..have {
+            let q = if size == 1 { seg[p + i].to_u64() } else { be16(seg, p + i * 2) }
+            table[NATURAL[i].to_u64()] = q.to_i16()
+        }
+        dec.quants[tq] = table
+        dec.quant_set[tq] = true
+        p += 64 * size
+    }
+}
+
+priv fn parse_dht(seg: [u8], mut dec: Decoder) {
+    let p: u64 = 0
+    while p + 17 <= seg.len() {
+        let class = seg[p] >> 4
+        let id = (seg[p] & 3).to_u64()
+        let total: u64 = 0
+        let counts: [u8; 17] = [0; 17]
+        for i in 1..17 { counts[i] = seg[p + i]; total += seg[p + i].to_u64() }
+        p += 17
+        if total > 256 { return }
+        let symbols: [u8; 256] = [0; 256]
+        let have = std.num.min(total, seg.len() - p)
+        for i in 0..have { symbols[i] = seg[p + i] }
+        p += have
+        if class == 0 { dec.dc[id].set(counts, symbols, false) } else { dec.ac[id].set(counts, symbols, true) }
+    }
+}
+
+priv fn parse_frame(d: [u8], body: u64, code: u8, mut dec: Decoder) fails { Error } {
+    if code > 0xc2 { fail .Unsupported }
+    let n = segment_len(d, body)
+    if n < 8 { fail .Malformed }
+    let seg = d[body + 2..body + n]
+    dec.progressive = code == 0xc2
+    dec.precision = seg[0].to_u64()
+    if dec.precision != 8 && dec.precision != 12 { fail .Unsupported }
+    dec.h = be16(seg, 1)
+    dec.w = be16(seg, 3)
+    let count = seg[5].to_u64()
+    if dec.w == 0 || count == 0 { fail .Malformed }
+    if count > 4 { fail .Unsupported }
+    if seg.len() < 6 + count * 3 { fail .Malformed }
+    for i in 0..count {
+        let h = (seg[7 + i * 3] >> 4).to_u64()
+        let v = (seg[7 + i * 3] & 15).to_u64()
+        if h == 0 || v == 0 || h > 4 || v > 4 { fail .Malformed }
+        dec.comps.push(Comp { id: seg[6 + i * 3], h, v, tq: (seg[8 + i * 3] & 3).to_u64() })
+    }
+    // A lone component is never interleaved, so its sampling factors mean nothing.
+    if count == 1 { dec.comps[0].h = 1; dec.comps[0].v = 1 }
+    for i in 0..count {
+        dec.hmax = std.num.max(dec.hmax, dec.comps[i].h)
+        dec.vmax = std.num.max(dec.vmax, dec.comps[i].v)
+    }
+}
+
+/// Block and plane geometry for blocks that come out `size` samples wide.
+pub fn layout(mut dec: Decoder, size: u64) fails { Error } {
+    dec.mcus_x = div_up(dec.w, 8 * dec.hmax)
+    dec.mcus_y = div_up(dec.h, 8 * dec.vmax)
+    let offset: u64 = 0
+    for c in mut dec.comps {
+        // Subsampled components need less shrinking, or none, to reach the output size.
+        let s = size
+        while s < 8 && dec.hmax * size % (c.h * s * 2) == 0 && dec.vmax * size % (c.v * s * 2) == 0 { s *= 2 }
+        c.size = s
+        c.real_x = div_up(dec.w * c.h, 8 * dec.hmax)
+        c.real_y = div_up(dec.h * c.v, 8 * dec.vmax)
+        c.alloc_x = dec.mcus_x * c.h
+        c.alloc_y = dec.mcus_y * c.v
+        c.stride = c.alloc_x * s
+        c.offset = offset
+        c.down_w = div_up(dec.w * c.h * s, 8 * dec.hmax)
+        c.down_h = div_up(dec.h * c.v * s, 8 * dec.vmax)
+        offset += c.stride * c.v * s
+    }
+    dec.strip = offset
+    if dec.strip == 0 { fail .Malformed }
+}
+
+/// Reads a scan header at `body`. Components the frame doesn't name fall back to their order.
+pub fn parse_scan(d: [u8], body: u64, dec: Decoder) -> Option<Scan> {
+    let n = segment_len(d, body)
+    if n < 3 { return .None }
+    let seg = d[body + 2..body + n]
+    let count = seg[0].to_u64()
+    if count == 0 || count > dec.comps.len() || seg.len() < 1 + count * 2 { return .None }
+    let scan = Scan { comps: [], ss: 0, se: 63, ah: 0, al: 0 }
+    let used: [bool; 4] = [false; 4]
+    for i in 0..count {
+        let id = seg[1 + i * 2]
+        let at = i
+        for c in 0..dec.comps.len() { if dec.comps[c].id == id && !used[c] { at = c; break } }
+        if used[at] { return .None }
+        used[at] = true
+        scan.comps.push(ScanComp { comp: at, dc: ((seg[2 + i * 2] >> 4) & 3).to_u64(), ac: (seg[2 + i * 2] & 3).to_u64() })
+    }
+    if dec.progressive {
+        if seg.len() < 4 + count * 2 { return .None }
+        scan.ss = seg[1 + count * 2].to_u64()
+        scan.se = seg[2 + count * 2].to_u64()
+        scan.ah = (seg[3 + count * 2] >> 4).to_u64()
+        scan.al = (seg[3 + count * 2] & 15).to_u64()
+        if scan.ss > scan.se || scan.se > 63 || scan.al > 13 { return .None }
+        if scan.ss == 0 && scan.se != 0 { return .None }
+        if scan.ss > 0 && count != 1 { return .None }
+    }
+    .Some(scan)
+}

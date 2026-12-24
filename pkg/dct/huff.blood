@@ -1,0 +1,227 @@
+/// Huffman tables and the bit reader.
+namespace dct
+
+/// Lookup entries, indexed by the next `LOOK` bits:
+///   bits 0..6   how many bits the entry consumes
+///   bit 6       unfinished: bits 8..16 hold the symbol and only its code is counted, or nothing is
+///               counted because the code is longer than `LOOK`
+///   bit 7       AC only: no value follows (end of block, or a run of 16 zeros)
+///   bits 8..12  zero run
+///   bits 16..32 the signed value
+const LOOK: u64 = 11
+const SLOTS: u64 = 2048
+pub const NO_VALUE: u32 = 0x80
+pub const SPLIT: u32 = 0x40
+
+pub struct Huffman {
+    present: bool,
+    look: [u32; 2048],
+    /// Largest left-aligned 16-bit code of each length, plus one; 0 when a length has no code.
+    limit: [u32; 18],
+    /// Symbol index of a length's first code, minus that code.
+    delta: [i32; 18],
+    symbols: [u8; 256],
+}
+
+pub fn Huffman.empty() -> Huffman {
+    Huffman { present: false, look: [SPLIT; 2048], limit: [0; 18], delta: [0; 18], symbols: [0; 256] }
+}
+
+/// The value of `size` raw bits (T.81 F.12).
+@inline(always)
+@overflow(wrap)
+pub fn extend(raw: u64, size: u64) -> i32 {
+    let v = raw.to_i32()
+    let s = size.to_i32()
+    if v < ((1i32 << s) >> 1) { v - (1i32 << s) + 1 } else { v }
+}
+
+/// Builds the table. Counts that ask for more codes than fit keep the ones that do.
+@overflow(wrap)
+pub fn Huffman.set(mut t: Huffman, counts: [u8; 17], symbols: [u8; 256], ac: bool) {
+    t.present = true
+    t.symbols = symbols
+    for i in 0..SLOTS { t.look[i] = SPLIT }
+    let code: u64 = 0
+    let index: u64 = 0
+    for len in 1..17u64 {
+        t.delta[len] = index.to_i32() - code.to_i32()
+        t.limit[len] = 0
+        for _ in 0..counts[len] {
+            if code >> len != 0 || index > 255 { break }
+            if len <= LOOK { t.fill(code, len, symbols[index], ac) }
+            index += 1
+            code += 1
+            t.limit[len] = (code << (16 - len)).to_u32()
+        }
+        code <<= 1
+    }
+}
+
+@overflow(wrap)
+priv fn Huffman.fill(mut t: Huffman, code: u64, len: u64, symbol: u8, ac: bool) {
+    let free = LOOK - len
+    let first = code << free
+    let size = if ac { (symbol & 15).to_u64() } else { std.num.min(symbol.to_u64(), 16) }
+    let run = if ac { (symbol >> 4).to_u32() << 8 } else { 0 }
+    for i in 0..1u64 << free {
+        let entry = if size == 0 {
+            if ac { len.to_u32() | NO_VALUE | run } else { len.to_u32() }
+        } else if size <= free {
+            let raw = (i >> (free - size)) & ((1u64 << size) - 1)
+            (len + size).to_u32() | run | (extend(raw, size).to_u32() << 16)
+        } else {
+            len.to_u32() | SPLIT | (symbol.to_u32() << 8)
+        }
+        t.look[(first + i) & (SLOTS - 1)] = entry
+    }
+}
+
+/// The next unread bits, left-aligned: at least `count` of `bits` are real. `at` is the next byte
+/// to load. Past the end the stream reads as zeros and `at` keeps counting.
+@derive(Copy)
+pub struct Bits { pub bits: u64, pub count: u64, pub at: u64 }
+
+@inline
+@overflow(wrap)
+pub fn Bits.at_bit(d: [u8], pos: u64) -> Bits {
+    let b = Bits { bits: 0, count: 0, at: pos >> 3 }
+    b = refill(d, b)
+    b.bits <<= pos & 7
+    b.count -= pos & 7
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bits.pos(b: Bits) -> u64 { b.at * 8 - b.count }
+
+@cold
+@overflow(wrap)
+priv fn tail_word(d: [u8], at: u64) -> u64 {
+    let word: u64 = 0
+    for i in 0..8u64 {
+        word <<= 8
+        if at < d.len() && i < d.len() - at { word |= d[at + i].to_u64() }
+    }
+    word
+}
+
+/// Tops `b` up to at least 56 bits.
+@inline(always)
+@overflow(wrap)
+pub fn refill(d: [u8], b: Bits) -> Bits {
+    let n = d.len()
+    let word = if n >= 8 && b.at <= n - 8 { std.bytes.load_u64_le(d, b.at).swap_bytes() } else { tail_word(d, b.at) }
+    Bits { bits: b.bits | (word >> b.count), count: b.count | 56, at: b.at + ((63 - b.count) >> 3) }
+}
+
+/// The symbol behind an entry marked `SPLIT`, as `symbol | length << 8`. No code at all is 17 bits
+/// of symbol 0, as libjpeg has it.
+@inline(never)
+@overflow(wrap)
+pub fn symbol_of(t: view Huffman, e: u32, bits: u64) -> u64 {
+    let n = (e & 63).to_u64()
+    if n != 0 { return ((e >> 8) & 255).to_u64() | (n << 8) }
+    let top = (bits >> 48).to_u32()
+    for len in 1..17u64 {
+        if top < t.limit[len] {
+            let code = (bits >> (64 - len)).to_i32()
+            return t.symbols[(code + t.delta[len]).to_u64() & 255].to_u64() | (len << 8)
+        }
+    }
+    17 << 8
+}
+
+/// Decodes one DC difference. `b` must hold 40 bits.
+@inline(always)
+@overflow(wrap)
+pub fn dc_diff(t: view Huffman, b: Bits) -> (i32, Bits) {
+    let e = t.look[b.bits >> 53]
+    if (e & SPLIT) == 0 {
+        let n = (e & 63).to_u64()
+        return (e.to_i32() >> 16, b.skip(n))
+    }
+    let s = symbol_of(t, e, b.bits)
+    let r = b.skip(s >> 8)
+    let size = std.num.min(s & 255, 16)
+    if size == 0 { return (0, r) }
+    (extend(r.bits >> (64 - size), size), r.skip(size))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bits.skip(b: Bits, n: u64) -> Bits { Bits { bits: b.bits << n, count: b.count - n, at: b.at } }
+
+/// Installs the example tables of T.81 K.3 in slots a scan uses without defining them, as
+/// abbreviated streams (Motion JPEG, some PDF producers) expect.
+pub fn default_tables(mut dec: Decoder, scan: Scan) {
+    for sc in scan.comps {
+        if !dec.dc[sc.dc].present {
+            let (counts, symbols) = if sc.dc == 0 { std_table(DC_LUMA_COUNTS, DC_SYMBOLS) } else { std_table(DC_CHROMA_COUNTS, DC_SYMBOLS) }
+            dec.dc[sc.dc].set(counts, symbols, false)
+        }
+        if !dec.ac[sc.ac].present {
+            let (counts, symbols) = if sc.ac == 0 { std_table(AC_LUMA_COUNTS, AC_LUMA) } else { std_table(AC_CHROMA_COUNTS, AC_CHROMA) }
+            dec.ac[sc.ac].set(counts, symbols, true)
+        }
+    }
+}
+
+priv fn std_table(counts: [u8; 17], from: [u8]) -> ([u8; 17], [u8; 256]) {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..std.num.min(from.len(), 256) { out[i] = from[i] }
+    (counts, out)
+}
+
+const DC_LUMA_COUNTS: [u8; 17] = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+const DC_CHROMA_COUNTS: [u8; 17] = [0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+const AC_LUMA_COUNTS: [u8; 17] = [0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]
+const AC_CHROMA_COUNTS: [u8; 17] = [0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+const DC_SYMBOLS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+const AC_LUMA: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+const AC_CHROMA: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]

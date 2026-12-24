@@ -1,7 +1,58 @@
 /// JPXDecode (JPEG 2000 Part 1) for JP2 files and raw codestreams.
+///
+/// `boxes.blood` reads the file format, `stream.blood` the codestream's markers, `tile.blood` lays
+/// out resolutions, precincts and code-blocks, `packets.blood` finds each block's bytes, `mq.blood`
+/// and `block.blood` decode them, `wavelet.blood` rebuilds the samples and `output.blood` turns
+/// them into bytes.
 namespace jpx
+
 @derive(Copy, Eq) pub enum Error { Malformed, Unsupported, TooBig }
 @derive(Copy, Eq) pub enum Space { Unknown, Gray, Rgb, Cmyk, Sycc, Lab }
+
 /// 8-bit interleaved samples, palette and channel definitions applied; `alpha` means the last component is opacity.
-pub struct Image { pub w: u64, pub h: u64, pub comps: u64, pub space: Space, pub alpha: bool, pub data: Vec<u8> }
-pub fn decode(data: [u8], max_pixels: u64) -> Image fails { Error } { fail .Malformed }
+/// sYCC data comes out converted, as `Rgb`.
+pub struct Image {
+    pub w: u64, pub h: u64, pub comps: u64, pub space: Space, pub alpha: bool, pub data: Vec<u8>,
+    /// Bits per sample before scaling to 8 (the first component's).
+    pub bits: u64 = 8,
+    /// The opacity was premultiplied into the colours (channel type 2).
+    pub premultiplied: bool = false,
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Most pixels the result may have.
+    pub max_pixels: u64 = 268_435_456,
+    /// How many resolution levels to leave out: each halves the size (rounding up). Blocks of the
+    /// levels left out are never decoded. More than the file has means all it has.
+    pub reduce: u64 = 0,
+    /// Leave palette indexes alone, for an image whose PDF colour space is /Indexed.
+    pub indexed: bool = false,
+}
+
+const MAX_COMPONENTS: u64 = 64
+
+/// What the headers say. `w` and `h` are at full size and `levels` is how far `reduce` can go.
+@derive(Copy) pub struct Info { pub w: u64, pub h: u64, pub comps: u64, pub bits: u64, pub levels: u64 }
+
+/// Decodes on the calling thread alone. `decode_with` spreads the work.
+pub fn decode(data: [u8], max_pixels: u64) -> Image fails { Error } {
+    provide { std.tasks.Tasks.Deterministic } { decode_with(data, Options { max_pixels })? }
+}
+
+pub fn decode_with(data: [u8], options: Options) -> Image needs { std.tasks.Tasks } fails { Error } {
+    let file = read_boxes(data)?
+    let st = read_stream(data[file.from..file.to], options.reduce)?
+    // Many components only make sense for small images, and what is left out still has to be laid out.
+    if st.comps.len() > MAX_COMPONENTS { fail .Unsupported }
+    let pixels = st.out_w() * st.out_h()
+    if pixels > options.max_pixels || (st.x1 - st.x0) * (st.y1 - st.y0) > 1 << 40 { fail .TooBig }
+    if pixels * st.comps.len() > std.num.max(options.max_pixels, 1 << 20) * 8 { fail .TooBig }
+    render(file, st, options)?
+}
+
+pub fn probe(data: [u8]) -> Info fails { Error } {
+    let file = read_boxes(data)?
+    let st = read_header(data[file.from..file.to])?
+    Info { w: st.out_w(), h: st.out_h(), comps: st.comps.len(), bits: st.comps[0].bits, levels: st.levels() }
+}

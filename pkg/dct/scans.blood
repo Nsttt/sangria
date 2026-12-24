@@ -1,0 +1,94 @@
+/// The part of the file after the frame header: tables, scans, end of image.
+namespace dct
+
+/// Decodes every scan. The result holds one strip per MCU row (see `layout`).
+pub fn decode_scans(d: [u8], mut dec: Decoder) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let planes = Vec.filled<u8>(dec.strip * dec.mcus_y, 0)
+    let jobs = Jobs.new()
+    let seen: [bool; 4] = [false; 4]
+    let at = dec.at
+    let scans: u64 = 0
+    while next_marker(d, at) is .Some(m) {
+        let (code, body) = m
+        if code == EOI && scans > 0 { break }
+        if code != SOS { at = parse_misc(d, body, code, mut dec); continue }
+        at = body + segment_len(d, body)
+        let .Some(scan) = parse_scan(d, body, dec) else { continue }
+        // Each scan costs a pass over the image, so a file of nothing but scans has to stop.
+        scans += 1
+        if scans > MAX_SCANS { break }
+        default_tables(mut dec, scan)
+        for sc in scan.comps {
+            seen[sc.comp] = true
+            if !dec.comps[sc.comp].latched {
+                dec.comps[sc.comp].latched = true
+                dec.comps[sc.comp].quant = dec.quants[dec.comps[sc.comp].tq]
+            }
+        }
+        if dec.progressive {
+            jobs.add(dec, scan, at)
+            // The data is cleaned later; here only its end matters.
+            at = skip_entropy(d, at)
+        } else {
+            let ecs = read_entropy(d, at)
+            at = ecs.end
+            sequential_scan(ecs, dec, scan, mut planes)
+        }
+    }
+    if scans == 0 { fail .Malformed }
+    if dec.progressive {
+        jobs.run(d, mut dec)
+        place_progressive(dec, mut planes)
+    } else {
+        for i in 0..dec.comps.len() { if !seen[i] { blank_plane(dec, i, mut planes) } }
+    }
+    planes
+}
+
+const MAX_SCANS: u64 = 256
+
+/// The position of the marker that ends the scan data at `at`.
+priv fn skip_entropy(d: [u8], at: u64) -> u64 {
+    let p = at
+    while p < d.len() {
+        p = d.find_byte(p, d.len(), 0xff)
+        if p + 1 >= d.len() { return d.len() }
+        let code = d[p + 1]
+        if code == 0 || (code >= 0xd0 && code <= 0xd7) { p += 2 } else if code == 0xff { p += 1 } else { return p }
+    }
+    d.len()
+}
+
+/// A component no scan carried is mid grey.
+priv fn blank_plane(dec: Decoder, i: u64, mut planes: Vec<u8>) {
+    let c = dec.comps[i]
+    for r in 0..dec.mcus_y {
+        let at = r * dec.strip + c.offset
+        let rows = planes.items.slice_mut(at, at + c.stride * c.v * c.size)
+        rows.fill(128)
+    }
+}
+
+/// A height of 0 leaves it to a DNL marker; without one, count the MCUs that are there.
+pub fn find_height(d: [u8], mut dec: Decoder) fails { Error } {
+    let at = dec.at
+    let probe = dec.clone()
+    while next_marker(d, at) is .Some(m) {
+        let (code, body) = m
+        if code == DNL { dec.h = be16(d, body + 2); if dec.h > 0 { return } }
+        at = body
+    }
+    if dec.progressive { fail .Malformed }
+    at = dec.at
+    while next_marker(d, at) is .Some(m) {
+        let (code, body) = m
+        if code != SOS { at = parse_misc(d, body, code, mut probe); continue }
+        let .Some(scan) = parse_scan(d, body, dec) else { fail .Malformed }
+        default_tables(mut probe, scan)
+        let ecs = read_entropy(d, body + segment_len(d, body))
+        let rows = count_rows(ecs, probe, scan)
+        dec.h = std.num.min(rows, 65535)
+        return
+    }
+    fail .Malformed
+}

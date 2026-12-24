@@ -101,7 +101,8 @@ fn image_int(mut d: cos.Doc, o: cos.Obj, long: str, short: str, other: i64) -> i
     (d.num(v) ?? other.to_f64()).to_i64()
 }
 
-fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask: bool) -> Option<Samples> needs { std.tasks.Tasks } {
+/// `spare` is how many samples per axis would be averaged into one texel anyway: codecs that can leave detail out do.
+fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask: bool, spare: u64) -> Option<Samples> needs { std.tasks.Tasks } {
     let w = std.num.max(0, image_int(mut d, o, "Width", "W", 0)).to_u64()
     let h = std.num.max(0, image_int(mut d, o, "Height", "H", 0)).to_u64()
     let bpc = std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", if mask { 1i64 } else { 8i64 }), 1, 16).to_u64()
@@ -114,21 +115,27 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
     match src.codec {
         .None => { out.data = std.mem.take(mut src.data) },
         .Dct { transform } => {
-            let r = try dct.decode(src.data, transform, MAX_PIXELS)
+            let key = d.get(o, "Mask")
+            // Color keys compare exact samples.
+            let part: u64 = if key is .Arr(_) || spare < 2 { 1 } else if spare < 4 { 2 } else if spare < 8 { 4 } else { 8 }
+            let r = try dct.decode_scaled(src.data, transform, MAX_PIXELS, part)
             let .Ok(im) = move r else { return .None }
             out.w = im.w; out.h = im.h; out.comps = im.comps; out.bpc = 8
             // Adobe writes CMYK upside down; /Decode [1 0 ...] normally says so too, and then both cancel out.
             out.data = std.mem.take(mut im.data)
         },
         .Jpx => {
-            let r = try jpx.decode(src.data, MAX_PIXELS)
+            let halves: u64 = if spare < 2 { 0 } else if spare < 4 { 1 } else if spare < 8 { 2 } else if spare < 16 { 3 } else { 4 }
+            let r = try jpx.decode_with(src.data, jpx.Options { max_pixels: MAX_PIXELS, reduce: halves, indexed: out.space is .Some(.Indexed { .. }) })
             let .Ok(im) = move r else { return .None }
             out.w = im.w; out.h = im.h; out.bpc = 8; out.comps = im.comps
             if im.alpha && im.comps > 1 {
                 let n = im.w * im.h
                 let c = im.comps
                 let v = Vec.with_capacity_u8(n * (c - 1))
-                for i in 0..n { for k in 0..c - 1 { v.push(im.data[i * c + k]) }; out.alpha.push(im.data[i * c + c - 1]) }
+                // Opacity inside the file only counts when the image dictionary says so.
+                let uses = int_of(mut d, o, "SMaskInData", 0) != 0
+                for i in 0..n { for k in 0..c - 1 { v.push(im.data[i * c + k]) }; if uses { out.alpha.push(im.data[i * c + c - 1]) } }
                 out.data = move v
                 out.comps = c - 1
             } else { out.data = std.mem.take(mut im.data) }
@@ -290,7 +297,8 @@ struct Raster { w: u64, h: u64, px: Vec<f32>, smooth: bool, ratio: f64 }
 fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, dw: f64, dh: f64, ink: [f32; 3]) -> Option<Raster> needs { std.tasks.Tasks } {
     let sv = image_key(mut d, o, "ImageMask", "IM")
     let stencil = sv is .Bool(true)
-    let .Some(s) = samples(mut d, res, o, move src, stencil) else { return .None }
+    let spare = std.num.min(block(image_int(mut d, o, "Width", "W", 0).to_u64(), dw), block(image_int(mut d, o, "Height", "H", 0).to_u64(), dh))
+    let .Some(s) = samples(mut d, res, o, move src, stencil, spare) else { return .None }
     let w = s.w
     let h = s.h
     let px: Vec<f32> = []
@@ -315,7 +323,8 @@ fn load_raster(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, 
             let im = d.get(mask, "ImageMask")
             let hard = !(sm is .Stream(_)) && im is .Bool(true)
             let ms = read(mut d, mask, MAX_STREAM)
-            if samples(mut d, res, mask, move ms, hard) is .Some(q) {
+            let part = std.num.min(block(int_of(mut d, mask, "Width", 0).to_u64(), dw), block(int_of(mut d, mask, "Height", 0).to_u64(), dh))
+            if samples(mut d, res, mask, move ms, hard, part) is .Some(q) {
                 let mw = q.w
                 let mh = q.h
                 // An explicit mask's painted samples are the ones that show; its plane already says so.

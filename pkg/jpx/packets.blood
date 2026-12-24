@@ -1,0 +1,244 @@
+/// Packets (T.800 B.9 to B.12): which code-blocks each one feeds, and with which bytes.
+namespace jpx
+
+/// Bits of a packet header, with a zero bit stuffed after every 0xff byte.
+@derive(Copy)
+priv struct HeaderBits { at: u64, value: u64, count: u64, stuffed: bool, spent: bool }
+
+@overflow(wrap)
+priv fn HeaderBits.bit(mut h: HeaderBits, d: [u8]) -> u64 {
+    if h.count == 0 {
+        if h.at >= d.len() { h.spent = true; return 0 }
+        h.value = d[h.at].to_u64()
+        h.count = if h.stuffed { 7 } else { 8 }
+        h.stuffed = d[h.at] == 0xff
+        h.at += 1
+    }
+    h.count -= 1
+    (h.value >> h.count) & 1
+}
+
+priv fn HeaderBits.bits(mut h: HeaderBits, d: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | h.bit(d) }
+    v
+}
+
+/// Whether leaf `leaf`'s value is below `limit`, reading what is needed to know.
+priv fn Tree.below(mut t: Tree, mut h: HeaderBits, d: [u8], leaf: u64, limit: u32) -> bool {
+    let path: [u32; 32] = [0; 32]
+    let depth: u64 = 0
+    let n = leaf.to_u32()
+    while n != std.u32.MAX && depth < 32 {
+        path[depth] = n
+        depth += 1
+        n = t.nodes[n.to_u64()].parent
+    }
+    let low: u32 = 0
+    while depth > 0 {
+        depth -= 1
+        let i = path[depth].to_u64()
+        let node = t.nodes[i]
+        low = std.num.max(low, node.low)
+        while low < limit && low < node.value && !h.spent {
+            if h.bit(d) != 0 { node.value = low } else { low += 1 }
+        }
+        node.low = low
+        t.nodes[i] = node
+    }
+    t.nodes[leaf].value < limit
+}
+
+/// The number of new coding passes (table B.4).
+priv fn read_passes(mut h: HeaderBits, d: [u8]) -> u64 {
+    if h.bit(d) == 0 { return 1 }
+    if h.bit(d) == 0 { return 2 }
+    let a = h.bits(d, 2)
+    if a < 3 { return 3 + a }
+    let b = h.bits(d, 5)
+    if b < 31 { return 6 + b }
+    37 + h.bits(d, 7)
+}
+
+const BYPASS: u64 = 1
+const RESTART: u64 = 4
+
+/// How many passes segment `i` of a block may hold (table D.9).
+priv fn segment_room(style: u64, i: u64) -> u64 {
+    if (style & RESTART) != 0 { 1 }
+    else if (style & BYPASS) != 0 { if i == 0 { 10 } else if (i & 1) == 1 { 2 } else { 1 } }
+    else { 109 }
+}
+
+/// What one packet adds to a block.
+@derive(Copy)
+priv struct Pending { segment: u32, bytes: u64 }
+
+/// Packet data and the packet headers, which may be the same bytes.
+@derive(Copy)
+priv struct Reader { data: [u8], heads: [u8], packed: bool, at: u64, head_at: u64, sop: bool, eph: bool }
+
+/// Reads one packet. False means the data is over.
+priv fn read_packet(mut rd: Reader, mut lay: Layout, c: u64, r: u64, p: u64, layer: u64) -> bool {
+    let style = lay.comps[c].coding.style
+    if lay.comps[c].res[r].bands.is_empty() { return true }
+    let d = rd.data
+    if rd.at + 6 <= d.len() && d[rd.at] == 0xff && d[rd.at + 1] == 0x91 && (rd.sop || be(d, rd.at + 2, 2) == 4) { rd.at += 6 }
+    let hd = if rd.packed { rd.heads } else { d }
+    let start = if rd.packed { rd.head_at } else { rd.at }
+    if start >= hd.len() { return false }
+    if !lay.comps[c].res[r].precincts[p].built { build_precinct(mut lay.comps[c].res[r], r, p) }
+    let h = HeaderBits { at: start, value: 0, count: 0, stuffed: false, spent: false }
+    let pending: Vec<Pending> = []
+    if h.bit(hd) != 0 {
+        for k in 0..lay.comps[c].res[r].bands.len() {
+            let sx0 = lay.comps[c].res[r].precincts[p].shares[k].x0
+            let sy0 = lay.comps[c].res[r].precincts[p].shares[k].y0
+            let sx1 = lay.comps[c].res[r].precincts[p].shares[k].x1
+            let sy1 = lay.comps[c].res[r].precincts[p].shares[k].y1
+            let across = lay.comps[c].res[r].bands[k].across
+            for y in sy0..sy1 {
+                for x in sx0..sx1 {
+                    if h.spent { return false }
+                    let at = y * across + x
+                    let leaf = (y - sy0) * (sx1 - sx0) + x - sx0
+                    let b = lay.comps[c].res[r].bands[k].blocks[at].clone()
+                    if !b.included {
+                        if !lay.comps[c].res[r].precincts[p].shares[k].inclusion.below(mut h, hd, leaf, layer.to_u32() + 1) { continue }
+                        let zeros: u32 = 0
+                        while zeros < 80 && !h.spent && !lay.comps[c].res[r].precincts[p].shares[k].planes.below(mut h, hd, leaf, zeros + 1) { zeros += 1 }
+                        b.included = true
+                        b.empty_planes = zeros.to_u64()
+                    } else if h.bit(hd) == 0 { continue }
+                    let left = read_passes(mut h, hd)
+                    while h.bit(hd) != 0 && b.length_bits < 64 { b.length_bits += 1 }
+                    while left > 0 {
+                        // Open the next segment when the last one is full.
+                        if b.last == 0 || lay.segments[(b.last - 1).to_u64()].room == 0 {
+                            let index: u64 = if b.last == 0 { 0 } else { 1 + segment_index(lay, b) }
+                            lay.segments.push(Segment { passes: 0, room: segment_room(style, index), bytes: 0, first: 0, last: 0, next: 0, cut: false })
+                            let id = lay.segments.len().to_u32()
+                            if b.last == 0 { b.first = id } else { lay.segments[(b.last - 1).to_u64()].next = id }
+                            b.last = id
+                        }
+                        let sg = (b.last - 1).to_u64()
+                        let n = std.num.min(left, lay.segments[sg].room)
+                        let width = b.length_bits + (63 - n.leading_zeros())
+                        if width > 40 { return false }
+                        let bytes = h.bits(hd, width)
+                        lay.segments[sg].passes += n
+                        lay.segments[sg].room -= n
+                        b.passes += n
+                        pending.push(Pending { segment: b.last, bytes })
+                        left -= n
+                    }
+                    lay.comps[c].res[r].bands[k].blocks[at] = b
+                }
+            }
+        }
+    }
+    if h.spent { return false }
+    // A header ending in 0xff is followed by one stuffed byte.
+    let end = h.at + (if h.stuffed { 1u64 } else { 0u64 })
+    if end + 2 <= hd.len() && hd[end] == 0xff && hd[end + 1] == 0x92 { end += 2 }
+    if rd.packed { rd.head_at = end } else { rd.at = end }
+    for q in pending {
+        let have = d.len() - std.num.min(rd.at, d.len())
+        let n = std.num.min(q.bytes, have)
+        if n > 0 {
+            lay.chunks.push(Chunk { at: rd.at, len: n, next: 0 })
+            let id = lay.chunks.len().to_u32()
+            let sg = (q.segment - 1).to_u64()
+            if lay.segments[sg].last == 0 { lay.segments[sg].first = id } else { lay.chunks[(lay.segments[sg].last - 1).to_u64()].next = id }
+            lay.segments[sg].last = id
+            lay.segments[sg].bytes += n
+        }
+        rd.at += n
+        if n < q.bytes {
+            for z in pending { if z.segment >= q.segment { lay.segments[(z.segment - 1).to_u64()].cut = true } }
+            return false
+        }
+    }
+    true
+}
+
+/// How many segments come before the block's last one.
+priv fn segment_index(lay: Layout, b: Block) -> u64 {
+    let n: u64 = 0
+    let id = b.first
+    while id != 0 && id != b.last { n += 1; id = lay.segments[(id - 1).to_u64()].next }
+    n
+}
+
+/// A packet's place in a position-ordered progression.
+@derive(Copy, Eq, Ord)
+priv struct Place { a: u64, b: u64, c: u64, d: u64, comp: u32, res: u32, index: u32 }
+
+/// Reads all of the tile's packets, in the order its progression changes give.
+pub fn read_packets(s: Stream, t: Tile, mut lay: Layout) {
+    let data: Vec<u8> = []
+    if t.parts.len() > 1 { for p in t.parts { data.push_bytes(s.data.view_of()[p.from..p.to]) } }
+    let whole = if t.parts.len() == 1 { s.data.view_of()[t.parts[0].from..t.parts[0].to] } else { data.view_of() }
+    let rd = Reader { data: whole, heads: t.headers, packed: t.packed, at: 0, head_at: 0, sop: t.params.sop, eph: t.params.eph }
+    let changes = t.params.changes.clone()
+    let all = Change { res0: 0, comp0: 0, layer1: t.params.layers, res1: 33, comp1: lay.comps.len(), order: t.params.order }
+    if changes.is_empty() { changes.push(all) }
+    // Packets of resolutions that will be left out matter only while others may follow them.
+    for tc in lay.comps {
+        for r in 0..tc.res.len() { if r + s.reduce < tc.res.len() || r == 0 { lay.missing += tc.res[r].precincts.len() * t.params.layers } }
+    }
+    let going = true
+    for ch in changes {
+        if !going { break }
+        going = run_order(mut rd, mut lay, Change {
+            layer1: std.num.min(ch.layer1, t.params.layers), comp1: std.num.min(ch.comp1, lay.comps.len()), ..ch
+        })
+    }
+    lay.data = if t.parts.len() == 1 { [] } else { data }
+}
+
+/// Reads packet `layer` of a precinct unless an earlier progression did.
+priv fn step(mut rd: Reader, mut lay: Layout, c: u64, r: u64, p: u64, layer: u64) -> bool {
+    if lay.comps[c].res[r].precincts[p].layers != layer { return true }
+    lay.comps[c].res[r].precincts[p].layers = layer + 1
+    if !read_packet(mut rd, mut lay, c, r, p, layer) { return false }
+    if r + lay.reduce < lay.comps[c].res.len() || r == 0 { lay.missing -= 1 }
+    lay.missing > 0
+}
+
+priv fn run_order(mut rd: Reader, mut lay: Layout, ch: Change) -> bool {
+    let top: u64 = 0
+    for c in ch.comp0..ch.comp1 { top = std.num.max(top, lay.comps[c].res.len()) }
+    let res1 = std.num.min(ch.res1, top)
+    if ch.order < 2 {
+        // Layer and resolution on the outside, in one order or the other.
+        let outer = if ch.order == 0 { 0..ch.layer1 } else { ch.res0..res1 }
+        for a in outer {
+            let inner = if ch.order == 0 { ch.res0..res1 } else { 0..ch.layer1 }
+            for b in inner {
+                let (l, r) = if ch.order == 0 { (a, b) } else { (b, a) }
+                for c in ch.comp0..ch.comp1 {
+                    if r >= lay.comps[c].res.len() { continue }
+                    for p in 0..lay.comps[c].res[r].precincts.len() { if !step(mut rd, mut lay, c, r, p, l) { return false } }
+                }
+            }
+        }
+        return true
+    }
+    let places: Vec<Place> = []
+    for c in ch.comp0..ch.comp1 {
+        for r in ch.res0..std.num.min(res1, lay.comps[c].res.len()) {
+            for p in 0..lay.comps[c].res[r].precincts.len() {
+                let x = lay.comps[c].res[r].precincts[p].x
+                let y = lay.comps[c].res[r].precincts[p].y
+                let (a, b, cc, d) = if ch.order == 2 { (r, y, x, c) } else if ch.order == 3 { (y, x, c, r) } else { (c, y, x, r) }
+                places.push(Place { a, b, c: cc, d, comp: c.to_u32(), res: r.to_u32(), index: p.to_u32() })
+            }
+        }
+    }
+    places.sort()
+    for q in places {
+        for l in 0..ch.layer1 { if !step(mut rd, mut lay, q.comp.to_u64(), q.res.to_u64(), q.index.to_u64(), l) { return false } }
+    }
+    true
+}

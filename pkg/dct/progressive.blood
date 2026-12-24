@@ -1,0 +1,379 @@
+/// Progressive scans (T.81 G). Coefficients pile up over the whole file before any IDCT.
+///
+/// Every scan has its own data, and all it needs from the others is that earlier scans of the same
+/// coefficients are done with a block before it gets there. So the image is cut into bands of MCU
+/// rows and the scans of a component follow each other down the bands, one band apart, each on its
+/// own worker. The DC scans touch nothing the AC scans do and go down on their own.
+namespace dct
+
+/// One scan with the tables that were current when it started.
+priv struct Job { scan: Scan, at: u64, restart: u64, tables: Vec<Huffman> }
+
+/// A scan's progress: its data, reader and predictors. `left` counts MCUs to the next restart.
+priv struct Walk { ecs: Entropy, cursor: Cursor, bits: Bits, run: u64, left: u64, pred: [i32; 4], over: bool }
+
+/// One component's AC coefficients in one band. Bit `k` of `live` says zigzag coefficient `k` of a
+/// block is not zero.
+pub struct Band { pub coeffs: Vec<i16>, pub live: Vec<u64> }
+
+/// A scan and the band it is about to go over. The DC scans travel together.
+priv struct Task { band: u64, job: u64, walk: Walk, data: Band, walks: Vec<Walk>, dcs: Vec<Vec<i16>> }
+
+pub struct Jobs { jobs: Vec<Job> }
+
+pub fn Jobs.new() -> Jobs { Jobs { jobs: [] } }
+
+/// Queues a scan whose data starts at `at`.
+pub fn Jobs.add(mut js: Jobs, dec: Decoder, move scan: Scan, at: u64) {
+    let tables: Vec<Huffman> = []
+    if scan.ss > 0 { tables.push(dec.ac[scan.comps[0].ac].clone()) }
+    else if scan.ah == 0 { for sc in scan.comps { tables.push(dec.dc[sc.dc].clone()) } }
+    js.jobs.push(Job { scan, at, restart: dec.restart, tables })
+}
+
+priv fn Walk.none() -> Walk {
+    Walk { ecs: Entropy { data: [], segs: [], end: 0 }, cursor: Cursor.new(), bits: Bits { bits: 0, count: 0, at: 0 }, run: 0, left: 0, pred: [0; 4], over: true }
+}
+
+priv fn Walk.open(d: [u8], job: Job) -> Walk {
+    let ecs = read_entropy(d, job.at)
+    let bits = Bits.at_bit(ecs.seg(0), 0)
+    Walk { ecs, cursor: Cursor.new(), bits, run: 0, left: if job.restart > 0 { job.restart } else { std.u64.MAX }, pred: [0; 4], over: false }
+}
+
+/// Called before every MCU: takes a restart that is due. False means this MCU's data is missing.
+@inline(always)
+@overflow(wrap)
+priv fn Walk.ready(mut w: Walk, restart: u64) -> bool {
+    if w.left == 0 {
+        w.cursor.restart(w.ecs)
+        w.begin()
+        w.left = restart
+    }
+    w.left -= 1
+    let have = if w.cursor.empty { 0 } else { (w.ecs.segs[w.cursor.seg].end - w.ecs.segs[w.cursor.seg].start) * 8 }
+    if w.bits.pos() <= have && !(w.cursor.empty && w.cursor.dry) { return true }
+    if restart > 0 { w.cursor.dry = true; return false }
+    // Without DRI, a restart marker still starts a new stretch of data.
+    if w.cursor.seg + 1 >= w.ecs.segs.len() { w.over = true; return false }
+    w.cursor.seg += 1
+    w.begin()
+    true
+}
+
+@inline(never)
+priv fn Walk.begin(mut w: Walk) {
+    w.bits = Bits.at_bit(w.cursor.data(w.ecs), 0)
+    w.pred = [0; 4]
+    w.run = 0
+}
+
+/// Decodes every queued scan into the components' coefficients.
+pub fn Jobs.run(js: Jobs, d: [u8], mut dec: Decoder) needs { std.tasks.Tasks } {
+    let small = dec.w * dec.h < 65536
+    let every = if small { dec.mcus_y } else { std.num.max(1, dec.mcus_y / 40) }
+    let count = div_up(dec.mcus_y, every)
+    dec.band_rows = every
+    // Which jobs make up each component's chain, and how many bands behind the first each one is.
+    let chains: Vec<Vec<u64>> = []
+    let longest: u64 = 1
+    for c in 0..dec.comps.len() {
+        let chain: Vec<u64> = []
+        for j in 0..js.jobs.len() { if js.jobs[j].scan.ss > 0 && js.jobs[j].scan.comps[0].comp == c { chain.push(j) } }
+        longest = std.num.max(longest, chain.len())
+        chains.push(chain)
+        dec.dc_planes.push(Vec.filled<i16>(dec.comps[c].alloc_x * dec.comps[c].alloc_y, 0))
+        let blocks = dec.comps[c].alloc_x * dec.comps[c].v * every
+        for _ in 0..count { dec.comps[c].bands.push(Band { coeffs: Vec.filled<i16>(blocks * 64, 0), live: Vec.filled<u64>(blocks, 0) }) }
+    }
+    let walks = if small { open_all(js, d) } else { std.tasks.par_map_dynamic(js.jobs, 1, { job => Walk.open(d, job) }) }
+    let tasks: Vec<Task> = []
+    for t in 0..count + longest - 1 {
+        if t < count {
+            let all: Vec<Walk> = []
+            for j in 0..walks.len() { if js.jobs[j].scan.ss == 0 { all.push(std.mem.replace(mut walks[j], Walk.none())) } }
+            tasks.push(Task { band: t, job: std.u64.MAX, walk: Walk.none(), data: Band { coeffs: [], live: [] }, walks: all, dcs: std.mem.take(mut dec.dc_planes) })
+        }
+        for c in 0..chains.len() {
+            for s in 0..chains[c].len() {
+                if t < s || t - s >= count { continue }
+                let j = chains[c][s]
+                tasks.push(Task { band: t - s, job: j, walk: std.mem.replace(mut walks[j], Walk.none()), data: std.mem.replace(mut dec.comps[c].bands[t - s], Band { coeffs: [], live: [] }), walks: [], dcs: [] })
+            }
+        }
+        if small { for one in mut tasks { run_task(js, dec, every, mut one) } }
+        else {
+            let all = tasks.view_of_mut()
+            std.tasks.par_for_chunks_mut(mut all, 1) { _, mut one => run_task(js, dec, every, mut one[0]) }
+        }
+        for k in move tasks {
+            let one = k
+            if one.job == std.u64.MAX {
+                dec.dc_planes = std.mem.take(mut one.dcs)
+                let n: u64 = 0
+                for j in 0..walks.len() { if js.jobs[j].scan.ss == 0 { walks[j] = std.mem.replace(mut one.walks[n], Walk.none()); n += 1 } }
+            } else {
+                dec.comps[js.jobs[one.job].scan.comps[0].comp].bands[one.band] = std.mem.replace(mut one.data, Band { coeffs: [], live: [] })
+                walks[one.job] = std.mem.replace(mut one.walk, Walk.none())
+            }
+        }
+        tasks = []
+    }
+}
+
+priv fn open_all(js: Jobs, d: [u8]) -> Vec<Walk> {
+    let out: Vec<Walk> = []
+    for job in js.jobs { out.push(Walk.open(d, job)) }
+    out
+}
+
+priv fn run_task(js: Jobs, dec: Decoder, every: u64, mut t: Task) {
+    if t.job == std.u64.MAX {
+        let n: u64 = 0
+        for job in js.jobs {
+            if job.scan.ss != 0 { continue }
+            dc_scan(dec, job, mut t.walks[n], t.band * every, every, mut t.dcs)
+            n += 1
+        }
+        return
+    }
+    let job = js.jobs[t.job]
+    if job.scan.ah == 0 { ac_first(dec, job, mut t.walk, t.band * every, every, mut t.data) }
+    else { ac_refine(dec, job, mut t.walk, t.band * every, every, mut t.data) }
+}
+
+/// A DC scan's share of MCU rows `row..row + rows` of the frame.
+@overflow(wrap)
+priv fn dc_scan(dec: Decoder, job: Job, mut w: Walk, row: u64, rows: u64, mut dcs: Vec<Vec<i16>>) {
+    let scan = job.scan
+    let lone = scan.comps.len() == 1
+    let first = scan.comps[0].comp
+    let (mx, my) = if lone { (dec.comps[first].real_x, dec.comps[first].real_y) } else { (dec.mcus_x, dec.mcus_y) }
+    let per = if lone { dec.comps[first].v } else { 1 }
+    let al = scan.al.to_i32()
+    for y in row * per..std.num.min((row + rows) * per, my) {
+        for x in 0..mx {
+            if w.over { return }
+            if !w.ready(job.restart) { continue }
+            let d = w.cursor.data(w.ecs)
+            let b = w.bits
+            for s in 0..scan.comps.len() {
+                let c = scan.comps[s].comp
+                let (h, v) = if lone { (1u64, 1u64) } else { (dec.comps[c].h, dec.comps[c].v) }
+                let stride = dec.comps[c].alloc_x
+                for by in 0..v {
+                    for bx in 0..h {
+                        let at = (y * v + by) * stride + x * h + bx
+                        b = refill(d, b)
+                        if scan.ah == 0 {
+                            let (diff, nb) = dc_diff(job.tables[s], b)
+                            b = nb
+                            w.pred[s & 3] += diff
+                            dcs[c][at] = (w.pred[s & 3] << al).to_i16()
+                        } else {
+                            if b.bits >> 63 != 0 { dcs[c][at] = (dcs[c][at].to_i32() | (1i32 << al)).to_i16() }
+                            b = b.skip(1)
+                        }
+                    }
+                }
+            }
+            w.bits = b
+        }
+    }
+}
+
+/// Reads the run length of an end-of-band code: `1 << r` plus `r` more bits.
+@inline(always)
+@overflow(wrap)
+priv fn band_run(r: u64, mut b: Bits) -> u64 {
+    if r == 0 { return 1 }
+    let v = (1u64 << r) + (b.bits >> (64 - r))
+    b.bits <<= r
+    b.count -= r
+    v
+}
+
+/// Walks a one-component scan over MCU rows `row..row + rows` and calls
+/// `f(data, bits, run, block, live)` for each of its blocks.
+@inline(always)
+@overflow(wrap)
+priv fn each_block(dec: Decoder, job: Job, mut w: Walk, row: u64, rows: u64, mut data: Band,
+    f: ([u8], mut Bits, mut u64, mut [i16], mut u64) -> ()) {
+    let comp = dec.comps[job.scan.comps[0].comp]
+    let top = row * comp.v
+    for y in top..std.num.min((row + rows) * comp.v, comp.real_y) {
+        let first = (y - top) * comp.alloc_x
+        let line = data.coeffs.items.slice_mut(first * 64, (first + comp.real_x) * 64)
+        let marks = data.live.items.slice_mut(first, first + comp.real_x)
+        for x in 0..comp.real_x {
+            if w.over { return }
+            if !w.ready(job.restart) { continue }
+            let d = w.cursor.data(w.ecs)
+            let m = marks[x]
+            let b = w.bits
+            let run = w.run
+            f(d, mut b, mut run, mut line[x * 64..x * 64 + 64], mut m)
+            w.bits = b
+            w.run = run
+            marks[x] = m
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ac_first(dec: Decoder, job: Job, mut w: Walk, row: u64, rows: u64, mut data: Band) {
+    let ss = job.scan.ss
+    let se = job.scan.se
+    let al = job.scan.al.to_i32()
+    let table = job.tables[0]
+    each_block(dec, job, mut w, row, rows, mut data) { d, mut bits, mut run, mut c, mut m =>
+        if run > 0 { run -= 1 }
+        else {
+            let b = bits
+            let k = ss
+            while k <= se {
+                if b.count < 48 { b = refill(d, b) }
+                let e = table.look[b.bits >> 53]
+                let n = (e & 63).to_u64()
+                if (e & (NO_VALUE | SPLIT)) == 0 {
+                    b.bits <<= n
+                    b.count -= n
+                    k += ((e >> 8) & 15).to_u64()
+                    c[NATURAL[k & 127].to_u64()] = ((e.to_i32() >> 16) << al).to_i16()
+                    m |= 1u64 << std.num.min(k, 63)
+                    k += 1
+                    continue
+                }
+                let sym = bare_symbol(table, e, b.bits)
+                let len = sym >> 8
+                b.bits <<= len
+                b.count -= len
+                let r = (sym >> 4) & 15
+                let size = sym & 15
+                if size == 0 {
+                    if r == 15 { k += 16; continue }
+                    run = band_run(r, mut b) - 1
+                    break
+                }
+                k += r
+                c[NATURAL[k & 127].to_u64()] = (extend(b.bits >> (64 - size), size) << al).to_i16()
+                m |= 1u64 << std.num.min(k, 63)
+                b.bits <<= size
+                b.count -= size
+                k += 1
+            }
+            bits = b
+        }
+    }
+}
+
+/// Like `symbol_of`, for any entry without a value.
+@inline(always)
+@overflow(wrap)
+priv fn bare_symbol(t: view Huffman, e: u32, bits: u64) -> u64 {
+    if (e & NO_VALUE) != 0 { return ((e >> 4) & 0xf0).to_u64() | ((e & 63).to_u64() << 8) }
+    symbol_of(t, e, bits)
+}
+
+@overflow(wrap)
+priv fn ac_refine(dec: Decoder, job: Job, mut w: Walk, row: u64, rows: u64, mut data: Band) {
+    let ss = job.scan.ss
+    let se = job.scan.se
+    let one = 1i32 << job.scan.al.to_i32()
+    let band = (std.u64.MAX << ss) & (std.u64.MAX >> (63 - se))
+    let table = job.tables[0]
+    each_block(dec, job, mut w, row, rows, mut data) { d, mut bits, mut run, mut c, mut m =>
+        let b = bits
+        let k = ss
+        if run == 0 {
+            while k <= se {
+                if b.count < 48 { b = refill(d, b) }
+                let e = table.look[b.bits >> 53]
+                let n = (e & 63).to_u64()
+                let r: u64 = 0
+                let value: i32 = 0
+                if (e & (NO_VALUE | SPLIT)) == 0 {
+                    b.bits <<= n
+                    b.count -= n
+                    r = ((e >> 8) & 15).to_u64()
+                    value = if e.to_i32() < 0 { -one } else { one }
+                } else {
+                    let sym = bare_symbol(table, e, b.bits)
+                let len = sym >> 8
+                    b.bits <<= len
+                    b.count -= len
+                    r = (sym >> 4) & 15
+                    if (sym & 15) != 0 {
+                        value = if b.bits >> 63 != 0 { one } else { -one }
+                        b.bits <<= 1
+                        b.count -= 1
+                    } else if r != 15 {
+                        run = band_run(r, mut b)
+                        break
+                    }
+                }
+                // Stop at the zero after `r` others, correcting what is not zero on the way.
+                let zeros = ~m & band & (std.u64.MAX << k)
+                while r > 0 { zeros &= zeros - 1; r -= 1 }
+                let stop = if zeros == 0 { se + 1 } else { zeros.trailing_zeros() }
+                b = correct(d, b, m & band & (std.u64.MAX << k) & (if stop > 63 { std.u64.MAX } else { (1u64 << stop) - 1 }), one, mut c)
+                if value != 0 && stop <= se {
+                    c[NATURAL[stop & 127].to_u64()] = value.to_i16()
+                    m |= 1u64 << stop
+                }
+                k = stop + 1
+            }
+        }
+        if run > 0 {
+            if k <= se { b = correct(d, b, m & band & (std.u64.MAX << k), one, mut c) }
+            run -= 1
+        }
+        bits = b
+    }
+}
+
+/// Reads one correction bit for every coefficient in `which`.
+@inline(always)
+@overflow(wrap)
+priv fn correct(d: [u8], b_in: Bits, which: u64, one: i32, mut c: [i16]) -> Bits {
+    let b = b_in
+    let left = which
+    while left != 0 {
+        let at = NATURAL[left.trailing_zeros() & 127].to_u64()
+        left &= left - 1
+        if b.count == 0 { b = refill(d, b) }
+        if b.bits >> 63 != 0 {
+            let v = c[at].to_i32()
+            if (v & one) == 0 { c[at] = (if v >= 0 { v + one } else { v - one }).to_i16() }
+        }
+        b = b.skip(1)
+    }
+    b
+}
+
+/// Turns the finished coefficients into samples.
+pub fn place_progressive(dec: Decoder, mut planes: Vec<u8>) needs { std.tasks.Tasks } {
+    let rows = planes.view_of_mut()
+    if dec.w * dec.h < 65536 { rows.chunks_mut_each(dec.strip) { r, mut strip => place_row(dec, r, mut strip) } }
+    else { std.tasks.par_for_chunks_mut(mut rows, dec.strip) { r, mut strip => place_row(dec, r, mut strip) } }
+}
+
+@overflow(wrap)
+priv fn place_row(dec: Decoder, r: u64, mut strip: [u8]) {
+    let deep = dec.precision > 8
+    for i in 0..dec.comps.len() {
+        let comp = dec.comps[i]
+        let band = comp.bands[r / dec.band_rows]
+        let coeffs = band.coeffs.view_of()
+        let live = band.live.view_of()
+        let dcs = dec.dc_planes[i].view_of()
+        for by in 0..comp.v {
+            for bx in 0..comp.alloc_x {
+                let at = (r % dec.band_rows * comp.v + by) * comp.alloc_x + bx
+                let m = live[at]
+                idct(coeffs[at * 64..at * 64 + 64], if m == 0 { 0 } else { 63 - m.leading_zeros() }, dcs[(r * comp.v + by) * comp.alloc_x + bx].to_i32(), comp.quant, deep, comp.size, mut strip,
+                    comp.offset + by * comp.size * comp.stride + bx * comp.size, comp.stride)
+            }
+        }
+    }
+}

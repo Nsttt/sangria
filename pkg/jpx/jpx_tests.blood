@@ -1,0 +1,81 @@
+namespace jpx
+
+priv fn fnv(d: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in d { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+test "fixtures decode to the picture they were made from" {
+    provide { std.tasks.PoolTasks } {
+        for f in fixtures() {
+            let im = decode_with(f.data, Options {})?
+            let name = f.name.clone()
+            assert "$name ${im.w}x${im.h}x${im.comps}" == "$name ${f.w}x${f.h}x${f.comps}"
+            let got = fnv(im.data)
+            assert "$name $got" == "$name ${f.hash}"
+            // `decode` works alone and must agree.
+            assert fnv(decode(f.data, 1000000)?.data) == f.hash
+        }
+    }
+}
+
+priv fn named(name: str) -> Vec<u8> {
+    for f in fixtures() { if f.name == name { return f.data.clone() } }
+    []
+}
+
+test "channel definitions name the opacity" {
+    let im = decode(named("channels reordered, opacity"), 1000000)?
+    assert im.alpha && im.space == .Rgb && !im.premultiplied
+}
+
+test "a palette is applied unless the indexes are wanted" {
+    let d = named("palette")
+    assert decode(d, 1000000)?.space == .Rgb
+    provide { std.tasks.Tasks.Deterministic } {
+        let im = decode_with(d, Options { indexed: true })?
+        assert im.comps == 1 && im.bits == 2
+        let most: u8 = 0
+        for v in im.data { most = std.num.max(most, v) }
+        assert most == 3
+    }
+}
+
+test "leaving out levels halves the size and stops at what the file has" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = fixtures()[0].data.clone()
+        let info = probe(d)?
+        assert info.w == 23 && info.h == 19 && info.levels == 3 && info.bits == 8
+        let half = decode_with(d, Options { reduce: 1 })?
+        assert half.w == 12 && half.h == 10
+        let least = decode_with(d, Options { reduce: 40 })?
+        assert least.w == 3 && least.h == 3
+    }
+}
+
+test "damaged files end in an image or an error" {
+    let decoded: u64 = 0
+    provide { std.tasks.PoolTasks } { for f in fixtures() {
+        for seed in 0..40u64 {
+            let v = f.data.clone()
+            let x = (seed + 1).wrapping_mul(0x9e3779b97f4a7c15)
+            for _ in 0..1 + seed % 4 {
+                x = (x ^ (x >> 29)).wrapping_mul(0xbf58476d1ce4e5b9)
+                v[(x >> 20) % v.len()] = (x >> 8).to_u8()
+            }
+            if seed % 5 == 0 { v.truncate((x >> 33) % v.len()) }
+            let r: Result<Image, Error> = try { .Ok(decode_with(v, Options { max_pixels: 100000 })?) } catch { e => .Err(e) }
+            if r is .Ok(im) { decoded += if im.data.len() == im.w * im.h * im.comps && im.w * im.h <= 100000 { 1 } else { 1000000 } }
+        }
+    } }
+    // Most damage leaves something to show.
+    assert decoded > 400 && decoded < 1000000
+}
+
+test "too big, and not JPEG 2000 at all" {
+    let r: Result<Image, Error> = try { .Ok(decode(fixtures()[0].data, 23 * 19 - 1)?) } catch { e => .Err(e) }
+    assert r is .Err(.TooBig)
+    let n: Result<Image, Error> = try { .Ok(decode(b"%PDF-1.7", 1000)?) } catch { e => .Err(e) }
+    assert n is .Err(.Malformed)
+}

@@ -1,0 +1,596 @@
+/// From codestream to pixels: runs the stages over the tiles, then upsamples, maps channels and
+/// interleaves.
+namespace jpx
+
+/// One tile's samples as bytes, component by component.
+priv struct TileOut { index: u64, comps: Vec<Piece> }
+
+/// A component's samples `x0.., y0..` in its own (reduced) coordinates.
+priv struct Piece { x0: u64, y0: u64, w: u64, h: u64, data: Vec<u8> }
+
+/// A row of code-blocks to decode.
+@derive(Copy)
+priv struct Job { tile: u64, comp: u64, res: u64, band: u64, row: u64 }
+
+priv struct Slot { job: Job, strip: Strip }
+
+/// A tile being decoded, with where each band's strips start: `first[comp][res * 3 + band]`.
+priv struct Active { tile: u64, lay: Layout, first: Vec<Vec<u64>> }
+
+/// How many samples may be in flight at once, when tiles are small enough to group.
+const BATCH_SAMPLES: u64 = 1 << 25
+
+pub fn render(file: File, s: Stream, options: Options) -> Image needs { std.tasks.Tasks } fails { Error } {
+    // Components used as palette indexes keep their raw values.
+    let paletted = !options.indexed && file.columns > 0 && !file.maps.is_empty()
+    let raw = options.indexed || paletted
+    let outs: Vec<TileOut> = []
+    let next: u64 = 0
+    while next < s.tiles.len() {
+        let from = next
+        let samples: u64 = 0
+        while next < s.tiles.len() && (next == from || samples < BATCH_SAMPLES) {
+            samples += tile_samples(s, s.tiles[next].index)
+            next += 1
+        }
+        run_batch(s, from, next, raw, mut outs)?
+    }
+    finish(file, s, options, paletted, outs)?
+}
+
+priv fn tile_samples(s: Stream, index: u64) -> u64 {
+    let w = std.num.min(s.tw, s.x1 - s.x0)
+    let h = std.num.min(s.th, s.y1 - s.y0)
+    let _ = index
+    (w * h * s.comps.len()) >> (2 * s.reduce)
+}
+
+/// Decodes tiles `from..to` and appends their samples.
+priv fn run_batch(s: Stream, from: u64, to: u64, raw: bool, mut outs: Vec<TileOut>) needs { std.tasks.Tasks } fails { Error } {
+    let active: Vec<Active> = []
+    for t in from..to { active.push(Active { tile: t, lay: lay_out(s, s.tiles[t])?, first: [] }) }
+    let open = active.view_of_mut()
+    if to - from >= 4 { std.tasks.par_for_chunks_mut(mut open, 1) { _, mut one => read_packets(s, s.tiles[one[0].tile], mut one[0].lay) } }
+    else { for i in 0..to - from { read_packets(s, s.tiles[open[i].tile], mut open[i].lay) } }
+    let base = outs.len()
+    for a in active { outs.push(TileOut { index: s.tiles[a.tile].index, comps: [] }) }
+    let n = s.comps.len()
+    if active.len() >= 4 {
+        let strips = decode_blocks(s, mut active, 0, to - from, 0, n)
+        let fresh = outs.items.slice_mut(base, base + active.len())
+        std.tasks.par_for_chunks_mut(mut fresh, 1) { i, mut one => one[0].comps = rebuild(s, active[i], 0, n, strips, raw, false) }
+        return
+    }
+    // Big tiles: finish one component (or the three that are mixed) before starting the next, so
+    // that coefficients never pile up for all of them.
+    for i in 0..active.len() {
+        let c: u64 = 0
+        while c < n {
+            let end = if c == 0 && n >= 3 && s.tiles[active[i].tile].params.mct { 3 } else { c + 1 }
+            let strips = decode_blocks(s, mut active, i, i + 1, c, end)
+            let pieces = rebuild(s, active[i], c, end, strips, raw, true)
+            for p in move pieces { outs[base + i].comps.push(p) }
+            c = end
+        }
+    }
+}
+
+/// Decodes the code-blocks of components `c0..c1` in tiles `t0..t1` of `active`, noting in `first`
+/// where each band's strips are.
+priv fn decode_blocks(s: Stream, mut active: Vec<Active>, t0: u64, t1: u64, c0: u64, c1: u64) -> Vec<Strip> needs { std.tasks.Tasks } {
+    let slots: Vec<Slot> = []
+    for t in t0..t1 {
+        active[t].first.clear()
+        for c in 0..active[t].lay.comps.len() {
+            let marks: Vec<u64> = []
+            let count = active[t].lay.comps[c].res.len()
+            for r in 0..(if c >= c0 && c < c1 { count - std.num.min(s.reduce, count - 1) } else { 0 }) {
+                for b in 0..3u64 {
+                    marks.push(slots.len())
+                    if b >= active[t].lay.comps[c].res[r].bands.len() { continue }
+                    for row in 0..active[t].lay.comps[c].res[r].bands[b].down {
+                        slots.push(Slot { job: Job { tile: t, comp: c, res: r, band: b, row }, strip: Strip { s: [], i: [], f: [] } })
+                    }
+                }
+            }
+            active[t].first.push(marks)
+        }
+    }
+    let all = slots.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut all, 1) { _, mut one =>
+        let job = one[0].job
+        let tile = s.tiles[active[job.tile].tile]
+        let packets = if active[job.tile].lay.data.is_empty() { s.data.view_of()[tile.parts[0].from..tile.parts[0].to] } else { active[job.tile].lay.data.view_of() }
+        one[0].strip = decode_row(active[job.tile].lay, packets, job)
+    }
+    let strips: Vec<Strip> = []
+    for one in mut slots { strips.push(std.mem.replace(mut one.strip, Strip { s: [], i: [], f: [] })) }
+    strips
+}
+
+/// Decodes and dequantizes one row of a band's code-blocks.
+priv fn decode_row(lay: Layout, data: [u8], job: Job) -> Strip {
+    let tc = lay.comps[job.comp]
+    let band = tc.res[job.res].bands[job.band]
+    let out = Strip { s: [], i: [], f: [] }
+    let w = band.x1 - band.x0
+    let wk = Work.new()
+    if band.blocks.is_empty() { return out }
+    for x in 0..band.across {
+        let b = band.blocks[job.row * band.across + x]
+        if !decode_block(mut wk, lay, data, b, band, tc.coding, tc.roi) { continue }
+        if tc.coding.reversible && band.planes + tc.roi < 16 {
+            if out.s.is_empty() { out.s = Vec.filled<i16>(w * b.h, 0) }
+            place_s(wk.coef, b, w, mut out.s)
+        } else if tc.coding.reversible {
+            if out.i.is_empty() { out.i = Vec.filled<i32>(w * b.h, 0) }
+            place_i(wk.coef, b, w, mut out.i)
+        } else {
+            if out.f.is_empty() { out.f = Vec.filled<f32>(w * b.h, 0.0) }
+            place_f(wk.coef, b, w, band.step * 0.5, mut out.f)
+        }
+    }
+    out
+}
+
+/// Coefficients come as twice their value plus the rounding half; the 5/3 path drops the half.
+@overflow(wrap)
+priv fn place_i(c: [i32], b: Block, w: u64, mut out: [i32]) {
+    for y in 0..b.h {
+        let from = (y / 4) * b.w * 4 + (y & 3)
+        let to = y * w + b.x
+        for x in 0..b.w { out[to + x] = c[from + x * 4] / 2 }
+    }
+}
+
+@overflow(wrap)
+priv fn place_s(c: [i32], b: Block, w: u64, mut out: [i16]) {
+    for y in 0..b.h {
+        let from = (y / 4) * b.w * 4 + (y & 3)
+        let to = y * w + b.x
+        for x in 0..b.w { out[to + x] = (c[from + x * 4] / 2).to_i16() }
+    }
+}
+
+@overflow(wrap)
+priv fn place_f(c: [i32], b: Block, w: u64, step: f32, mut out: [f32]) {
+    for y in 0..b.h {
+        let from = (y / 4) * b.w * 4 + (y & 3)
+        let to = y * w + b.x
+        for x in 0..b.w { out[to + x] = c[from + x * 4].to_f32() * step }
+    }
+}
+
+/// Wavelets, colour transform and conversion to bytes for components `c0..c1` of one tile.
+priv fn rebuild(s: Stream, a: Active, c0: u64, c1: u64, strips: Vec<Strip>, raw: bool, wide: bool) -> Vec<Piece> needs { std.tasks.Tasks } {
+    let out: Vec<Piece> = []
+    let c = c0
+    if s.tiles[a.tile].params.mct && c0 == 0 && c1 >= 3 {
+        let three: Vec<Final> = []
+        for k in 0..3u64 { three.push(prepare(a, k, strips, wide)) }
+        let l = three[0].out.clone()
+        let back = three[0].reversible
+        if three[1].out.matches(l) && three[2].out.matches(l) && three[1].reversible == back && three[2].reversible == back {
+            let depths = [depth_of(s.comps[0], raw), depth_of(s.comps[1], raw), depth_of(s.comps[2], raw)]
+            out.push(Piece { x0: l.x0, y0: l.y0, w: l.w, h: l.h, data: last_rows(three, strips, depths, wide) })
+            for _ in 1..3u64 { out.push(Piece { x0: l.x0, y0: l.y0, w: l.w, h: l.h, data: [] }) }
+            c = 3
+        }
+    }
+    while c < c1 {
+        let one: Vec<Final> = [prepare(a, c, strips, wide)]
+        let l = one[0].out.clone()
+        let q = depth_of(s.comps[c], raw)
+        out.push(Piece { x0: l.x0, y0: l.y0, w: l.w, h: l.h, data: last_rows(one, strips, [q, q, q], wide) })
+        c += 1
+    }
+    out
+}
+
+/// Runs a component's wavelet levels, all but the last one wanted.
+priv fn prepare(a: Active, c: u64, strips: Vec<Strip>, wide: bool) -> Final needs { std.tasks.Tasks } {
+    let tc = a.lay.comps[c]
+    let first = a.first[c]
+    let ll = tc.res[0].bands[0]
+    let cur = Plane { x0: ll.x0, y0: ll.y0, w: ll.x1 - ll.x0, h: ll.y1 - ll.y0, i: [], f: [] }
+    if tc.coding.reversible { cur.i = Vec.filled<i32>(cur.w * cur.h, 0) } else { cur.f = Vec.filled<f32>(cur.w * cur.h, 0.0) }
+    let rows = Rows.of(ll, first[0])
+    if cur.w > 0 {
+        for y in 0..cur.h {
+            if tc.coding.reversible { fetch_i(strips, rows, y, mut cur.i, y * cur.w) } else { fetch_f(strips, rows, y, mut cur.f, y * cur.w) }
+        }
+    }
+    let top = first.len() / 3 - 1
+    for r in 1..top {
+        let next = synthesize(cur, level_of(tc, first, r), tc.coding.reversible, strips, if wide { .Shared } else { .Alone })
+        cur = next
+    }
+    if top == 0 { return Final { out: Level.flat(cur), low: cur, filtered: false, reversible: tc.coding.reversible } }
+    Final { out: level_of(tc, first, top), low: cur, filtered: true, reversible: tc.coding.reversible }
+}
+
+priv fn level_of(tc: TileComp, first: Vec<u64>, r: u64) -> Level {
+    let bands = tc.res[r].bands
+    Level.of(tc.res[r], Rows.of(bands[0], first[r * 3]), Rows.of(bands[1], first[r * 3 + 1]), Rows.of(bands[2], first[r * 3 + 2]))
+}
+
+/// The last wavelet level, the colour transform and the bytes, a group of rows at a time so that
+/// full-size coefficients never leave the cache. With three components, each output row is
+/// component 0's, then 1's, then 2's.
+priv fn last_rows(parts: Vec<Final>, strips: Vec<Strip>, depths: [Depth; 3], wide: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let l = parts[0].out.clone()
+    let n = parts.len()
+    let line = l.w * n
+    let data = Vec.filled<u8>(line * l.h, 0)
+    if l.w == 0 || l.h == 0 { return data }
+    let rows = std.num.max(16, (131072 / line + 1) & ~1u64)
+    let all = data.view_of_mut()
+    if wide && l.w * l.h > 32768 { std.tasks.par_for_chunks_mut(mut all, rows * line) { g, mut part => last_group(parts, strips, depths, g * rows, mut part) } }
+    else { all.chunks_mut_each(rows * line) { g, mut part => last_group(parts, strips, depths, g * rows, mut part) } }
+    data
+}
+
+priv fn last_group(parts: Vec<Final>, strips: Vec<Strip>, depths: [Depth; 3], first: u64, mut out: [u8]) {
+    let w = parts[0].out.w
+    let n = parts.len()
+    let count = out.len() / (w * n)
+    if parts[0].reversible {
+        let got: Vec<Vec<i32>> = []
+        for p in parts {
+            let v = Vec.filled<i32>(w * count, 0)
+            if p.filtered { group53(p.out, p.low, strips, first, mut v) } else { copy_i(mut v, p.low.i.view_of()[first * w..(first + count) * w]) }
+            got.push(v)
+        }
+        if n == 1 { plain_i(got[0], depths[0], mut out) } else { mix_i(got[0], got[1], got[2], w, depths, mut out) }
+    } else {
+        let got: Vec<Vec<f32>> = []
+        for p in parts {
+            let v = Vec.filled<f32>(w * count, 0.0)
+            if p.filtered { group97(p.out, p.low, strips, first, mut v) } else { copy_f(mut v, p.low.f.view_of()[first * w..(first + count) * w]) }
+            got.push(v)
+        }
+        if n == 1 { plain_f(got[0], depths[0], mut out) } else { mix_f(got[0], got[1], got[2], w, depths, mut out) }
+    }
+}
+
+/// Rounds to the nearest integer, ties to even, for magnitudes below 2^22.
+const ROUNDER: f32 = 12582912.0
+
+@inline(always)
+@overflow(wrap)
+priv fn round8(v: simd<f32, 8>) -> simd<i32, 8> {
+    std.simd.f32x8.to_i32((std.simd.f32x8.clamp(v, -4000000.0, 4000000.0) + std.simd.f32x8.splat(ROUNDER)) - std.simd.f32x8.splat(ROUNDER))
+}
+
+/// How samples become bytes: add `bias`, clamp to `0..=max`, then scale.
+@derive(Copy)
+priv struct Depth { bias: i32, max: i32, down: i32, up: bool, bits: u64, wide: bool }
+
+priv fn depth_of(c: Comp, raw: bool) -> Depth {
+    let bits = std.num.min(c.bits, 30)
+    let max = (1i32 << bits.to_i32()) - 1
+    // Signed samples are shifted to be shown, as unsigned ones are by the standard.
+    Depth { bias: 1i32 << (bits.to_i32() - 1), max, down: if raw || bits <= 8 { 0 } else { (bits - 8).to_i32() }, up: !raw && bits < 8, bits, wide: c.bits > 22 }
+}
+
+/// Sixteen samples to bytes.
+@inline(always)
+@overflow(wrap)
+priv fn Depth.bytes16(q: Depth, v0: simd<i32, 8>, v1: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let bias = std.simd.i32x8.splat(q.bias)
+    let sh = std.simd.i32x8.splat(q.down)
+    let a = std.simd.i32x8.clamp(v0 + bias, 0, q.max) >> sh
+    let b = std.simd.i32x8.clamp(v1 + bias, 0, q.max) >> sh
+    if q.up {
+        let p = a.to_array(); let r = b.to_array()
+        for k in 0..8u64 { dst[at + k] = to_byte(p[k].to_u64(), q.bits); dst[at + 8 + k] = to_byte(r[k].to_u64(), q.bits) }
+        return
+    }
+    pack16(std.simd.i32x8.min(a, std.simd.i32x8.splat(255)), std.simd.i32x8.min(b, std.simd.i32x8.splat(255))).store(mut dst, at)
+}
+
+/// The low bytes of sixteen lanes.
+@inline(always)
+priv fn pack16(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u8, 16> {
+    let mem: [u8; 64] = [0; 64]
+    a.store(mut mem, 0)
+    b.store(mut mem, 32)
+    let z: u8 = 255
+    std.simd.u8x16.load(mem, 0).swizzle(std.simd.u8x16.from_array([0, 4, 8, 12, z, z, z, z, z, z, z, z, z, z, z, z]))
+        | std.simd.u8x16.load(mem, 16).swizzle(std.simd.u8x16.from_array([z, z, z, z, 0, 4, 8, 12, z, z, z, z, z, z, z, z]))
+        | std.simd.u8x16.load(mem, 32).swizzle(std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, 0, 4, 8, 12, z, z, z, z]))
+        | std.simd.u8x16.load(mem, 48).swizzle(std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, z, z, z, z, 0, 4, 8, 12]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Depth.byte(q: Depth, v: i32) -> u8 {
+    let a = std.num.clamp(v + q.bias, 0, q.max) >> q.down
+    if q.up { to_byte(a.to_u64(), q.bits) } else { std.num.min(a, 255).to_u8() }
+}
+
+@inline
+priv fn round1(v: f32) -> i32 { ((std.f32.clamp(v, -4000000.0, 4000000.0) + ROUNDER) - ROUNDER).to_i32() }
+
+@overflow(wrap)
+priv fn plain_i(src: [i32], q: Depth, mut out: [u8]) {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 16 <= n { q.bytes16(std.simd.i32x8.load_slice(src, x), std.simd.i32x8.load_slice(src, x + 8), mut out, x); x += 16 }
+    while x < n { out[x] = q.byte(src[x]); x += 1 }
+}
+
+@overflow(wrap)
+priv fn plain_f(src: [f32], q: Depth, mut out: [u8]) {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 16 <= n { q.bytes16(round8(std.simd.f32x8.load_slice(src, x)), round8(std.simd.f32x8.load_slice(src, x + 8)), mut out, x); x += 16 }
+    while x < n { out[x] = q.byte(round1(src[x])); x += 1 }
+}
+
+/// Eight pixels of the inverse reversible transform (G.2).
+@inline(always)
+@overflow(wrap)
+priv fn rct8(a: [i32], b: [i32], c: [i32], x: u64) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let u = std.simd.i32x8.load_slice(b, x)
+    let v = std.simd.i32x8.load_slice(c, x)
+    let g = std.simd.i32x8.load_slice(a, x) - ((u + v) >> std.simd.i32x8.splat(2))
+    (v + g, g, u + g)
+}
+
+/// Eight pixels of the inverse irreversible transform (G.3), rounded.
+@inline(always)
+@overflow(wrap)
+priv fn ict8(a: [f32], b: [f32], c: [f32], x: u64) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let y = std.simd.f32x8.load_slice(a, x)
+    let u = std.simd.f32x8.load_slice(b, x)
+    let v = std.simd.f32x8.load_slice(c, x)
+    (round8(y + v * std.simd.f32x8.splat(1.402)),
+        round8(y - u * std.simd.f32x8.splat(0.34413) - v * std.simd.f32x8.splat(0.71414)),
+        round8(y + u * std.simd.f32x8.splat(1.772)))
+}
+
+/// Inverse RCT for whole rows.
+@overflow(wrap)
+priv fn mix_i(p0: [i32], p1: [i32], p2: [i32], w: u64, q: [Depth; 3], mut out: [u8]) {
+    for r in 0..out.len() / (w * 3) {
+        let a = p0[r * w..(r + 1) * w]
+        let b = p1[r * w..(r + 1) * w]
+        let c = p2[r * w..(r + 1) * w]
+        let to = r * w * 3
+        let x: u64 = 0
+        while x + 16 <= w {
+            let (r0, g0, b0) = rct8(a, b, c, x)
+            let (r1, g1, b1) = rct8(a, b, c, x + 8)
+            q[0].bytes16(r0, r1, mut out, to + x)
+            q[1].bytes16(g0, g1, mut out, to + w + x)
+            q[2].bytes16(b0, b1, mut out, to + w * 2 + x)
+            x += 16
+        }
+        while x < w {
+            let g = a[x] - ((b[x] + c[x]) >> 2)
+            out[to + x] = q[0].byte(c[x] + g)
+            out[to + w + x] = q[1].byte(g)
+            out[to + w * 2 + x] = q[2].byte(b[x] + g)
+            x += 1
+        }
+    }
+}
+
+/// Inverse ICT for whole rows.
+@overflow(wrap)
+priv fn mix_f(p0: [f32], p1: [f32], p2: [f32], w: u64, q: [Depth; 3], mut out: [u8]) {
+    for r in 0..out.len() / (w * 3) {
+        let a = p0[r * w..(r + 1) * w]
+        let b = p1[r * w..(r + 1) * w]
+        let c = p2[r * w..(r + 1) * w]
+        let to = r * w * 3
+        let x: u64 = 0
+        while x + 16 <= w {
+            let (r0, g0, b0) = ict8(a, b, c, x)
+            let (r1, g1, b1) = ict8(a, b, c, x + 8)
+            q[0].bytes16(r0, r1, mut out, to + x)
+            q[1].bytes16(g0, g1, mut out, to + w + x)
+            q[2].bytes16(b0, b1, mut out, to + w * 2 + x)
+            x += 16
+        }
+        while x < w {
+            out[to + x] = q[0].byte(round1(a[x] + c[x] * 1.402))
+            out[to + w + x] = q[1].byte(round1(a[x] - b[x] * 0.34413 - c[x] * 0.71414))
+            out[to + w * 2 + x] = q[2].byte(round1(a[x] + b[x] * 1.772))
+            x += 1
+        }
+    }
+}
+
+/// What one output channel shows.
+@derive(Copy)
+priv struct Source { comp: u64, column: u64, palette: bool }
+
+/// Puts channels in order (I.5.3.4 to I.5.3.6) and interleaves the rows.
+priv fn finish(file: File, s: Stream, options: Options, paletted: bool, outs: Vec<TileOut>) -> Image needs { std.tasks.Tasks } fails { Error } {
+    let n = s.comps.len()
+    let channels: Vec<Source> = []
+    if paletted {
+        for m in file.maps { if m.comp < n && (!m.palette || m.column < file.columns) { channels.push(Source { comp: m.comp, column: m.column, palette: m.palette }) } }
+    } else { for c in 0..n { channels.push(Source { comp: c, column: 0, palette: false }) } }
+    if channels.is_empty() { fail .Malformed }
+    let alpha = false
+    let premultiplied = false
+    if !options.indexed && !file.channels.is_empty() {
+        let colours: Vec<(u64, Source)> = []
+        let opacity: Option<Source> = .None
+        for i in 0..channels.len() {
+            let kind: u64 = 0
+            let assoc = i + 1
+            for ch in file.channels { if ch.index == i { kind = ch.kind; assoc = ch.assoc } }
+            if kind == 0 { colours.push((if assoc == 0 || assoc == 65535 { i + 1 } else { assoc }, channels[i])) }
+            else if (kind == 1 || kind == 2) && opacity.is_none() { opacity = .Some(channels[i]); premultiplied = kind == 2 }
+        }
+        if !colours.is_empty() {
+            colours.sort_by { a, b => a.0.cmp(b.0) }
+            channels.clear()
+            for c in colours { channels.push(c.1) }
+            if opacity is .Some(o) { channels.push(o); alpha = true }
+        }
+    }
+    let w = s.out_w()
+    let h = s.out_h()
+    let count = channels.len()
+    if count > 64 { fail .Unsupported }
+    let data = Vec.filled<u8>(w * h * count, 0)
+    let grid = Vec.filled<u32>(s.across * s.down, 0)
+    for i in 0..outs.len() { grid[outs[i].index] = i.to_u32() + 1 }
+    let ycc = file.ycc && count - (if alpha { 1u64 } else { 0u64 }) == 3
+    if !data.is_empty() {
+        let rows = std.num.max(1, 262144 / (w * count))
+        let all = data.view_of_mut()
+        if w * h * count > 262144 { std.tasks.par_for_chunks_mut(mut all, rows * w * count) { g, mut part => join_rows(file, s, outs, grid, channels, ycc, w, g * rows, mut part) } }
+        else { all.chunks_mut_each(rows * w * count) { g, mut part => join_rows(file, s, outs, grid, channels, ycc, w, g * rows, mut part) } }
+    }
+    let space: Space = if file.space != .Unknown { file.space } else {
+        let k = count - (if alpha { 1u64 } else { 0u64 })
+        if k == 1 { Space.Gray } else if k == 3 { Space.Rgb } else if k == 4 { Space.Cmyk } else { Space.Unknown }
+    }
+    Image { w, h, comps: count, space, alpha, data, bits: s.comps[0].bits, premultiplied }
+}
+
+/// Output rows `first..`: gathers each component's row from the tiles, then interleaves.
+@overflow(wrap)
+priv fn join_rows(file: File, s: Stream, outs: Vec<TileOut>, grid: Vec<u32>, channels: Vec<Source>, ycc: bool, w: u64, first: u64, mut out: [u8]) {
+    let count = channels.len()
+    let line = w * count
+    let n = s.comps.len()
+    let (ux, uy) = s.unit()
+    let rows: Vec<Vec<u8>> = []
+    for _ in 0..n { rows.push(Vec.filled<u8>(w, 0)) }
+    let temp = Vec.filled<u8>(w + 1, 0)
+    let used: Vec<bool> = Vec.filled<bool>(n, false)
+    for c in channels { used[c.comp] = true }
+    for r in 0..out.len() / line {
+        for c in 0..n { if used[c] { gather(s, outs, grid, c, ux, uy, first + r, mut temp, mut rows[c]) } }
+        let flat = !channels.any({ c => c.palette })
+        if flat && count == 3 { weave3(rows[channels[0].comp], rows[channels[1].comp], rows[channels[2].comp], w, mut out[r * line..(r + 1) * line]) }
+        else if flat && count == 4 { weave4(rows[channels[0].comp], rows[channels[1].comp], rows[channels[2].comp], rows[channels[3].comp], w, mut out[r * line..(r + 1) * line]) }
+        else { for k in 0..count {
+            let src = rows[channels[k].comp].view_of()
+            if channels[k].palette {
+                let last = file.palette.len() / file.columns - 1
+                for x in 0..w { out[r * line + x * count + k] = file.palette[std.num.min(src[x].to_u64(), last) * file.columns + channels[k].column] }
+            } else { put_channel(src, w, count, k, mut out[r * line..(r + 1) * line]) }
+        } }
+        if ycc { sycc_row(count, w, mut out[r * line..(r + 1) * line]) }
+    }
+}
+
+@overflow(wrap)
+priv fn put_channel(src: [u8], w: u64, count: u64, k: u64, mut dst: [u8]) {
+    if count == 1 { let _ = dst.copy_from(src[0..w]); return }
+    for x in 0..w { dst[x * count + k] = src[x] }
+}
+
+@overflow(wrap)
+priv fn weave3(a: [u8], b: [u8], c: [u8], w: u64, mut dst: [u8]) {
+    let z: u8 = 255
+    let x: u64 = 0
+    while x + 16 <= w {
+        let p = std.simd.u8x16.load(a, x); let q = std.simd.u8x16.load(b, x); let r = std.simd.u8x16.load(c, x)
+        let o0 = p.swizzle(std.simd.u8x16.from_array([0, z, z, 1, z, z, 2, z, z, 3, z, z, 4, z, z, 5]))
+            | q.swizzle(std.simd.u8x16.from_array([z, 0, z, z, 1, z, z, 2, z, z, 3, z, z, 4, z, z]))
+            | r.swizzle(std.simd.u8x16.from_array([z, z, 0, z, z, 1, z, z, 2, z, z, 3, z, z, 4, z]))
+        let o1 = p.swizzle(std.simd.u8x16.from_array([z, z, 6, z, z, 7, z, z, 8, z, z, 9, z, z, 10, z]))
+            | q.swizzle(std.simd.u8x16.from_array([5, z, z, 6, z, z, 7, z, z, 8, z, z, 9, z, z, 10]))
+            | r.swizzle(std.simd.u8x16.from_array([z, 5, z, z, 6, z, z, 7, z, z, 8, z, z, 9, z, z]))
+        let o2 = p.swizzle(std.simd.u8x16.from_array([z, 11, z, z, 12, z, z, 13, z, z, 14, z, z, 15, z, z]))
+            | q.swizzle(std.simd.u8x16.from_array([z, z, 11, z, z, 12, z, z, 13, z, z, 14, z, z, 15, z]))
+            | r.swizzle(std.simd.u8x16.from_array([10, z, z, 11, z, z, 12, z, z, 13, z, z, 14, z, z, 15]))
+        o0.store(mut dst, x * 3)
+        o1.store(mut dst, x * 3 + 16)
+        o2.store(mut dst, x * 3 + 32)
+        x += 16
+    }
+    while x < w { dst[x * 3] = a[x]; dst[x * 3 + 1] = b[x]; dst[x * 3 + 2] = c[x]; x += 1 }
+}
+
+@overflow(wrap)
+priv fn weave4(a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mut dst: [u8]) {
+    let x: u64 = 0
+    while x + 16 <= w {
+        let (ab0, ab1) = zip16(std.simd.u8x16.load(a, x), std.simd.u8x16.load(c, x))
+        let (cd0, cd1) = zip16(std.simd.u8x16.load(b, x), std.simd.u8x16.load(d, x))
+        let (o0, o1) = zip16(ab0, cd0)
+        let (o2, o3) = zip16(ab1, cd1)
+        o0.store(mut dst, x * 4)
+        o1.store(mut dst, x * 4 + 16)
+        o2.store(mut dst, x * 4 + 32)
+        o3.store(mut dst, x * 4 + 48)
+        x += 16
+    }
+    while x < w { dst[x * 4] = a[x]; dst[x * 4 + 1] = b[x]; dst[x * 4 + 2] = c[x]; dst[x * 4 + 3] = d[x]; x += 1 }
+}
+
+@inline(always)
+priv fn zip16(x: simd<u8, 16>, y: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let a = x.to_array(); let b = y.to_array()
+    (std.simd.u8x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]),
+        std.simd.u8x16.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]]))
+}
+
+/// One full-size row of component `c`, repeating subsampled samples.
+@overflow(wrap)
+priv fn gather(s: Stream, outs: Vec<TileOut>, grid: Vec<u32>, c: u64, ux: u64, uy: u64, y: u64, mut temp: Vec<u8>, mut row: Vec<u8>) {
+    let dx = s.comps[c].dx
+    let dy = s.comps[c].dy
+    let cx0 = ceil_shift(ceil_div(s.x0, dx), s.reduce)
+    let cx1 = ceil_shift(ceil_div(s.x1, dx), s.reduce)
+    let cy0 = ceil_shift(ceil_div(s.y0, dy), s.reduce)
+    let cy1 = ceil_shift(ceil_div(s.y1, dy), s.reduce)
+    let w = row.len()
+    clear_u8(mut row)
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    // The component's row and columns behind each output pixel.
+    let plain = dx == ux && dy == uy
+    let oy = ceil_shift(ceil_div(s.y0, uy), s.reduce)
+    let ox = ceil_shift(ceil_div(s.x0, ux), s.reduce)
+    let cy = if plain { cy0 + y } else { std.num.clamp((oy + y) / dy, cy0, cy1 - 1) }
+    let cw = cx1 - cx0
+    if temp.len() < cw { temp = Vec.filled<u8>(cw, 0) }
+    // A tile starts at or above the reference row of its first sample, so one row of tiles has `cy`.
+    let tr = ((cy << s.reduce) * dy - s.ty) / s.th
+    if tr < s.down {
+        for tc in 0..s.across {
+            let i = grid[tr * s.across + tc]
+            if i == 0 { continue }
+            let t = outs[(i - 1).to_u64()]
+            let p = t.comps[c]
+            if p.w == 0 || cy < p.y0 || cy >= p.y0 + p.h { continue }
+            // Colour-transformed components share one buffer, three rows at a time.
+            let (at, src) = if c < 3 && t.comps[c].data.is_empty() || c == 0 && p.data.len() > p.w * p.h {
+                (((cy - p.y0) * 3 + c) * p.w, t.comps[0].data.view_of())
+            } else { ((cy - p.y0) * p.w, p.data.view_of()) }
+            let to = p.x0 - cx0
+            if plain { copy_u8(mut row[to..to + p.w], src[at..at + p.w]) } else { copy_u8(mut temp[to..to + p.w], src[at..at + p.w]) }
+        }
+    }
+    if plain { return }
+    for x in 0..w { row[x] = temp[std.num.clamp((ox + x) / dx, cx0, cx1 - 1) - cx0] }
+}
+
+@inline
+priv fn clear_u8(mut d: [u8]) { d.fill(0) }
+@inline
+priv fn copy_u8(mut d: [u8], s: [u8]) { let _ = d.copy_from(s) }
+
+/// sYCC to RGB in place (IEC 61966-2-1 amendment 1).
+@overflow(wrap)
+priv fn sycc_row(count: u64, w: u64, mut dst: [u8]) {
+    for x in 0..w {
+        let at = x * count
+        let y = dst[at].to_i32()
+        let b = dst[at + 1].to_i32() - 128
+        let r = dst[at + 2].to_i32() - 128
+        dst[at] = std.num.clamp(y + ((91881 * r + 32768) >> 16), 0, 255).to_u8()
+        dst[at + 1] = std.num.clamp(y + ((-22554 * b - 46802 * r + 32768) >> 16), 0, 255).to_u8()
+        dst[at + 2] = std.num.clamp(y + ((116130 * b + 32768) >> 16), 0, 255).to_u8()
+    }
+}

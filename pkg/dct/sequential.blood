@@ -1,0 +1,551 @@
+/// Baseline and extended sequential scans.
+///
+/// Blocks are decoded into parts: runs of whole MCUs in scan order. A long scan is decoded by
+/// several workers at once. With restart markers each worker takes whole intervals. Without them,
+/// workers start at guessed positions: Huffman decoding falls into step with the real stream after
+/// a few blocks, so once the decoder that came from the left reaches an MCU boundary the guesser
+/// also found, everything the guesser decoded from there on is right, up to a constant in each
+/// component's DC. When that never happens the left decoder just carries on, so the result is
+/// always the serial one.
+namespace dct
+
+/// Compressed bytes one worker takes per round.
+const PART_BYTES: u64 = 32768
+/// Scans shorter than this are decoded by one worker.
+const PARALLEL_BYTES: u64 = 98304
+/// Coefficients one serial round decodes before it hands them to the IDCT.
+const ROUND_COEFFS: u64 = 262144
+
+@derive(Copy)
+priv struct BlockPlan { slot: u64, comp: u64, dc: u64, ac: u64, bx: u64, by: u64 }
+
+/// How a scan's MCUs map to blocks.
+priv struct Plan {
+    blocks: [BlockPlan; 64],
+    count: u64,
+    /// Scan components; `last_block[slot]` is the slot's last block in an MCU.
+    slots: u64,
+    last_block: [u64; 4],
+    mcus_x: u64,
+    total: u64,
+    /// MCU rows of this scan in one MCU row of the frame.
+    rows: u64,
+}
+
+/// Decoded MCUs in scan order. Flat blocks are common, so only blocks with AC coefficients take one
+/// of the 64-coefficient `slots`: `slot` says which. The one after the last in use is always zero.
+priv struct Part {
+    coeffs: Vec<i16>,
+    used: u64,
+    dc: Vec<i16>,
+    slot: Vec<u32>,
+    last: Vec<u8>,
+    /// Bit position each MCU started at.
+    starts: Vec<u64>,
+    count: u64,
+    bits: Bits,
+    pred: [i32; 4],
+    /// Work order: decode until `stop` (a bit position) or `want` MCUs, or intervals `from..to`.
+    stop: u64,
+    want: u64,
+    from: u64,
+    to: u64,
+}
+
+/// Blocks `from..from + count` of a part, which are blocks `first..` of the scan. `dc_add` goes on
+/// top of each scan component's DC terms.
+@derive(Copy)
+priv struct Piece { part: u64, from: u64, count: u64, first: u64, dc_add: [i32; 4] }
+
+priv fn Part.new() -> Part {
+    Part { coeffs: [], used: 0, dc: [], slot: [], last: [], starts: [], count: 0, bits: Bits { bits: 0, count: 0, at: 0 }, pred: [0; 4], stop: 0, want: 0, from: 0, to: 0 }
+}
+
+priv fn Part.restart(mut p: Part, d: [u8], pos: u64) {
+    p.empty()
+    p.bits = Bits.at_bit(d, pos)
+    p.pred = [0; 4]
+}
+
+/// Forgets the MCUs but not where the reader is.
+priv fn Part.empty(mut p: Part) {
+    p.count = 0
+    p.used = 0
+    if !p.coeffs.is_empty() { clear_slot(mut p.coeffs, 0) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clear_slot(mut c: [i16], at: u64) {
+    let zero = std.simd.i16x16.splat(0)
+    for z in 0..4u64 { zero.store_slice(mut c, at * 64 + z * 16) }
+}
+
+/// Makes room for `more` MCUs of `blocks` blocks.
+priv fn Part.reserve(mut p: Part, more: u64, blocks: u64) {
+    let slots = p.used + more * blocks + 1
+    if slots * 64 > p.coeffs.len() {
+        let grown = Vec.filled<i16>(std.num.max(slots * 64, p.coeffs.len() * 2), 0)
+        if p.used > 0 { grown.items.copy_from_slice(0, p.coeffs, 0, p.used * 64) }
+        p.coeffs = grown
+    }
+    let need = p.count + more
+    if need <= p.starts.len() { return }
+    let cap = std.num.max(need, p.starts.len() * 2)
+    let dc = Vec.filled<i16>(cap * blocks, 0)
+    let slot = Vec.filled<u32>(cap * blocks, 0)
+    let last = Vec.filled<u8>(cap * blocks, 0)
+    let starts = Vec.filled<u64>(cap, 0)
+    if p.count > 0 {
+        dc.items.copy_from_slice(0, p.dc, 0, p.count * blocks)
+        slot.items.copy_from_slice(0, p.slot, 0, p.count * blocks)
+        last.items.copy_from_slice(0, p.last, 0, p.count * blocks)
+        starts.items.copy_from_slice(0, p.starts, 0, p.count)
+    }
+    p.dc = dc
+    p.slot = slot
+    p.last = last
+    p.starts = starts
+}
+
+/// Appends `n` MCUs of zero blocks: what libjpeg shows for data that is missing.
+priv fn Part.push_blank(mut p: Part, n: u64, blocks: u64) {
+    if n == 0 { return }
+    p.reserve(n, blocks)
+    let a = p.count * blocks
+    let b = (p.count + n) * blocks
+    for i in a..b { p.dc[i] = 0; p.last[i] = 0; p.slot[i] = 0 }
+    p.count += n
+}
+
+/// One block, its AC coefficients into `c`, which is all zeros. Returns the reader, the new DC and
+/// the last coefficient's index.
+@inline(always)
+@overflow(wrap)
+priv fn decode_block(d: [u8], dc: view Huffman, ac: view Huffman, b_in: Bits, pred: i32, mut c: [i16]) -> (Bits, i32, u64) {
+    let (diff, b) = dc_diff(dc, refill(d, b_in))
+    let value = pred + diff
+    let k: u64 = 1
+    let last: u64 = 0
+    while k < 64 {
+        if b.count < 32 { b = refill(d, b) }
+        let e = ac.look[b.bits >> 53]
+        if (e & (NO_VALUE | SPLIT)) == 0 {
+            b = b.skip((e & 63).to_u64())
+            k += ((e >> 8) & 15).to_u64()
+            c[NATURAL[k & 127].to_u64()] = (e >> 16).to_i16()
+            last = k
+            k += 1
+            continue
+        }
+        if (e & NO_VALUE) != 0 {
+            b = b.skip((e & 63).to_u64())
+            if (e & 0xf00) != 0xf00 { break }
+            k += 16
+            continue
+        }
+        let s = symbol_of(ac, e, b.bits)
+        b = b.skip(s >> 8)
+        let run = (s >> 4) & 15
+        let size = s & 15
+        if size == 0 {
+            if run != 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        c[NATURAL[k & 127].to_u64()] = extend(b.bits >> (64 - size), size).to_i16()
+        b = b.skip(size)
+        last = k
+        k += 1
+    }
+    (b, value, std.num.min(last, 63))
+}
+
+/// Decodes MCUs onto the end of `p` until `want` more are there, the reader reaches bit `until`, or
+/// the data runs out.
+@overflow(wrap)
+priv fn decode_mcus(d: [u8], dec: Decoder, plan: Plan, mut p: Part, want: u64, until: u64) {
+    let blocks = plan.count
+    let left = want
+    let stop = std.num.min(until, d.len() * 8 + 1)
+    while left > 0 {
+        let batch = std.num.min(left, 256)
+        p.reserve(batch, blocks)
+        let base = p.count * blocks
+        let coeffs = p.coeffs.items.slice_mut(p.used * 64, (p.used + batch * blocks + 1) * 64)
+        let dcs = p.dc.items.slice_mut(base, base + batch * blocks)
+        let slots = p.slot.items.slice_mut(base, base + batch * blocks)
+        let slot0 = p.used.to_u32()
+        let used: u64 = 0
+        let last = p.last.items.slice_mut(base, base + batch * blocks)
+        let starts = p.starts.items.slice_mut(p.count, p.count + batch)
+        let b = p.bits
+        let pred = p.pred
+        let done: u64 = 0
+        let at: u64 = 0
+        while done < batch && b.pos() < stop {
+            starts[done] = b.pos()
+            for j in 0..blocks {
+                let bp = plan.blocks[j & 63]
+                let slot = bp.slot & 3
+                let (nb, value, k) = decode_block(d, dec.dc[bp.dc], dec.ac[bp.ac], b, pred[slot], mut coeffs[used * 64..used * 64 + 64])
+                b = nb
+                pred[slot] = value
+                last[at] = k.to_u8()
+                dcs[at] = value.to_i16()
+                slots[at] = slot0 + used.to_u32()
+                if k != 0 {
+                    used += 1
+                    clear_slot(mut coeffs, used)
+                }
+                at += 1
+            }
+            done += 1
+        }
+        p.bits = b
+        p.pred = pred
+        p.count += done
+        p.used += used
+        left -= done
+        if done < batch { return }
+    }
+}
+
+priv fn make_plan(dec: Decoder, scan: Scan) -> Plan {
+    let plan = Plan { blocks: [BlockPlan { slot: 0, comp: 0, dc: 0, ac: 0, bx: 0, by: 0 }; 64], count: 0, slots: scan.comps.len(), last_block: [0; 4], mcus_x: dec.mcus_x, total: 0, rows: 1 }
+    let lone = scan.comps.len() == 1
+    for slot in 0..scan.comps.len() {
+        let sc = scan.comps[slot]
+        let (h, v) = if lone { (1u64, 1u64) } else { (dec.comps[sc.comp].h, dec.comps[sc.comp].v) }
+        for by in 0..v {
+            for bx in 0..h {
+                plan.blocks[plan.count & 63] = BlockPlan { slot, comp: sc.comp, dc: sc.dc, ac: sc.ac, bx, by }
+                plan.last_block[slot] = plan.count
+                plan.count += 1
+            }
+        }
+    }
+    if lone {
+        let c = scan.comps[0].comp
+        plan.mcus_x = dec.comps[c].real_x
+        plan.total = dec.comps[c].real_x * dec.comps[c].real_y
+        plan.rows = dec.comps[c].v
+    } else {
+        plan.total = dec.mcus_x * dec.mcus_y
+    }
+    plan
+}
+
+/// Decodes a sequential scan and writes its samples into `planes`. `ecs` is its cleaned data.
+pub fn sequential_scan(ecs: Entropy, dec: Decoder, scan: Scan, mut planes: Vec<u8>) needs { std.tasks.Tasks } {
+    let plan = make_plan(dec, scan)
+    if plan.count > 64 || plan.total == 0 { return }
+    let width = std.num.min(std.tasks.Tasks.width(), 64)
+    if ecs.data.len() >= PARALLEL_BYTES && width > 1 {
+        if dec.restart > 0 {
+            if ecs.in_order(dec.restart, plan.total) { by_intervals(ecs, dec, plan, width, mut planes); return }
+        } else if ecs.segs.len() == 1 {
+            by_guessing(ecs.data, dec, plan, width, mut planes)
+            return
+        }
+    }
+    serially(ecs, dec, plan, mut planes)
+}
+
+/// Every restart interval is where it should be: hand them out.
+priv fn by_intervals(ecs: Entropy, dec: Decoder, plan: Plan, width: u64, mut planes: Vec<u8>) needs { std.tasks.Tasks } {
+    let every = dec.restart
+    let parts: Vec<Part> = []
+    let pieces: Vec<Piece> = []
+    for _ in 0..width * 2 { parts.push(Part.new()) }
+    let next: u64 = 0
+    while next < ecs.segs.len() {
+        let used: u64 = 0
+        pieces.clear()
+        while used < parts.len() && next < ecs.segs.len() {
+            let from = next
+            let bytes: u64 = 0
+            while next < ecs.segs.len() && bytes < PART_BYTES { bytes += ecs.segs[next].end - ecs.segs[next].start; next += 1 }
+            parts[used].from = from
+            parts[used].to = next
+            let mcu = from * every
+            pieces.push(Piece { part: used, from: 0, count: (std.num.min(plan.total, next * every) - mcu) * plan.count, first: mcu * plan.count, dc_add: [0; 4] })
+            used += 1
+        }
+        let busy = parts.items.slice_mut(0, used)
+        std.tasks.par_for_chunks_mut(mut busy, 1) { _, mut ps =>
+            ps[0].empty()
+            for i in ps[0].from..ps[0].to {
+                let d = ecs.seg(i)
+                let n = std.num.min(every, plan.total - i * every)
+                let goal = ps[0].count + n
+                ps[0].bits = Bits.at_bit(d, 0)
+                ps[0].pred = [0; 4]
+                decode_mcus(d, dec, plan, mut ps[0], n, std.u64.MAX)
+                let missing = goal - ps[0].count
+                ps[0].push_blank(missing, plan.count)
+            }
+        }
+        place(dec, plan, parts, pieces, mut planes)
+    }
+}
+
+/// Whether every block of an MCU is read with the same two tables.
+priv fn Plan.uniform(p: Plan) -> bool {
+    for j in 1..p.count { if p.blocks[j & 63].dc != p.blocks[0].dc || p.blocks[j & 63].ac != p.blocks[0].ac { return false } }
+    true
+}
+
+/// One long stretch of data without restart markers.
+///
+/// With one pair of tables for all components (common in CMYK files) nothing in the data says which
+/// component a block belongs to, and a guesser that starts on the wrong one never finds out. So
+/// blocks are then decoded as if they were MCUs of their own with one chain of DC terms, and
+/// `sort_dc` hands out the differences afterwards.
+priv fn by_guessing(d: [u8], dec: Decoder, whole: Plan, width: u64, mut planes: Vec<u8>) needs { std.tasks.Tasks } {
+    let plan = whole.clone()
+    let loose = whole.count > 1 && whole.uniform()
+    if loose {
+        plan.blocks[0].slot = 0
+        plan.count = 1
+        plan.slots = 1
+        plan.last_block = [0; 4]
+        plan.total = whole.total * whole.count
+    }
+    let parts: Vec<Part> = []
+    let pieces: Vec<Piece> = []
+    for _ in 0..width * 2 { parts.push(Part.new()) }
+    let blocks = plan.count
+    let end = d.len() * 8
+    let pos: u64 = 0
+    let pred: [i32; 4] = [0; 4]
+    let sorter = Sorter { chain: 0, pred: [0; 4] }
+    // MCUs done so far, then MCUs done in this round.
+    let mcu: u64 = 0
+    while mcu < plan.total && pos <= end {
+        pieces.clear()
+        let left = plan.total - mcu
+        let bytes = d.len() - std.num.min(pos / 8, d.len())
+        let used = std.num.clamp((bytes + PART_BYTES / 2) / PART_BYTES, 1, parts.len())
+        let step = if used < parts.len() { bytes / used } else { PART_BYTES }
+        for i in 0..used {
+            parts[i].restart(d, if i == 0 { pos } else { (pos / 8 + i * step) * 8 })
+            parts[i].stop = if i + 1 == used && used < parts.len() { end + 1 } else { (pos / 8 + (i + 1) * step) * 8 }
+        }
+        parts[0].pred = pred
+        let busy = parts.items.slice_mut(0, used)
+        std.tasks.par_for_chunks_mut(mut busy, 1) { _, mut ps =>
+            let stop = ps[0].stop
+            decode_mcus(d, dec, plan, mut ps[0], left, stop)
+        }
+        // Follow the real stream from part to part.
+        let cur: u64 = 0
+        let from: u64 = 0
+        let add: [i32; 4] = [0; 4]
+        let taken: u64 = 0
+        for next in 1..used + 1 {
+            // Let the current part run on until it meets the next one's boundaries.
+            let met: Option<u64> = .None
+            if next < used {
+                let j: u64 = 0
+                while parts[cur].count - from < left - taken {
+                    let at = parts[cur].bits.pos()
+                    if at >= parts[next].stop { break }
+                    while j < parts[next].count && parts[next].starts[j] < at { j += 1 }
+                    if j < parts[next].count && parts[next].starts[j] == at { met = .Some(j); break }
+                    decode_mcus(d, dec, plan, mut parts[cur], 1, end + 1)
+                }
+                if met.is_none() && parts[cur].count - from < left - taken { continue }
+            }
+            let n = std.num.min(parts[cur].count - from, left - taken)
+            pieces.push(Piece { part: cur, from: from * blocks, count: n * blocks, first: (mcu + taken) * blocks, dc_add: add })
+            taken += n
+            pos = parts[cur].bits.pos()
+            for s in 0..4u64 { pred[s] = parts[cur].pred[s] + add[s] }
+            let .Some(j) = met else { break }
+            if taken == left { break }
+            for s in 0..plan.slots {
+                let guess = if j == 0 { 0i32 } else { parts[next].dc[(j - 1) * blocks + plan.last_block[s]].to_i32() }
+                add[s] = pred[s] - guess
+            }
+            cur = next
+            from = j
+        }
+        if loose { sort_dc(whole, mut parts, mut pieces, mut sorter) }
+        place(dec, whole, parts, pieces, mut planes)
+        mcu += taken
+        if taken == 0 { break }
+    }
+    // The MCU the data ended in still gets all its blocks, out of zero bits.
+    while loose && mcu < plan.total && mcu % whole.count != 0 {
+        parts[0].restart([], 0)
+        parts[0].pred = pred
+        decode_mcus([], dec, plan, mut parts[0], 1, 1)
+        pred = parts[0].pred
+        pieces.clear()
+        pieces.push(Piece { part: 0, from: 0, count: 1, first: mcu, dc_add: [0; 4] })
+        sort_dc(whole, mut parts, mut pieces, mut sorter)
+        place(dec, whole, parts, pieces, mut planes)
+        mcu += 1
+    }
+    // The data ended early: the rest is mid grey.
+    let at = mcu * blocks
+    let all = whole.total * whole.count
+    while at < all {
+        let n = std.num.min(all - at, std.num.max(whole.mcus_x * whole.count, ROUND_COEFFS / 64))
+        parts[0].empty()
+        parts[0].push_blank(n, 1)
+        pieces.clear()
+        pieces.push(Piece { part: 0, from: 0, count: n, first: at, dc_add: [0; 4] })
+        place(dec, whole, parts, pieces, mut planes)
+        at += n
+    }
+}
+
+/// The running sum over all blocks so far, and each component's own DC.
+@derive(Copy)
+priv struct Sorter { chain: i32, pred: [i32; 4] }
+
+/// Turns DC terms summed over all blocks into sums by component.
+@overflow(wrap)
+priv fn sort_dc(whole: Plan, mut parts: Vec<Part>, mut pieces: Vec<Piece>, mut st: Sorter) {
+    for pc in mut pieces {
+        let part = pc.part
+        let add = pc.dc_add[0]
+        let j = pc.first % whole.count
+        let dcs = parts[part].dc.items.slice_mut(pc.from, pc.from + pc.count)
+        for dc in mut dcs {
+            let sum = dc.to_i32() + add
+            let slot = whole.blocks[j & 63].slot & 3
+            st.pred[slot] += sum - st.chain
+            st.chain = sum
+            dc = st.pred[slot].to_i16()
+            j += 1
+            if j == whole.count { j = 0 }
+        }
+        pc.dc_add = [0; 4]
+    }
+}
+
+/// One worker, following restart markers wherever they turn up.
+priv fn serially(ecs: Entropy, dec: Decoder, plan: Plan, mut planes: Vec<u8>) needs { std.tasks.Tasks } {
+    let blocks = plan.count
+    let round = plan.mcus_x * std.num.max(1, ROUND_COEFFS / (plan.mcus_x * blocks * 64))
+    let parts: Vec<Part> = [Part.new()]
+    let pieces: Vec<Piece> = []
+    let cursor = Cursor.new()
+    let mcu: u64 = 0
+    let left_in = if dec.restart > 0 { dec.restart } else { std.u64.MAX }
+    parts[0].restart(ecs.seg(cursor.seg), 0)
+    while mcu < plan.total {
+        let want = std.num.min(round, plan.total - mcu)
+        parts[0].empty()
+        while parts[0].count < want {
+            if left_in == 0 {
+                cursor.restart(ecs)
+                parts[0].bits = Bits.at_bit(cursor.data(ecs), 0)
+                parts[0].pred = [0; 4]
+                left_in = dec.restart
+            }
+            let before = parts[0].count
+            let n = std.num.min(want - before, left_in)
+            if !(cursor.empty && cursor.dry) { decode_mcus(cursor.data(ecs), dec, plan, mut parts[0], n, std.u64.MAX) }
+            let got = parts[0].count - before
+            if got < n {
+                // Markers nobody announced with DRI still split the data.
+                if dec.restart == 0 && !cursor.empty && cursor.seg + 1 < ecs.segs.len() {
+                    cursor.seg += 1
+                    parts[0].bits = Bits.at_bit(ecs.seg(cursor.seg), 0)
+                    parts[0].pred = [0; 4]
+                    continue
+                }
+                cursor.dry = true
+                parts[0].push_blank(n - got, blocks)
+            }
+            if dec.restart > 0 { left_in -= n }
+        }
+        pieces.clear()
+        pieces.push(Piece { part: 0, from: 0, count: want * blocks, first: mcu * blocks, dc_add: [0; 4] })
+        place(dec, plan, parts, pieces, mut planes)
+        mcu += want
+    }
+}
+
+/// Runs the IDCT over every block in `pieces` (consecutive, in order) into the planes.
+priv fn place(dec: Decoder, plan: Plan, parts: Vec<Part>, pieces: Vec<Piece>, mut planes: Vec<u8>) needs { std.tasks.Tasks } {
+    if pieces.is_empty() { return }
+    let first = pieces[0].first
+    let final = pieces[pieces.len() - 1].first + pieces[pieces.len() - 1].count
+    if final <= first { return }
+    let per = plan.mcus_x * plan.rows * plan.count
+    let r0 = first / per
+    let r1 = std.num.min((final - 1) / per + 1, dec.mcus_y)
+    if r0 >= r1 { return }
+    let area = planes.items.slice_mut(r0 * dec.strip, r1 * dec.strip)
+    if final - first < 2048 {
+        area.chunks_mut_each(dec.strip) { r, mut strip => place_row_of(dec, plan, parts, pieces, r0 + r, per, mut strip) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut area, dec.strip) { r, mut strip => place_row_of(dec, plan, parts, pieces, r0 + r, per, mut strip) }
+    }
+}
+
+priv fn place_row_of(dec: Decoder, plan: Plan, parts: Vec<Part>, pieces: Vec<Piece>, r: u64, per: u64, mut strip: [u8]) {
+    for pc in pieces {
+        let a = std.num.max(pc.first, r * per)
+        let b = std.num.min(pc.first + pc.count, (r + 1) * per)
+        if a < b { place_run(dec, plan, parts[pc.part], pc, a, b, r * plan.mcus_x * plan.rows, mut strip) }
+    }
+}
+
+/// How many sample rows the data covers, when nothing says how tall the image is.
+pub fn count_rows(ecs: Entropy, dec: Decoder, scan: Scan) -> u64 {
+    let plan = make_plan(dec, scan)
+    let per = if plan.slots == 1 { div_up(dec.w * dec.comps[scan.comps[0].comp].h, 8 * dec.hmax) } else { div_up(dec.w, 8 * dec.hmax) }
+    let tall = if plan.slots == 1 { div_up(8 * dec.vmax, dec.comps[scan.comps[0].comp].v) } else { 8 * dec.vmax }
+    let count: u64 = 0
+    let part = Part.new()
+    for i in 0..ecs.segs.len() {
+        let d = ecs.seg(i)
+        part.restart(d, 0)
+        while count < per * 8192 {
+            part.empty()
+            decode_mcus(d, dec, plan, mut part, 256, std.u64.MAX)
+            count += part.count
+            if part.count < 256 { break }
+        }
+    }
+    count / std.num.max(per, 1) * tall
+}
+
+/// Blocks `a..b` of the scan, all in one strip that starts at MCU `origin`.
+@overflow(wrap)
+priv fn place_run(dec: Decoder, plan: Plan, part: Part, pc: Piece, a: u64, b: u64, origin: u64, mut strip: [u8]) {
+    let deep = dec.precision > 8
+    let n = plan.count
+    let lone = plan.slots == 1
+    let coeffs = part.coeffs.view_of()
+    let last = part.last.view_of()
+    let slots = part.slot.view_of()
+    let dcs = part.dc.view_of()
+    for j in 0..n {
+        let bp = plan.blocks[j & 63]
+        let comp = dec.comps[bp.comp]
+        let add = pc.dc_add[bp.slot & 3]
+        // The first MCU whose block `j` is in range.
+        let m = (a + n - 1 - j) / n
+        let at = pc.from + m * n + j - pc.first
+        let stop = pc.from + b - pc.first
+        let row = (m - origin) / plan.mcus_x
+        let col = (m - origin) - row * plan.mcus_x
+        while at < stop {
+            let (bx, by) = if lone { (col, row) } else { (col * comp.h + bp.bx, bp.by) }
+            let k = slots[at].to_u64() * 64
+            idct(coeffs[k..k + 64], last[at].to_u64(), dcs[at].to_i32() + add, comp.quant, deep, comp.size, mut strip,
+                comp.offset + by * comp.size * comp.stride + bx * comp.size, comp.stride)
+            at += n
+            col += 1
+            if col == plan.mcus_x { col = 0; row += 1 }
+        }
+    }
+}

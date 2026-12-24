@@ -1,0 +1,237 @@
+/// The geometry of one tile (T.800 annex B): resolutions, subbands, precincts, code-blocks.
+namespace jpx
+
+pub struct Block {
+    /// Position inside its band.
+    pub x: u64, pub y: u64, pub w: u64, pub h: u64,
+    pub included: bool,
+    /// Magnitude bit planes the packet header says are all zero.
+    pub empty_planes: u64,
+    pub length_bits: u64,
+    pub passes: u64,
+    /// The first and last of its segments (`Segment`), plus one; 0 means none.
+    pub first: u32,
+    pub last: u32,
+}
+
+/// A stretch of coding passes that share one codeword. Its bytes are `chunks` linked by `next`.
+@derive(Copy)
+pub struct Segment { pub passes: u64, pub room: u64, pub bytes: u64, pub first: u32, pub last: u32, pub next: u32, pub cut: bool }
+
+@derive(Copy)
+pub struct Chunk { pub at: u64, pub len: u64, pub next: u32 }
+
+pub struct Band {
+    pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64,
+    /// 0 LL, 1 HL, 2 LH, 3 HH.
+    pub orient: u64,
+    /// Magnitude bit planes, guard bits included.
+    pub planes: u64,
+    pub step: f32,
+    /// Code-block grid: size exponents, first cell, cells across and down.
+    pub cbw: u64, pub cbh: u64, pub cx: u64, pub cy: u64, pub across: u64, pub down: u64,
+    pub blocks: Vec<Block>,
+}
+
+/// One band's share of a precinct: cells `x0..x1`, `y0..y1` of the block grid and two tag trees.
+pub struct Share { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64, pub inclusion: Tree, pub planes: Tree }
+
+pub struct Precinct {
+    /// Where the precinct starts on the reference grid, for position-ordered progressions.
+    pub x: u64, pub y: u64,
+    pub layers: u64,
+    /// Built when the first packet arrives.
+    pub shares: Vec<Share>,
+    pub built: bool,
+}
+
+pub struct Resolution {
+    pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64,
+    pub ppx: u64, pub ppy: u64,
+    pub across: u64, pub down: u64,
+    pub bands: Vec<Band>,
+    pub precincts: Vec<Precinct>,
+}
+
+pub struct TileComp {
+    pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64,
+    pub coding: Coding,
+    pub roi: u64,
+    pub res: Vec<Resolution>,
+}
+
+pub struct Layout {
+    pub comps: Vec<TileComp>,
+    pub segments: Vec<Segment>,
+    pub chunks: Vec<Chunk>,
+    /// The packet bytes the chunks point into, when a tile's parts had to be joined.
+    pub data: Vec<u8>,
+    /// Resolutions left out, and how many packets of the others are still to come.
+    pub reduce: u64,
+    pub missing: u64,
+}
+
+/// A tag tree (B.10.2). Level 0 holds the leaves.
+pub struct Tree { pub nodes: Vec<Node>, pub w: u64 }
+@derive(Copy)
+pub struct Node { pub value: u32, pub low: u32, pub parent: u32 }
+
+const UNKNOWN: u32 = 0x7fff_ffff
+
+pub fn Tree.new(w: u64, h: u64) -> Tree {
+    let t = Tree { nodes: [], w }
+    if w == 0 || h == 0 { return t }
+    let lw = w
+    let lh = h
+    let base: u64 = 0
+    while true {
+        let top = lw == 1 && lh == 1
+        let next = base + lw * lh
+        for y in 0..lh {
+            for x in 0..lw {
+                let parent = if top { std.u32.MAX } else { (next + (y / 2) * ((lw + 1) / 2) + x / 2).to_u32() }
+                t.nodes.push(Node { value: UNKNOWN, low: 0, parent })
+            }
+        }
+        if top { break }
+        base = next
+        lw = (lw + 1) / 2
+        lh = (lh + 1) / 2
+    }
+    t
+}
+
+/// More blocks or precincts than this in one tile is an attack, not an image.
+const MAX_CELLS: u64 = 1 << 24
+
+pub fn lay_out(s: Stream, t: Tile) -> Layout fails { Error } {
+    let col = t.index % s.across
+    let row = t.index / s.across
+    let tx0 = std.num.max(s.tx + col * s.tw, s.x0)
+    let ty0 = std.num.max(s.ty + row * s.th, s.y0)
+    let tx1 = std.num.min(s.tx + (col + 1) * s.tw, s.x1)
+    let ty1 = std.num.min(s.ty + (row + 1) * s.th, s.y1)
+    let out = Layout { comps: [], segments: [], chunks: [], data: [], reduce: s.reduce, missing: 0 }
+    let cells: u64 = 0
+    for c in 0..s.comps.len() {
+        let dx = s.comps[c].dx
+        let dy = s.comps[c].dy
+        let coding = t.params.coding[c].clone()
+        let quant = t.params.quant[c].clone()
+        let tc = TileComp { x0: ceil_div(tx0, dx), y0: ceil_div(ty0, dy), x1: ceil_div(tx1, dx), y1: ceil_div(ty1, dy), coding: coding.clone(), roi: t.params.roi[c], res: [] }
+        for r in 0..coding.levels + 1 {
+            let down = coding.levels - r
+            let ppx = (coding.precincts[r] & 15).to_u64()
+            let ppy = (coding.precincts[r] >> 4).to_u64()
+            // Above the lowest resolution, precincts of size 1 would halve to nothing.
+            if r > 0 && (ppx == 0 || ppy == 0) { fail .Malformed }
+            let res = Resolution {
+                x0: ceil_shift(tc.x0, down), y0: ceil_shift(tc.y0, down), x1: ceil_shift(tc.x1, down), y1: ceil_shift(tc.y1, down),
+                ppx, ppy, across: 0, down: 0, bands: [], precincts: [],
+            }
+            if res.x1 > res.x0 && res.y1 > res.y0 {
+                res.across = ceil_shift(res.x1, ppx) - (res.x0 >> ppx)
+                res.down = ceil_shift(res.y1, ppy) - (res.y0 >> ppy)
+            }
+            cells += res.across * res.down
+            if cells > MAX_CELLS { fail .TooBig }
+            for py in 0..res.down {
+                for px in 0..res.across {
+                    let x = std.num.max((((res.x0 >> ppx) + px) << ppx << down) * dx, tx0)
+                    let y = std.num.max((((res.y0 >> ppy) + py) << ppy << down) * dy, ty0)
+                    res.precincts.push(Precinct { x, y, layers: 0, shares: [], built: false })
+                }
+            }
+            let kinds: [u64; 3] = if r == 0 { [0, 0, 0] } else { [1, 2, 3] }
+            for k in 0..(if r == 0 { 1u64 } else { 3u64 }) {
+                let band = make_band(s, tc, coding, quant, c, r, kinds[k], ppx, ppy)
+                cells += band.across * band.down
+                if cells > MAX_CELLS { fail .TooBig }
+                res.bands.push(band)
+            }
+            tc.res.push(res)
+        }
+        out.comps.push(tc)
+    }
+    out
+}
+
+priv fn make_band(s: Stream, tc: TileComp, coding: Coding, quant: Quant, c: u64, r: u64, orient: u64, ppx: u64, ppy: u64) -> Band {
+    // Level of decomposition the band belongs to, and its offset on that level's grid.
+    let level = if r == 0 { coding.levels } else { coding.levels - r + 1 }
+    let ox = if level == 0 { 0u64 } else { (orient & 1) << (level - 1) }
+    let oy = if level == 0 { 0u64 } else { (orient >> 1) << (level - 1) }
+    let x0 = ceil_shift(tc.x0 - std.num.min(ox, tc.x0), level)
+    let y0 = ceil_shift(tc.y0 - std.num.min(oy, tc.y0), level)
+    let x1 = ceil_shift(tc.x1 - std.num.min(ox, tc.x1), level)
+    let y1 = ceil_shift(tc.y1 - std.num.min(oy, tc.y1), level)
+    let shrink = if r == 0 { 0u64 } else { 1u64 }
+    let cbw = std.num.min(coding.cbw, ppx - shrink)
+    let cbh = std.num.min(coding.cbh, ppy - shrink)
+    let b = if r == 0 { 0u64 } else { 3 * (r - 1) + orient }
+    // Quantization: explicit, or derived from the LL band's (E-5).
+    let step = if quant.kind == 1 { quant.steps[0].to_u64() } else if b < 97 { quant.steps[b].to_u64() } else { 0u64 }
+    let exponent = step >> 11
+    if quant.kind == 1 && r > 0 { exponent -= std.num.min(r - 1, exponent) }
+    let planes = quant.guard + exponent
+    planes -= std.num.min(planes, 1)
+    let size = if coding.reversible { 1.0f64 } else {
+        // The high-pass filters already carry the subband gain (see `wavelet.blood`).
+        (1.0f64 + (step & 2047).to_f64() / 2048.0f64) * pow2(s.comps[c].bits.to_i64() - exponent.to_i64())
+    }
+    let band = Band { x0, y0, x1, y1, orient, planes, step: size.to_f32(), cbw, cbh, cx: x0 >> cbw, cy: y0 >> cbh, across: 0, down: 0, blocks: [] }
+    if x1 > x0 && y1 > y0 {
+        band.across = ceil_shift(x1, cbw) - band.cx
+        band.down = ceil_shift(y1, cbh) - band.cy
+    }
+    band
+}
+
+priv fn pow2(n: i64) -> f64 {
+    let v = 1.0f64
+    for _ in 0..n.abs() { v = if n > 0 { v * 2.0f64 } else { v * 0.5f64 } }
+    v
+}
+
+/// Lists the band's blocks. Left until a packet needs them: a reduced decode never looks at most.
+priv fn fill_blocks(mut b: Band) {
+    if !b.blocks.is_empty() { return }
+    b.blocks.reserve(b.across * b.down)
+    for y in 0..b.down {
+        for x in 0..b.across {
+            let left = std.num.max((b.cx + x) << b.cbw, b.x0)
+            let top = std.num.max((b.cy + y) << b.cbh, b.y0)
+            let right = std.num.min((b.cx + x + 1) << b.cbw, b.x1)
+            let bottom = std.num.min((b.cy + y + 1) << b.cbh, b.y1)
+            b.blocks.push(Block { x: left - b.x0, y: top - b.y0, w: right - left, h: bottom - top, included: false, empty_planes: 0, length_bits: 3, passes: 0, first: 0, last: 0 })
+        }
+    }
+}
+
+/// Finds which blocks belong to precinct `p` and builds its tag trees.
+pub fn build_precinct(mut res: Resolution, r: u64, p: u64) {
+    let px = p % res.across
+    let py = p / res.across
+    let shrink = if r == 0 { 0u64 } else { 1u64 }
+    res.precincts[p].built = true
+    for b in mut res.bands {
+        fill_blocks(mut b)
+        // The precinct's rectangle on the band's own grid.
+        let ex = res.ppx - shrink
+        let ey = res.ppy - shrink
+        let left = std.num.max(((res.x0 >> res.ppx) + px) << ex, b.x0)
+        let top = std.num.max(((res.y0 >> res.ppy) + py) << ey, b.y0)
+        let right = std.num.min(((res.x0 >> res.ppx) + px + 1) << ex, b.x1)
+        let bottom = std.num.min(((res.y0 >> res.ppy) + py + 1) << ey, b.y1)
+        let share = Share { x0: 0, y0: 0, x1: 0, y1: 0, inclusion: Tree { nodes: [], w: 0 }, planes: Tree { nodes: [], w: 0 } }
+        if right > left && bottom > top && b.across > 0 && b.down > 0 {
+            share.x0 = (left >> b.cbw) - b.cx
+            share.y0 = (top >> b.cbh) - b.cy
+            share.x1 = ceil_shift(right, b.cbw) - b.cx
+            share.y1 = ceil_shift(bottom, b.cbh) - b.cy
+            share.inclusion = Tree.new(share.x1 - share.x0, share.y1 - share.y0)
+            share.planes = Tree.new(share.x1 - share.x0, share.y1 - share.y0)
+        }
+        res.precincts[p].shares.push(share)
+    }
+}

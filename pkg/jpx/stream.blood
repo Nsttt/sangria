@@ -1,0 +1,306 @@
+/// The codestream's main and tile-part headers (T.800 annex A).
+namespace jpx
+
+@derive(Copy)
+pub struct Comp {
+    pub bits: u64,
+    pub signed: bool,
+    pub dx: u64,
+    pub dy: u64,
+}
+
+/// COD or COC, minus what applies to all components.
+pub struct Coding {
+    pub levels: u64,
+    /// Code-block size exponents.
+    pub cbw: u64,
+    pub cbh: u64,
+    pub style: u64,
+    pub reversible: bool,
+    /// Precinct size exponents by resolution, `x | y << 4`.
+    pub precincts: [u8; 33],
+}
+
+/// QCD or QCC: exponents and mantissas by subband.
+pub struct Quant { pub kind: u64, pub guard: u64, pub steps: [u16; 97], pub count: u64 }
+
+@derive(Copy)
+pub struct Change { pub res0: u64, pub comp0: u64, pub layer1: u64, pub res1: u64, pub comp1: u64, pub order: u64 }
+
+/// Parameters one tile (or the main header) sets.
+pub struct Params {
+    pub order: u64,
+    pub layers: u64,
+    pub mct: bool,
+    pub sop: bool,
+    pub eph: bool,
+    pub coding: Vec<Coding>,
+    pub quant: Vec<Quant>,
+    pub roi: Vec<u64>,
+    pub changes: Vec<Change>,
+    /// Which components a COC, QCC of this header fixed, against a later COD, QCD.
+    pub own_coding: Vec<bool>,
+    pub own_quant: Vec<bool>,
+}
+
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64 }
+
+pub struct Tile {
+    pub index: u64,
+    pub params: Params,
+    /// Packet data of each tile-part.
+    pub parts: Vec<Span>,
+    /// PPT or PPM packet headers.
+    pub headers: Vec<u8>,
+    pub packed: bool,
+}
+
+pub struct Stream {
+    pub x1: u64, pub y1: u64, pub x0: u64, pub y0: u64,
+    pub tw: u64, pub th: u64, pub tx: u64, pub ty: u64,
+    pub across: u64, pub down: u64,
+    pub comps: Vec<Comp>,
+    pub main: Params,
+    pub tiles: Vec<Tile>,
+    pub data: Vec<u8>,
+    /// Resolution levels left out.
+    pub reduce: u64,
+    has_cod: bool,
+    has_qcd: bool,
+    ppm: Vec<u8>,
+    has_ppm: bool,
+    at: u64,
+}
+
+@inline
+pub fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+@inline
+pub fn ceil_shift(a: u64, n: u64) -> u64 { if n > 40 { if a > 0 { 1 } else { 0 } } else { (a + (1u64 << n) - 1) >> n } }
+
+/// One axis scale shared by every component is dropped: a lone 2x2 component is just a smaller image.
+pub fn Stream.unit(s: Stream) -> (u64, u64) {
+    let dx = s.comps[0].dx
+    let dy = s.comps[0].dy
+    for c in s.comps { if c.dx != dx || c.dy != dy { return (1, 1) } }
+    (dx, dy)
+}
+
+pub fn Stream.out_w(s: Stream) -> u64 {
+    let (dx, _) = s.unit()
+    ceil_shift(ceil_div(s.x1, dx), s.reduce) - ceil_shift(ceil_div(s.x0, dx), s.reduce)
+}
+
+pub fn Stream.out_h(s: Stream) -> u64 {
+    let (_, dy) = s.unit()
+    ceil_shift(ceil_div(s.y1, dy), s.reduce) - ceil_shift(ceil_div(s.y0, dy), s.reduce)
+}
+
+/// The fewest decomposition levels any tile of any component has.
+pub fn Stream.levels(s: Stream) -> u64 {
+    let n: u64 = 32
+    for c in s.main.coding { n = std.num.min(n, c.levels) }
+    for t in s.tiles { for c in t.params.coding { n = std.num.min(n, c.levels) } }
+    n
+}
+
+const SOT: u64 = 0xff90
+const SOD: u64 = 0xff93
+const EOC: u64 = 0xffd9
+const MAX_TILES: u64 = 65535
+
+/// Reads the main header.
+pub fn read_header(d: [u8]) -> Stream fails { Error } {
+    let coding = Coding { levels: 0, cbw: 6, cbh: 6, style: 0, reversible: true, precincts: [0xff; 33] }
+    let quant = Quant { kind: 0, guard: 2, steps: [0; 97], count: 0 }
+    let none = Params { order: 0, layers: 1, mct: false, sop: false, eph: false, coding: [], quant: [], roi: [], changes: [], own_coding: [], own_quant: [] }
+    let s = Stream {
+        x1: 0, y1: 0, x0: 0, y0: 0, tw: 0, th: 0, tx: 0, ty: 0, across: 0, down: 0, comps: [], main: none, tiles: [], data: [],
+        reduce: 0, has_cod: false, has_qcd: false, ppm: [], has_ppm: false, at: 0,
+    }
+    let at: u64 = 2
+    while at + 4 <= d.len() {
+        let code = be(d, at, 2)
+        if code == SOT || code == EOC || code == SOD { break }
+        if code < 0xff00 { at += 1; continue }
+        let len = be(d, at + 2, 2)
+        if len < 2 || at + 2 + len > d.len() { break }
+        let seg = d[at + 4..at + 2 + len]
+        if code == 0xff51 {
+            read_siz(seg, mut s)?
+            for _ in 0..s.comps.len() {
+                s.main.coding.push(coding.clone())
+                s.main.quant.push(quant.clone())
+                s.main.roi.push(0)
+                s.main.own_coding.push(false)
+                s.main.own_quant.push(false)
+            }
+        } else if s.comps.len() > 0 {
+            if code == 0xff60 && seg.len() > 1 { s.ppm.push_bytes(seg[1..]); s.has_ppm = true }
+            else {
+                if code == 0xff52 { s.has_cod = true }
+                if code == 0xff5c { s.has_qcd = true }
+                read_params(code, seg, mut s.main)
+            }
+        }
+        at += 2 + len
+    }
+    if s.comps.is_empty() || !s.has_cod { fail .Malformed }
+    s.at = at
+    s
+}
+
+priv fn read_siz(d: [u8], mut s: Stream) fails { Error } {
+    if d.len() < 36 { fail .Malformed }
+    s.x1 = be(d, 2, 4); s.y1 = be(d, 6, 4); s.x0 = be(d, 10, 4); s.y0 = be(d, 14, 4)
+    s.tw = be(d, 18, 4); s.th = be(d, 22, 4); s.tx = be(d, 26, 4); s.ty = be(d, 30, 4)
+    let n = be(d, 34, 2)
+    if n == 0 || n > 16384 || d.len() < 36 + n * 3 { fail .Malformed }
+    if s.x1 <= s.x0 || s.y1 <= s.y0 || s.tw == 0 || s.th == 0 || s.tx > s.x0 || s.ty > s.y0 { fail .Malformed }
+    if s.tx + s.tw <= s.x0 || s.ty + s.th <= s.y0 { fail .Malformed }
+    s.across = ceil_div(s.x1 - s.tx, s.tw)
+    s.down = ceil_div(s.y1 - s.ty, s.th)
+    if s.across * s.down > MAX_TILES { fail .Malformed }
+    s.comps.clear()
+    for i in 0..n {
+        let depth = d[36 + i * 3]
+        let c = Comp { bits: (depth & 127).to_u64() + 1, signed: (depth & 128) != 0, dx: d[37 + i * 3].to_u64(), dy: d[38 + i * 3].to_u64() }
+        if c.dx == 0 || c.dy == 0 { fail .Malformed }
+        if c.bits > 38 { fail .Unsupported }
+        s.comps.push(c)
+    }
+}
+
+/// Every marker a main or tile-part header may use to set decoding parameters.
+priv fn read_params(code: u64, d: [u8], mut p: Params) {
+    let n = p.coding.len()
+    let wide: u64 = if n < 257 { 1 } else { 2 }
+    if code == 0xff52 && d.len() >= 10 {
+        p.sop = (d[0] & 2) != 0
+        p.eph = (d[0] & 4) != 0
+        p.order = d[1].to_u64()
+        p.layers = std.num.max(be(d, 2, 2), 1)
+        p.mct = d[4] != 0
+        let .Some(c) = read_coding(d[5..], (d[0] & 1) != 0) else { return }
+        for i in 0..n { if !p.own_coding[i] { p.coding[i] = c.clone() } }
+    } else if code == 0xff53 && d.len() >= wide + 6 {
+        let i = be(d, 0, wide)
+        if i >= n { return }
+        let .Some(c) = read_coding(d[wide + 1..], (d[wide] & 1) != 0) else { return }
+        p.coding[i] = c
+        p.own_coding[i] = true
+    } else if code == 0xff5c && d.len() >= 2 {
+        let q = read_quant(d)
+        for i in 0..n { if !p.own_quant[i] { p.quant[i] = q.clone() } }
+    } else if code == 0xff5d && d.len() >= wide + 2 {
+        let i = be(d, 0, wide)
+        if i >= n { return }
+        p.quant[i] = read_quant(d[wide..])
+        p.own_quant[i] = true
+    } else if code == 0xff5e && d.len() >= wide + 2 {
+        let i = be(d, 0, wide)
+        if i < n && d[wide] == 0 { p.roi[i] = d[wide + 1].to_u64() }
+    } else if code == 0xff5f {
+        let size = 5 + wide * 2
+        for i in 0..d.len() / size {
+            let e = d[i * size..(i + 1) * size]
+            let end = be(e, 4 + wide, wide)
+            p.changes.push(Change {
+                res0: e[0].to_u64(), comp0: be(e, 1, wide), layer1: be(e, 1 + wide, 2), res1: e[3 + wide].to_u64(),
+                comp1: if end == 0 { 256 } else { end }, order: e[4 + wide * 2].to_u64(),
+            })
+        }
+    }
+}
+
+priv fn read_coding(d: [u8], sized: bool) -> Option<Coding> {
+    if d.len() < 5 { return .None }
+    let c = Coding { levels: d[0].to_u64(), cbw: (d[1] & 15).to_u64() + 2, cbh: (d[2] & 15).to_u64() + 2, style: d[3].to_u64(), reversible: d[4] == 1, precincts: [0xff; 33] }
+    if c.levels > 32 || c.cbw > 10 || c.cbh > 10 || c.cbw + c.cbh > 12 { return .None }
+    if sized { for r in 0..c.levels + 1 { if 5 + r < d.len() { c.precincts[r] = d[5 + r] } } }
+    .Some(c)
+}
+
+priv fn read_quant(d: [u8]) -> Quant {
+    let q = Quant { kind: (d[0] & 31).to_u64(), guard: (d[0] >> 5).to_u64(), steps: [0; 97], count: 0 }
+    if q.kind == 0 {
+        q.count = std.num.min(d.len() - 1, 97)
+        for i in 0..q.count { q.steps[i] = (d[1 + i] >> 3).to_u16() << 11 }
+    } else {
+        q.count = std.num.min((d.len() - 1) / 2, 97)
+        if q.kind == 1 { q.count = std.num.min(q.count, 1) }
+        for i in 0..q.count { q.steps[i] = be(d, 1 + i * 2, 2).to_u16() }
+    }
+    q
+}
+
+/// Reads the headers and every tile-part that is there.
+pub fn read_stream(d: [u8], reduce: u64) -> Stream fails { Error } {
+    let s = read_header(d)?
+    let slot: Vec<u32> = Vec.filled<u32>(s.across * s.down, 0)
+    let at = s.at
+    // PPM data is a run of (length, bytes) groups, one for each tile-part in file order.
+    let ppm_at: u64 = 0
+    while at + 12 <= d.len() {
+        if be(d, at, 2) != SOT {
+            if be(d, at, 2) == EOC { break }
+            // Lost: go on from the next tile-part that looks real.
+            let p = next_sot(d, at)
+            if p >= d.len() { break }
+            at = p
+            continue
+        }
+        let index = be(d, at + 4, 2)
+        let size = be(d, at + 6, 4)
+        let end = if size < 14 || size > d.len() - at { d.len() } else { at + size }
+        // A last tile-part with no length runs up to EOC.
+        if size == 0 && end >= 2 && be(d, end - 2, 2) == EOC { end -= 2 }
+        let p = at + 12
+        if index >= s.across * s.down { at = end; continue }
+        if slot[index] == 0 {
+            s.tiles.push(Tile { index, params: s.main.clone(), parts: [], headers: [], packed: false })
+            let t = s.tiles.len() - 1
+            // Tile headers outrank everything in the main header.
+            for c in 0..s.comps.len() { s.tiles[t].params.own_coding[c] = false; s.tiles[t].params.own_quant[c] = false }
+            slot[index] = s.tiles.len().to_u32()
+        }
+        let t = (slot[index] - 1).to_u64()
+        let first_change = true
+        while p + 2 <= end {
+            let code = be(d, p, 2)
+            if code == SOD { p += 2; break }
+            let len = be(d, p + 2, 2)
+            if code < 0xff00 || len < 2 || p + 2 + len > end { p = end; break }
+            let seg = d[p + 4..p + 2 + len]
+            if code == 0xff61 { if seg.len() > 1 { s.tiles[t].headers.push_bytes(seg[1..]); s.tiles[t].packed = true } }
+            else {
+                // The first POC of a tile replaces the main header's.
+                if code == 0xff5f && first_change && s.tiles[t].parts.is_empty() { s.tiles[t].params.changes.clear() }
+                if code == 0xff5f { first_change = false }
+                read_params(code, seg, mut s.tiles[t].params)
+            }
+            p += 2 + len
+        }
+        if s.has_ppm {
+            let n = be(s.ppm, ppm_at, 4)
+            let a = std.num.min(ppm_at + 4, s.ppm.len())
+            let b = std.num.min(a + n, s.ppm.len())
+            s.tiles[t].headers.push_bytes(s.ppm.view_of()[a..b])
+            s.tiles[t].packed = true
+            ppm_at = b
+        }
+        s.tiles[t].parts.push(Span { from: std.num.min(p, end), to: end })
+        at = end
+    }
+    if s.tiles.is_empty() { fail .Malformed }
+    s.data = d.to_vec()
+    s.reduce = std.num.min(reduce, s.levels())
+    // An image at an odd offset can vanish on the way down.
+    while s.reduce > 0 && (s.out_w() == 0 || s.out_h() == 0) { s.reduce -= 1 }
+    s
+}
+
+/// The next SOT marker segment with its fixed length of 10.
+priv fn next_sot(d: [u8], at: u64) -> u64 {
+    d.find(at, d.len(), b"\xff\x90\x00\x0a")
+}

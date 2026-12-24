@@ -1,7 +1,39 @@
-/// DCTDecode: baseline, extended and progressive JPEG with 1, 3 or 4 components.
+/// DCTDecode: baseline, extended and progressive JPEG with 1 to 4 components.
+///
+/// `decode` reads the markers (`parse.blood`), turns every scan into coefficients
+/// (`sequential.blood`, `progressive.blood`), runs the IDCT into planes and then upsamples and
+/// converts whole output rows (`color.blood`). The output matches libjpeg's slow integer IDCT with
+/// "fancy" upsampling bit for bit on well-formed 8-bit files.
 namespace dct
+
 @derive(Copy, Eq) pub enum Error { Malformed, Unsupported, TooBig }
+
 /// 8-bit interleaved. YCbCr is already RGB and YCCK already CMYK; Adobe's inverted CMYK is NOT undone (`adobe` says so).
 pub struct Image { pub w: u64, pub h: u64, pub comps: u64, pub adobe: bool, pub data: Vec<u8> }
+
+/// What the frame header says, without decoding. `h` is 0 when only a DNL marker knows it.
+@derive(Copy, Eq) pub struct Info { pub w: u64, pub h: u64, pub comps: u64, pub bits: u64, pub adobe: bool, pub progressive: bool }
+
 /// `transform` is /ColorTransform, or -1 when absent. Truncated scans keep what was decoded.
-pub fn decode(data: [u8], transform: i64, max_pixels: u64) -> Image needs { std.tasks.Tasks } fails { Error } { fail .Malformed }
+pub fn decode(data: [u8], transform: i64, max_pixels: u64) -> Image needs { std.tasks.Tasks } fails { Error } {
+    decode_scaled(data, transform, max_pixels, 1)?
+}
+
+/// `decode` at `1/denom` of the size (1, 2, 4 or 8; sizes round up), computed straight from the
+/// low frequencies. Much faster than decoding and shrinking. `max_pixels` limits the full size.
+pub fn decode_scaled(data: [u8], transform: i64, max_pixels: u64, denom: u64) -> Image needs { std.tasks.Tasks } fails { Error } {
+    if denom != 1 && denom != 2 && denom != 4 && denom != 8 { fail .Unsupported }
+    let dec = parse_header(data)?
+    if dec.h == 0 { find_height(data, mut dec)? }
+    if dec.w == 0 || dec.h == 0 { fail .Malformed }
+    if dec.w * dec.h > max_pixels { fail .TooBig }
+    layout(mut dec, 8 / denom)?
+    let planes = decode_scans(data, mut dec)?
+    render(dec, planes, transform, denom)
+}
+
+/// Reads up to the first frame header.
+pub fn probe(data: [u8]) -> Info fails { Error } {
+    let dec = parse_header(data)?
+    Info { w: dec.w, h: dec.h, comps: dec.comps.len(), bits: dec.precision, adobe: dec.adobe, progressive: dec.progressive }
+}

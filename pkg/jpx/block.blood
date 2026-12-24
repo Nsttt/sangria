@@ -1,0 +1,373 @@
+/// Code-block decoding: the three coding passes over bit planes (T.800 annex D).
+///
+/// A column of four coefficients shares one flag word. Bits 0..18 say which coefficients of the
+/// 3x6 neighbourhood are significant, three to a row starting one row above the column. The rest,
+/// for coefficient `r`: bit `19 + 3r` its sign, `20 + 3r` refined before, `21 + 3r` coded in this
+/// bit plane. Bits 18 and 31 are the signs right above and below the column. (This packing is
+/// OpenJPEG's; the code is not.)
+namespace jpx
+
+const SELF: u32 = 1 << 4
+const AROUND: u32 = 0x1ef
+const REFINED: u32 = 1 << 20
+const CODED: u32 = 1 << 21
+const ALL_SELF: u32 = 0x2490
+const ALL_CODED: u32 = 0x4920_0000
+
+const CX_SIGN: u64 = 9
+const CX_MAG: u64 = 14
+const CX_RUN: u64 = 17
+const CX_UNI: u64 = 18
+
+/// Zero-coding contexts, `orient << 9 | neighbourhood` (table D.1).
+const ZERO: [u8; 2048] = {
+    let out: [u8; 2048] = [0; 2048]
+    for o in 0..4u64 {
+        for f in 0..512u64 {
+            let h = ((f >> 3) & 1) + ((f >> 5) & 1)
+            let v = ((f >> 1) & 1) + ((f >> 7) & 1)
+            let d = (f & 1) + ((f >> 2) & 1) + ((f >> 6) & 1) + ((f >> 8) & 1)
+            if o == 1 { let t = h; h = v; v = t }
+            let c: u64 = 0
+            if o == 3 {
+                let n = h + v
+                c = if d >= 3 { 8 } else if d == 2 { if n >= 1 { 7 } else { 6 } }
+                    else if d == 1 { if n >= 2 { 5 } else if n == 1 { 4 } else { 3 } }
+                    else if n >= 2 { 2 } else { n }
+            } else {
+                c = if h == 2 { 8 } else if h == 1 { if v >= 1 { 7 } else if d >= 1 { 6 } else { 5 } }
+                    else if v == 2 { 4 } else if v == 1 { 3 } else if d >= 2 { 2 } else { d }
+            }
+            out[(o << 9) | f] = c.to_u8()
+        }
+    }
+    out
+}
+
+/// Sign-coding context minus 9, plus 128 when the decoded bit is inverted (table D.3). Index: the
+/// significance bits 1, 3, 5, 7 of the neighbourhood with the west, east, north and south signs
+/// in bits 0, 2, 4, 6.
+const SIGN: [u8; 256] = {
+    let out: [u8; 256] = [0; 256]
+    for f in 0..256u64 {
+        // A significant neighbour pulls towards its sign: 2 for plus, 0 for minus.
+        let w = if (f & 8) == 0 { 1u64 } else if (f & 1) == 0 { 2u64 } else { 0u64 }
+        let e = if (f & 32) == 0 { 1u64 } else if (f & 4) == 0 { 2u64 } else { 0u64 }
+        let n = if (f & 2) == 0 { 1u64 } else if (f & 16) == 0 { 2u64 } else { 0u64 }
+        let s = if (f & 128) == 0 { 1u64 } else if (f & 64) == 0 { 2u64 } else { 0u64 }
+        let h = if w + e > 2 { 2u64 } else if w + e < 2 { 0u64 } else { 1u64 }
+        let v = if n + s > 2 { 2u64 } else if n + s < 2 { 0u64 } else { 1u64 }
+        let at = h * 3 + v
+        let table: [u8; 9] = [4 + 128, 3 + 128, 2 + 128, 1 + 128, 0, 1, 2, 3, 4]
+        out[f] = table[at]
+    }
+    out
+}
+
+/// Scratch for one worker.
+pub struct Work {
+    /// Coefficients times two, in stripes of four rows, column by column.
+    pub coef: Vec<i32>,
+    flags: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+pub fn Work.new() -> Work { Work { coef: [], flags: [], bytes: [] } }
+
+/// Everything a pass needs besides the reader. `one` is the bit plane's weight.
+@derive(Copy)
+priv struct Pass { w: u64, h: u64, orient: u64, one: i32, causal: bool }
+
+const S_BYPASS: u64 = 1
+const S_RESET: u64 = 2
+const S_CAUSAL: u64 = 8
+const S_SYMBOLS: u64 = 32
+
+/// Decodes block `b` into `wk.coef`. False means the block holds nothing.
+pub fn decode_block(mut wk: Work, lay: Layout, data: [u8], b: Block, band: Band, coding: Coding, roi: u64) -> bool {
+    let stripes = (b.h + 3) / 4
+    let total = band.planes + roi
+    if b.first == 0 || b.w == 0 || b.h == 0 || total <= b.empty_planes { return false }
+    let plane = total - b.empty_planes
+    if plane > 30 { return false }
+    let need = b.w * stripes * 4
+    if wk.coef.len() < 4096 + 64 { wk.coef = Vec.filled<i32>(4096 + 64, 0); wk.flags = Vec.filled<u32>(4096, 0) }
+    let coefs = wk.coef.items.slice_mut(0, need)
+    coefs.fill(0)
+    let stride = b.w + 2
+    // A block has at most 4096 coefficients and 4 to 1024 rows, so this fits.
+    let marks = wk.flags.items.slice_mut(0, stride * (stripes + 2))
+    marks.fill(0)
+    let cx = fresh_contexts()
+    let kind: u64 = 2
+    let done: u64 = 0
+    let id = b.first
+    while id != 0 {
+        let sg = lay.segments[(id - 1).to_u64()]
+        id = sg.next
+        wk.bytes.clear()
+        let ck = sg.first
+        while ck != 0 {
+            let c = lay.chunks[(ck - 1).to_u64()]
+            wk.bytes.push_bytes(data[c.at..c.at + c.len])
+            ck = c.next
+        }
+        let d = wk.bytes.view_of()
+        let raw = (coding.style & S_BYPASS) != 0 && done >= 10 && kind < 2
+        let m = Mq.start(d)
+        let rb = RawBits { at: 0, value: 0, count: 0, stuffed: false }
+        for _ in 0..sg.passes {
+            if plane == 0 { return true }
+            // Bytes that never arrived would decode as noise.
+            if sg.cut && (if raw { rb.at } else { m.at }) >= d.len() { return true }
+            let ps = Pass { w: b.w, h: b.h, orient: band.orient, one: 1i32 << plane.to_i32(), causal: (coding.style & S_CAUSAL) != 0 }
+            if kind == 0 {
+                if raw { raw_significance(d, mut rb, ps, mut coefs, mut marks) } else { m = significance(d, m, mut cx, ps, mut coefs, mut marks) }
+            } else if kind == 1 {
+                if raw { raw_refinement(d, mut rb, ps, mut coefs, mut marks) } else { m = refinement(d, m, mut cx, ps, mut coefs, mut marks) }
+            } else {
+                m = cleanup(d, m, mut cx, ps, mut coefs, mut marks)
+                if (coding.style & S_SYMBOLS) != 0 { for _ in 0..4u64 { let _ = m.bit(d, mut cx, CX_UNI) } }
+            }
+            if (coding.style & S_RESET) != 0 { cx = fresh_contexts() }
+            done += 1
+            kind += 1
+            if kind == 3 { kind = 0; plane -= 1 }
+        }
+    }
+    if roi > 0 { unshift(mut coefs, roi) }
+    true
+}
+
+/// Undoes the region of interest's upshift (H.1): only its coefficients reach that high.
+@overflow(wrap)
+priv fn unshift(mut c: [i32], roi: u64) {
+    if roi > 29 { return }
+    let s = roi.to_i32()
+    for v in mut c {
+        let m = v.abs()
+        if m >= 2i32 << s { v = if v < 0 { -(m >> s) } else { m >> s } }
+    }
+}
+
+priv fn fresh_contexts() -> [u32; 32] {
+    let cx: [u32; 32] = [START[0]; 32]
+    cx[0] = START[4]
+    cx[CX_RUN] = START[3]
+    cx[CX_UNI] = START[46]
+    cx
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zero_cx(orient: u64, g: u32) -> u64 { ZERO[((orient << 9) | (g & AROUND).to_u64()) & 2047].to_u64() }
+
+/// The index into `SIGN` for coefficient `r` of the column `f`, with its neighbours' words.
+@inline(always)
+@overflow(wrap)
+priv fn sign_at(f: u32, west: u32, east: u32, r: u32) -> u64 {
+    let sh = r * 3
+    let g = f >> sh
+    let north = if r == 0 { f >> 18 } else { g >> 16 }
+    ((g & 0xaa) | ((west >> (19 + sh)) & 1) | (((east >> (19 + sh)) & 1) << 2) | ((north & 1) << 4) | (((g >> 22) & 1) << 6)).to_u64()
+}
+
+/// Tells the neighbouring columns that coefficient `r` at `at` became significant. The caller
+/// updates the column itself.
+@inline(always)
+@overflow(wrap)
+priv fn spread(mut marks: [u32], at: u64, stride: u64, r: u32, neg: u32, causal: bool) {
+    let sh = r * 3
+    marks[at - 1] |= 32u32 << sh
+    marks[at + 1] |= 8u32 << sh
+    if r == 0 && !causal {
+        let up = at - stride
+        marks[up] |= (neg << 31) | (1u32 << 16)
+        marks[up - 1] |= 1u32 << 17
+        marks[up + 1] |= 1u32 << 15
+    }
+    if r == 3 {
+        let down = at + stride
+        marks[down] |= (neg << 18) | 2u32
+        marks[down - 1] |= 4u32
+        marks[down + 1] |= 1u32
+    }
+}
+
+/// Decodes a new coefficient's sign: 1 for negative.
+@inline(always)
+@overflow(wrap)
+priv fn read_sign(d: [u8], mut m: Mq, mut cx: [u32; 32], f: u32, west: u32, east: u32, r: u32) -> u32 {
+    let s = SIGN[sign_at(f, west, east, r) & 255].to_u32()
+    m.bit(d, mut cx, CX_SIGN + (s & 7).to_u64()) ^ (s >> 7)
+}
+
+@overflow(wrap)
+priv fn significance(d: [u8], m_in: Mq, mut cx: [u32; 32], ps: Pass, mut coef: [i32], mut marks: [u32]) -> Mq {
+    let m = m_in
+    let stride = ps.w + 2
+    let start = ps.one | (ps.one >> 1)
+    for s in 0..(ps.h + 3) / 4 {
+        let rows = std.num.min(ps.h - s * 4, 4).to_u32()
+        let row = (s + 1) * stride + 1
+        let base = s * ps.w * 4
+        for x in 0..ps.w {
+            let at = row + x
+            let f = marks[at]
+            if f == 0 { continue }
+            for r in 0..rows {
+                let g = f >> (r * 3)
+                if (g & (SELF | CODED)) != 0 || (g & AROUND) == 0 { continue }
+                if m.bit(d, mut cx, zero_cx(ps.orient, g)) != 0 {
+                    let neg = read_sign(d, mut m, mut cx, f, marks[at - 1], marks[at + 1], r)
+                    coef[base + x * 4 + r.to_u64()] = if neg != 0 { -start } else { start }
+                    f |= (SELF | (neg << 19)) << (r * 3)
+                    spread(mut marks, at, stride, r, neg, ps.causal)
+                }
+                f |= CODED << (r * 3)
+            }
+            marks[at] = f
+        }
+    }
+    m
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn refine(v: i32, bit: u32, half: i32) -> i32 {
+    // Towards zero or away from it, whichever sign `v` has.
+    let t = if bit != 0 { half } else { -half }
+    let s = v >> 31
+    v + ((t ^ s) - s)
+}
+
+@overflow(wrap)
+priv fn refinement(d: [u8], m_in: Mq, mut cx: [u32; 32], ps: Pass, mut coef: [i32], mut marks: [u32]) -> Mq {
+    let m = m_in
+    let stride = ps.w + 2
+    let half = ps.one >> 1
+    for s in 0..(ps.h + 3) / 4 {
+        let row = (s + 1) * stride + 1
+        let base = s * ps.w * 4
+        for x in 0..ps.w {
+            let f = marks[row + x]
+            if (f & ALL_SELF) == 0 { continue }
+            for r in 0..4u32 {
+                let g = f >> (r * 3)
+                if (g & (SELF | CODED)) != SELF { continue }
+                let c = if (g & REFINED) != 0 { CX_MAG + 2 } else if (g & AROUND) != 0 { CX_MAG + 1 } else { CX_MAG }
+                let bit = m.bit(d, mut cx, c)
+                let i = base + x * 4 + r.to_u64()
+                coef[i] = refine(coef[i], bit, half)
+                f |= REFINED << (r * 3)
+            }
+            marks[row + x] = f
+        }
+    }
+    m
+}
+
+@overflow(wrap)
+priv fn cleanup(d: [u8], m_in: Mq, mut cx: [u32; 32], ps: Pass, mut coef: [i32], mut marks: [u32]) -> Mq {
+    let m = m_in
+    let stride = ps.w + 2
+    let start = ps.one | (ps.one >> 1)
+    for s in 0..(ps.h + 3) / 4 {
+        let rows = std.num.min(ps.h - s * 4, 4).to_u32()
+        let row = (s + 1) * stride + 1
+        let base = s * ps.w * 4
+        for x in 0..ps.w {
+            let at = row + x
+            let f = marks[at]
+            let r: u32 = 0
+            // An untouched column: one decision may cover all four coefficients.
+            let known = false
+            if f == 0 && rows == 4 {
+                if m.bit(d, mut cx, CX_RUN) == 0 { continue }
+                r = m.bit(d, mut cx, CX_UNI) << 1
+                r |= m.bit(d, mut cx, CX_UNI)
+                known = true
+            }
+            while r < rows {
+                let g = f >> (r * 3)
+                if known || (g & (SELF | CODED)) == 0 {
+                    if known || m.bit(d, mut cx, zero_cx(ps.orient, g)) != 0 {
+                        known = false
+                        let neg = read_sign(d, mut m, mut cx, f, marks[at - 1], marks[at + 1], r)
+                        coef[base + x * 4 + r.to_u64()] = if neg != 0 { -start } else { start }
+                        f |= (SELF | (neg << 19)) << (r * 3)
+                        spread(mut marks, at, stride, r, neg, ps.causal)
+                    }
+                }
+                r += 1
+            }
+            marks[at] = f & ~ALL_CODED
+        }
+    }
+    m
+}
+
+/// Plain bits, as the bypass mode stores them: seven follow a 0xff byte.
+@derive(Copy)
+priv struct RawBits { at: u64, value: u32, count: u32, stuffed: bool }
+
+@inline
+@overflow(wrap)
+priv fn RawBits.bit(mut b: RawBits, d: [u8]) -> u32 {
+    if b.count == 0 {
+        // Past the end, ones.
+        b.value = if b.at < d.len() { d[b.at].to_u32() } else { 0xff }
+        b.count = if b.stuffed { 7 } else { 8 }
+        b.stuffed = b.value == 0xff && b.at < d.len()
+        b.at += 1
+    }
+    b.count -= 1
+    (b.value >> b.count) & 1
+}
+
+@overflow(wrap)
+priv fn raw_significance(d: [u8], mut rb: RawBits, ps: Pass, mut coef: [i32], mut marks: [u32]) {
+    let stride = ps.w + 2
+    let start = ps.one | (ps.one >> 1)
+    for s in 0..(ps.h + 3) / 4 {
+        let rows = std.num.min(ps.h - s * 4, 4).to_u32()
+        let row = (s + 1) * stride + 1
+        for x in 0..ps.w {
+            let at = row + x
+            let f = marks[at]
+            if f == 0 { continue }
+            for r in 0..rows {
+                let g = f >> (r * 3)
+                if (g & (SELF | CODED)) != 0 || (g & AROUND) == 0 { continue }
+                if rb.bit(d) != 0 {
+                    let neg = rb.bit(d)
+                    coef[s * ps.w * 4 + x * 4 + r.to_u64()] = if neg != 0 { -start } else { start }
+                    f |= (SELF | (neg << 19)) << (r * 3)
+                    spread(mut marks, at, stride, r, neg, ps.causal)
+                }
+                f |= CODED << (r * 3)
+            }
+            marks[at] = f
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn raw_refinement(d: [u8], mut rb: RawBits, ps: Pass, mut coef: [i32], mut marks: [u32]) {
+    let stride = ps.w + 2
+    let half = ps.one >> 1
+    for s in 0..(ps.h + 3) / 4 {
+        let row = (s + 1) * stride + 1
+        for x in 0..ps.w {
+            let f = marks[row + x]
+            if (f & ALL_SELF) == 0 { continue }
+            for r in 0..4u32 {
+                if ((f >> (r * 3)) & (SELF | CODED)) != SELF { continue }
+                let i = s * ps.w * 4 + x * 4 + r.to_u64()
+                coef[i] = refine(coef[i], rb.bit(d), half)
+                f |= REFINED << (r * 3)
+            }
+            marks[row + x] = f
+        }
+    }
+}
