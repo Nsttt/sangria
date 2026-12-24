@@ -7,7 +7,7 @@
 namespace engine
 
 /// Along the normal (nx, ny), the color is `value[k]` (premultiplied, four numbers) from `cut[k - 1]` to `cut[k]`.
-struct Strips { nx: f64, ny: f64, cut: Vec<f64>, value: Vec<f32> }
+struct Strips { nx: f64, ny: f64, cut: Vec<f64>, value: Vec<f32>, table: Option<StripTable> = .None }
 
 /// Lines closer than this many pixels are one; strips that overlap by less do not overlap.
 const TOUCH: f64 = 0.002
@@ -209,6 +209,18 @@ fn below(u: f64, a: f64, b: f64) -> f64 {
     if u > 0.0 { 1.0 - t } else { t }
 }
 
+/// [[below]] with its divisions done and nothing to guess: which part of the way a border is in changes from pixel to pixel.
+@inline(always) @overflow(wrap)
+fn below_by(u: f64, half: f64, flat_: f64, over_a: f64, over_ab: f64) -> f64 {
+    let v = std.f64.abs(u)
+    let r = if half > v { half - v } else { 0.0 }
+    let near = 0.5 - v * over_a
+    let far = r * r * over_ab
+    let t = if v <= flat_ { near } else { far }
+    let q = 1.0 - t
+    if u > 0.0 { q } else { t }
+}
+
 /// The mean color of every pixel of `box`, premultiplied.
 fn strips_rows(q: Strips, box: geo.IRect, mut out: Vec<f32>) {
     let w = box.w().to_u64()
@@ -223,12 +235,16 @@ fn Strips.over(q: Strips, x0: i32, y: i32, mut px: [f32]) {
     let a = std.f64.max(std.f64.abs(q.nx), std.f64.abs(q.ny))
     let b = std.f64.max(std.f64.min(std.f64.abs(q.nx), std.f64.abs(q.ny)), 1.0e-6)
     let half = (a + b) * 0.5
+    let flat_ = (a - b) * 0.5
+    let over_a = 1.0 / a
+    let over_ab = 0.5 / (a * b)
     let cut = q.cut.view_of()
     let n = cut.len()
     let val = q.value.view_of()
     let one = std.simd.f32x4.splat(1.0)
     // The position of each pixel's center never goes back along a row, as nx >= 0.
     let s0 = (x0.to_f64() + 0.5) * q.nx + (y.to_f64() + 0.5) * q.ny
+    if q.table is .Some(t) { if t.over(q.nx, s0, mut px) { return } }
     let k = std.slice.partition_point(cut) { c => c <= s0 - half }
     let x: u64 = 0
     while x < w {
@@ -249,7 +265,7 @@ fn Strips.over(q: Strips, x0: i32, y: i32, mut px: [f32]) {
         }
         let j = k
         while j < n && cut[j] < s + half {
-            v = v + (std.simd.f32x4.load_slice(val, j * 4 + 4) - std.simd.f32x4.load_slice(val, j * 4)) * std.simd.f32x4.splat(below(s - cut[j], a, b).to_f32())
+            v = v + (std.simd.f32x4.load_slice(val, j * 4 + 4) - std.simd.f32x4.load_slice(val, j * 4)) * std.simd.f32x4.splat(below_by(s - cut[j], half, flat_, over_a, over_ab).to_f32())
             j += 1
         }
         let keep = one - std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))

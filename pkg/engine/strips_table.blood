@@ -1,0 +1,83 @@
+/// The mean color of a pixel over strips as a table.
+///
+/// It only depends on where the center of the pixel is along the normal, and between two entries it is close to a straight line:
+/// a border comes into a pixel as a ramp with rounded ends. How far apart entries may be depends on how round they are.
+namespace engine
+
+/// Entries of a table: `per` of them to a pixel, from position `from` on, four numbers each.
+struct StripTable { from: f64, per: f64, v: Vec<f32> }
+/// Strips and pixels from which a table is worth making.
+const TABLE_CUTS: u64 = 48
+const TABLE_PIXELS: u64 = 200_000
+const TABLE_CHUNK: u64 = 8192
+
+/// Entries per pixel that keep the error under a thousandth: ramps rounded over `b` pixels bend by 1 / (a b).
+fn table_steps(a: f64, b: f64) -> f64 {
+    let k = std.f64.ceil((128.0 / std.f64.max(a * b, 1.0e-9)).sqrt())
+    if k <= 32.0 { 32.0 } else if k <= 64.0 { 64.0 } else if k <= 128.0 { 128.0 } else { 256.0 }
+}
+
+/// Makes the tables of a page `w` by `h` pixels.
+fn ready_strips(mut b: Book, w: u32, h: u32) needs { std.tasks.Tasks } {
+    if w.to_u64() * h.to_u64() < TABLE_PIXELS { return }
+    for i in 0..b.strips.len() {
+        let q: view Strips = b.strips[i]
+        if q.cut.len() < TABLE_CUTS { continue }
+        let (nx, ny, wf, hf) = (q.nx, q.ny, w.to_f64(), h.to_f64())
+        let lo = std.f64.min(0.0, nx * wf) + std.f64.min(0.0, ny * hf) - 1.0
+        let hi = std.f64.max(0.0, nx * wf) + std.f64.max(0.0, ny * hf) + 1.0
+        let a = std.f64.max(std.f64.abs(nx), std.f64.abs(ny))
+        let c = std.f64.max(std.f64.min(std.f64.abs(nx), std.f64.abs(ny)), 1.0e-6)
+        let per = table_steps(a, c)
+        let n = ((hi - lo) * per).to_u64() + 2
+        if n > 4_000_000 { continue }
+        let v: Vec<f32> = Vec.filled(n * 4, 0.0f32)
+        std.tasks.par_for_chunks_mut(mut v.view_of_mut(), TABLE_CHUNK * 4) { k, mut part => q.tabulate(lo + (k * TABLE_CHUNK).to_f64() / per, 1.0 / per, a, c, mut part) }
+        b.strips[i].table = .Some(StripTable { from: lo, per: per, v: move v })
+    }
+}
+/// The color at `s0`, `s0 + step`...
+@overflow(wrap)
+fn Strips.tabulate(q: Strips, s0: f64, step: f64, a: f64, b: f64, mut out: [f32]) {
+    let half = (a + b) * 0.5
+    let (flat_, over_a, over_ab) = ((a - b) * 0.5, 1.0 / a, 0.5 / (a * b))
+    let cut = q.cut.view_of()
+    let val = q.value.view_of()
+    let n = cut.len()
+    let k = std.slice.partition_point(cut) { c => c <= s0 - half }
+    for i in 0..out.len() / 4 {
+        let s = s0 + i.to_f64() * step
+        while k < n && cut[k] <= s - half { k += 1 }
+        let v = std.simd.f32x4.load_slice(val, k * 4)
+        let j = k
+        while j < n && cut[j] < s + half {
+            v = v + (std.simd.f32x4.load_slice(val, j * 4 + 4) - std.simd.f32x4.load_slice(val, j * 4)) * std.simd.f32x4.splat(below_by(s - cut[j], half, flat_, over_a, over_ab).to_f32())
+            j += 1
+        }
+        std.simd.f32x4.store_slice(v, mut out, i * 4)
+    }
+}
+/// [[Strips.over]] from the table; false when it does not reach.
+@overflow(wrap)
+fn StripTable.over(t: StripTable, nx: f64, s0: f64, mut px: [f32]) -> bool {
+    let w = px.len() / 4
+    let n = t.v.len() / 4
+    if w == 0 { return true }
+    // In fixed point, with 32 bits of fraction.
+    let first = (s0 - t.from) * t.per
+    let last = first + (w - 1).to_f64() * nx * t.per
+    if !(first >= 0.5) || !(last >= 0.5) || !(first < n.to_f64() - 2.5) || !(last < n.to_f64() - 2.5) { return false }
+    let at = fixed(first)
+    let step = fixed(nx * t.per)
+    let v = t.v.view_of()
+    let one = std.simd.f32x4.splat(1.0)
+    for x in 0..w {
+        let i = (at >> FRACTION).to_u64() * 4
+        let p = std.simd.f32x4.load_slice(v, i)
+        let q = std.simd.f32x4.load_slice(v, i + 4)
+        let c = std.simd.f32x4.fma(q - p, std.simd.f32x4.splat((at & FRACTION_MASK).to_f32() * FRACTION_STEP), p)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.f32x4.load_slice(px, x * 4), one - std.simd.f32x4.splat(std.simd.f32x4.lane(c, 3)), c), mut px, x * 4)
+        at += step
+    }
+    true
+}

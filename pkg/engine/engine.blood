@@ -98,6 +98,7 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, pla
     let quick = !c.stopped && std.perf.now_ns() - t0 < MAX_NS / 4
     if faint && fine == 1 && quick && std.num.max(wpx, hpx) <= 2048 { if c.keeping { keep.push(c.give_back(true)) }; return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
     ready_shadings(mut c.book)
+    ready_strips(mut c.book, wpx, hpx)
     let crew = std.mem.take(mut c.keep.crew)
     let rgb = rasterize_with(c.book, sc, wpx, hpx, mut crew)
     if c.keeping {
