@@ -536,7 +536,7 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
         } else if op == 'h' && m.path == 1 {
             let p = m.start
             m.line_to(p[0], p[1])
-        } else if op == 'f' && m.path == 1 && !m.clipping && m.fill_small() {
+        } else if op == 'f' && m.path == 1 && !m.clipping && m.fill_small(false) {
             m.path = 0
         } else if (op == 'v' || op == 'y') && have >= 4 && have <= 16 && m.path == 1 {
             let (x1, y1) = m.s.ctm.apply(num[(have - 4) & 15], num[(have - 3) & 15])
@@ -715,12 +715,12 @@ fn Scan.plain(mut m: Scan, s: [u8], i: u64) {
 @inline(always)
 fn ink4(c: [f32; 3]) -> simd<f32, 4> { std.simd.f32x4.from_array([c[0], c[1], c[2], 1.0]) }
 
-/// Fills the few points of the path if they make a small polygon that never winds twice around anything.
+/// Fills the few points of the path if they are small and the color is known.
 @overflow(wrap)
-fn Scan.fill_small(mut m: Scan) -> bool {
+fn Scan.fill_small(mut m: Scan, even_odd: bool) -> bool {
     let n = m.n
     // A color that only the ordinary interpreter can work out.
-    if m.breaks != 1 || n > 62 || (!m.s.fill_ok && (m.s.set & S_FILL) != 0) { return false }
+    if n > 62 || (!m.s.fill_ok && (m.s.set & S_FILL) != 0) { return false }
     if n < 3 { return true }
     let x0 = m.pts[0]
     let y0 = m.pts[1]
@@ -766,7 +766,12 @@ fn Scan.fill_small(mut m: Scan) -> bool {
     }
     let big = if most > -least { most } else { -least }
     if big == 0.0 { return true }
-    if turns > 2 || (most > big * 0.0001 && least < -big * 0.0001) { return false }
+    // Anything else is walked line by line: contours inside contours, outlines that cross themselves.
+    if turns > 2 || (most > big * 0.0001 && least < -big * 0.0001) || m.breaks != 1 {
+        m.wind(n, (y1 - oy).to_u64() + 1, even_odd)
+        m.lay(ox, oy, x1, y1, false)
+        return true
+    }
     let ax = m.q[((n - 1) * 2) & 127]
     let ay = m.q[((n - 1) * 2 + 1) & 127]
     for k in 0..n {
@@ -778,6 +783,57 @@ fn Scan.fill_small(mut m: Scan) -> bool {
     }
     m.lay(ox, oy, x1, y1, false)
     true
+}
+
+/// Lines per pixel that [[Scan.wind]] looks at.
+const LINES: u64 = 16
+
+/// Fills the window from the points in `q` by the winding rule: exact along every line, `LINES` lines per pixel.
+@inline(never) @overflow(wrap)
+fn Scan.wind(mut m: Scan, n: u64, rows: u64, even_odd: bool) {
+    let h = 1.0f32 / LINES.to_f32()
+    let xs: [f32; 64] = [0.0f32; 64]
+    let ds: [i32; 64] = [0; 64]
+    for l in 0..std.num.min(rows, WINDOW) * LINES {
+        let y = (l.to_f32() + 0.5) * h
+        let c: u64 = 0
+        // Every contour is closed, whether it says so or not.
+        let from: u64 = 0
+        while from < n {
+            let to = from + 1
+            while to < n && ((m.breaks >> to.to_u32()) & 1) == 0 { to += 1 }
+            let p = to - 1
+            for k in from..to {
+                let ay = m.q[(p * 2 + 1) & 127]
+                let by = m.q[(k * 2 + 1) & 127]
+                if (ay <= y) != (by <= y) && c < 64 {
+                    let ax = m.q[(p * 2) & 127]
+                    let x = ax + (y - ay) / (by - ay) * (m.q[(k * 2) & 127] - ax)
+                    let j = c
+                    while j > 0 && xs[j - 1] > x { xs[j] = xs[j - 1]; ds[j] = ds[j - 1]; j -= 1 }
+                    xs[j] = x
+                    ds[j] = if by > ay { 1 } else { -1 }
+                    c += 1
+                }
+                p = k
+            }
+            from = to
+        }
+        let wind: i32 = 0
+        for k in 0..c {
+            let was = if even_odd { (wind & 1) != 0 } else { wind != 0 }
+            wind += ds[k]
+            let is_ = if even_odd { (wind & 1) != 0 } else { wind != 0 }
+            if was == is_ { continue }
+            let x = std.f32.clamp(xs[k], 0.0, WINDOW.to_f32())
+            let at = x.to_u64()
+            let part = x - at.to_f32()
+            let g = if is_ { h } else { -h }
+            let i = (l / LINES) * PITCH + at
+            m.acc[i & 127] += g * (1.0 - part)
+            m.acc[(i + 1) & 127] += g * part
+        }
+    }
 }
 
 /// Puts the window's coverage on the film in the fill or stroke color.
@@ -915,7 +971,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
         .Fill | .EoFill => {
             if m.text { m.bad = 10; return }
             if m.path == 0 { m.clipping = false; return }
-            if m.path == 1 && !m.clipping && m.fill_small() { m.path = 0; return }
+            if m.path == 1 && !m.clipping && m.fill_small(v is .EoFill) { m.path = 0; return }
             m.plain(s, i)
         },
         .Stroke => { if m.text { m.bad = 10; return }; if m.path != 0 { m.stroke(s, i) }; m.clipping = false },
@@ -960,10 +1016,8 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
                 for q in 0..SLOTS { m.slot_len[q] = 0 }
                 m.space_len = [0, 0]
             } else {
-                // The clip may change.
-                m.close_film()
-                m.settle()
-                put_op(mut m.soft, src)
+                // The clip may change, and films begin before what is still soft.
+                m.hard(src)
             }
             m.s = k
             if m.guessing { m.calm = m.saved.clone(); m.calm.push(k) }
