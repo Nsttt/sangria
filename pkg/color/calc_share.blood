@@ -58,8 +58,8 @@ priv struct Board {
     flights: Vec<Flight>, landed: Vec<Landed>, over: Vec<u64>
     /// Jobs being written for the GPU now.
     packing: u64
-    /// When the last job of the GPU ended, and its nanoseconds per job of ours.
-    since: u64, pace: f64
+    /// When the GPU began, how many jobs of ours it has done, and its nanoseconds for each.
+    since: u64, did: u64, pace: f64
     out: Vec<(u64, Vec<f32>)>
 }
 @derive(Copy) priv enum Task { Quit, Setup, Pack { from: u64, jobs: u64 }, Unpack { from: u64, at: u64, points: u64, check: bool }, Own { job: u64 }, Wait { cmd: u64 } }
@@ -87,8 +87,8 @@ priv fn Board.land(mut b: Board, g: u64) needs { Jit } {
             b.again.push((f.from, f.jobs))
             continue
         }
-        b.pace = (now - b.since).to_f64() / f.jobs.to_f64()
-        b.since = now
+        b.did += f.jobs
+        b.pace = (now - b.since).to_f64() / b.did.to_f64()
         b.landed.push(Landed { from: f.from, sizes: f.sizes, next: 0, at: f.from * SH_JOB, good: false })
     }
 }
@@ -242,7 +242,6 @@ priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, range: [f64], p:
                     // Started in turn, so that they end in turn.
                     let cmd = if points == 0 { 0 } else { Jit.gpu_run(g, [rounds, segs, io], words, states.len() / RC_WIDE) }
                     b.packing -= 1
-                    if b.flights.is_empty() { b.since = std.perf.now_ns() }
                     if cmd == 0 { b.again.push((from, jobs)) } else { b.flights.push(Flight { from: from, jobs: jobs, points: points, cmd: cmd, sizes: sizes }) }
                 }
             }
@@ -296,7 +295,7 @@ priv fn Shading.plane_shared(s: Shading, k: geo.Mat, box: geo.IRect, prog: Progr
     let p = Plan { d: d, limits: domain.to_vec(), k: k, box: box, total: total, g: g, load: load }
     let jobs = (total + SH_JOB - 1) / SH_JOB
     let board = Mutex.new(Board {
-        from: 0, to: jobs, again: [], gpu: 0, rounds: 0, segs: 0, io: 0, io_at: 0, flights: [], landed: [], over: [], packing: 0, since: 0, pace: 0.0, out: [],
+        from: 0, to: jobs, again: [], gpu: 0, rounds: 0, segs: 0, io: 0, io_at: 0, flights: [], landed: [], over: [], packing: 0, since: 0, did: 0, pace: 0.0, out: [],
     })
     std.tasks.parallel_for(std.tasks.Tasks.width(), { _ => s.share_work(prog, r, range, p, board) })
     let b = Mutex.into_inner(move board)
