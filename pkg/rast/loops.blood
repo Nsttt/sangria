@@ -1,0 +1,215 @@
+/// Contours that are nothing but small loops, taken apart.
+///
+/// Walking along a contour, every time it comes back to a corner it has passed, what lies between is a loop that can be cut
+/// off: winding numbers add up. Loops of two edges, there and back, enclose nothing and go away. When every loop left is a
+/// triangle or a convex quadrilateral and all turn the same way, no winding number is ever negative, so under the nonzero
+/// rule a loop that is there twice paints what it paints once and the copies can go too. Anything else is left to `flatten_in`.
+namespace rast
+
+/// Corners in a row that belong to no loop yet, and how many of them are looked at before the first loop.
+const LOOPS_DEPTH: u64 = 65536
+const LOOPS_HOPE: u64 = 64
+/// Places looked at for a copy of a loop.
+const LOOPS_PROBES: u64 = 24
+/// In the place of a fourth corner.
+const LOOPS_NONE: f32 = 9.0e9
+/// How many parts `twins` divides its work into.
+pub const TWIN_PARTS: u64 = 16
+
+pub struct Loops {
+    /// Four corners per loop, from the first in reading order.
+    priv pts: Vec<f32> = []
+    priv marks: Vec<u32> = []
+    /// Every loop turns this way: 1 or -1, or 2 when they do not agree.
+    pub sense: i32 = 0
+}
+pub fn Loops.new() -> Loops { Loops {} }
+@inline pub fn Loops.len(l: Loops) -> u64 { l.marks.len() }
+
+/// The loops of a path all inside `view`, or nothing when it is not made of loops alone.
+pub fn loops_in(p: geo.Path, m: geo.Mat, tol: f64, view: geo.IRect) -> Option<Loops> {
+    let l = Loops {}
+    let t = sane_tol(tol) * 0.05
+    let (x0, y0, x1, y1) = (view.x0.to_f32(), view.y0.to_f32(), view.x1.to_f32(), view.y1.to_f32())
+    let pts: [f64] = p.pts
+    let np = pts.len
+    let way: Vec<f32> = []
+    let i: u64 = 0
+    let (cx, cy): (f64, f64) = (0.0, 0.0)
+    for op in p.ops {
+        if op == geo.CLOSE {
+            if !l.home(mut way) { return .None }
+            continue
+        }
+        let move_to = op == geo.MOVE
+        if move_to && !l.home(mut way) { return .None }
+        if !move_to && way.is_empty() { return .None }
+        if op == geo.CUBIC {
+            if i + 6 > np { return .None }
+            let (ax, ay) = m.apply(pts[i], pts[i + 1])
+            let (bx, by) = m.apply(pts[i + 2], pts[i + 3])
+            let (ex, ey) = m.apply(pts[i + 4], pts[i + 5])
+            // The same test that lets `flatten_in` put a single edge.
+            if !cubic_is_line([cx, cy, ax, ay, bx, by, ex, ey], t) { return .None }
+            i += 4
+        }
+        if i + 2 > np { return .None }
+        let (x, y) = m.apply(pts[i], pts[i + 1])
+        i += 2
+        cx = x
+        cy = y
+        let fx = x.to_f32()
+        let fy = y.to_f32()
+        if !(fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1) { return .None }
+        if move_to {
+            way.clear()
+            way.push(fx)
+            way.push(fy)
+        } else if !l.step(mut way, fx, fy) { return .None }
+        if way.len() > LOOPS_DEPTH * 2 || (way.len() > LOOPS_HOPE * 2 && l.marks.is_empty()) { return .None }
+    }
+    if !l.home(mut way) { return .None }
+    .Some(move l)
+}
+
+/// Ends the contour where it began; does nothing stay open? The start remains, for lines that follow.
+fn Loops.home(mut l: Loops, mut way: Vec<f32>) -> bool {
+    if way.len() < 4 { return true }
+    let (x, y) = (way[0], way[1])
+    l.step(mut way, x, y) && way.len() == 2
+}
+
+/// Goes on to a corner and cuts off the loop it closes, if any. False: a loop of the wrong kind.
+@overflow(wrap)
+fn Loops.step(mut l: Loops, mut way: Vec<f32>, x: f32, y: f32) -> bool {
+    let n = way.len()
+    if way[n - 2] == x && way[n - 1] == y { return true }
+    let k: u64 = 2
+    while k <= 4 && n >= k * 2 {
+        let o = n - k * 2
+        if way[o] == x && way[o + 1] == y {
+            let good = true
+            if k == 3 {
+                good = l.cut([way[o], way[o + 1], way[o + 2], way[o + 3], way[o + 4], way[o + 5], LOOPS_NONE, LOOPS_NONE], 3)
+            } else if k == 4 {
+                good = l.cut([way[o], way[o + 1], way[o + 2], way[o + 3], way[o + 4], way[o + 5], way[o + 6], way[o + 7]], 4)
+            }
+            way.truncate(o + 2)
+            return good
+        }
+        k += 1
+    }
+    way.push(x)
+    way.push(y)
+    true
+}
+
+/// Keeps a loop of `n` corners unless it is flat; false when it is not convex.
+@overflow(wrap)
+fn Loops.cut(mut l: Loops, q: [f32; 8], n: u64) -> bool {
+    let sense: i32 = 0
+    let first: u64 = 0
+    for k in 0..n {
+        let a = k * 2
+        let b = (k + 1) % n * 2
+        let c = (k + 2) % n * 2
+        let ux = q[b].to_f64() - q[a].to_f64()
+        let uy = q[b + 1].to_f64() - q[a + 1].to_f64()
+        let vx = q[c].to_f64() - q[b].to_f64()
+        let vy = q[c + 1].to_f64() - q[b + 1].to_f64()
+        let z = ux * vy - uy * vx
+        let s: i32 = if z > 0.0 { 1 } else if z < 0.0 { -1 } else { 0 }
+        if s == 0 && n == 3 { return true }
+        if s == 0 || (k > 0 && s != sense) { return false }
+        sense = s
+        let f = first * 2
+        if q[a] < q[f] || (q[a] == q[f] && q[a + 1] < q[f + 1]) { first = k }
+    }
+    if l.sense == 0 { l.sense = sense } else if l.sense != sense { l.sense = 2 }
+    let h: u32 = 2166136261
+    for k in 0..4 {
+        let j = if k < n { (first + k) % n * 2 } else { 6u64 }
+        // Zero has two signs.
+        let x = q[j] + 0.0
+        let y = q[j + 1] + 0.0
+        l.pts.push(x)
+        l.pts.push(y)
+        h = (h ^ x.to_bits()) * 0x9e37_79b1
+        h = (h ^ (h >> 15) ^ y.to_bits()) * 0x85eb_ca77
+        h ^= h >> 13
+    }
+    l.marks.push(h)
+    true
+}
+
+/// Copies of loops that came before, among those of one of the `TWIN_PARTS` parts: the list and the place in it. All the lists
+/// have to turn one and the same way. Which copies are found is a matter of luck when many different loops share a mark.
+@overflow(wrap)
+pub fn twins(lists: [Loops], part: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let n: u64 = 0
+    for l in lists {
+        for h in l.marks { if (h >> 28).to_u64() == part { n += 1 } }
+    }
+    if n < 2 { return out }
+    let size: u64 = 4
+    while size < n * 2 { size *= 2 }
+    let seen = Vec.filled(size, (0u32, 0u32))
+    let i: u64 = 0
+    for l in lists {
+        for j in 0..l.marks.len() {
+            let h = l.marks[j]
+            if (h >> 28).to_u64() != part { continue }
+            let at = h.to_u64() & (size - 1)
+            let tries: u64 = 0
+            while tries < LOOPS_PROBES {
+                let (a, b) = seen[at]
+                if a == 0 {
+                    seen[at] = ((i + 1).to_u32(), j.to_u32())
+                    break
+                }
+                if loops_same(lists[a.to_u64() - 1], b.to_u64(), l, j) {
+                    out.push((i.to_u32(), j.to_u32()))
+                    break
+                }
+                at = (at + 1) & (size - 1)
+                tries += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn loops_same(a: Loops, i: u64, b: Loops, j: u64) -> bool {
+    if a.marks[i] != b.marks[j] { return false }
+    for k in 0..8 { if a.pts[i * 8 + k] != b.pts[j * 8 + k] { return false } }
+    true
+}
+
+/// The edges of the loops not marked in `gone` (empty: all of them), sorted. Every loop has a key of its own.
+@overflow(wrap)
+pub fn Loops.edges(l: Loops, gone: [bool], view: geo.IRect) -> Edges {
+    let s = Sink.new(view)
+    s.apart = false
+    let n = l.marks.len()
+    s.e.lines.reserve(n * 12)
+    s.e.keys.reserve(n * 3)
+    for i in 0..n {
+        if i < gone.len && gone[i] { continue }
+        let sides: u64 = if l.pts[i * 8 + 6] == LOOPS_NONE { 3 } else { 4 }
+        for k in 0..sides {
+            let a = i * 8 + k * 2
+            let b = i * 8 + (k + 1) % sides * 2
+            let (x, y) = (l.pts[a], l.pts[a + 1])
+            s.e.lines.push(x); s.e.lines.push(y); s.e.lines.push(l.pts[b]); s.e.lines.push(l.pts[b + 1])
+            s.e.keys.push(s.key)
+            if x < s.bx0 { s.bx0 = x }
+            if x > s.bx1 { s.bx1 = x }
+            if y < s.by0 { s.by0 = y }
+            if y > s.by1 { s.by1 = y }
+        }
+        s.key += 1
+    }
+    s.finish()
+}

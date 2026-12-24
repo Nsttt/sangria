@@ -13,7 +13,21 @@ struct Cut { ops: u64, pts: u64 }
 /// A flattened piece, how many keys it uses, and where its edges and keys begin in the whole.
 struct Heap { edges: rast.Edges, keys: u64, at: u64, key: u32 }
 
-fn flat_heap(p: geo.Path, m: geo.Mat, view: geo.IRect) -> rast.Edges needs { std.tasks.Tasks } {
+fn piece_of(p: geo.Path, a: Cut, b: Cut) -> geo.Path { geo.Path { ops: p.ops.slice(a.ops, b.ops), pts: p.pts.slice(a.pts, b.pts) } }
+
+/// Marks the loops that are copies of others, when all the path is loops that turn the same way.
+fn heap_twins(all: [rast.Loops], wind: bool) -> Vec<Vec<bool>> needs { std.tasks.Tasks } {
+    if !wind { return [] }
+    let sense = all[0].sense
+    for l in all { if l.sense != sense || l.len() == 0 || sense == 0 || sense == 2 { return [] } }
+    let idx: Vec<u64> = [k for k in 0..rast.TWIN_PARTS]
+    let found = std.tasks.par_map_dynamic(idx, 1) { k => rast.twins(all, k) }
+    let gone: Vec<Vec<bool>> = [Vec.filled(l.len(), false) for l in all]
+    for f in found { for t in f { gone[t.0.to_u64()][t.1.to_u64()] = true } }
+    gone
+}
+
+fn flat_heap(p: geo.Path, m: geo.Mat, view: geo.IRect, wind: bool) -> rast.Edges needs { std.tasks.Tasks } {
     let cuts: Vec<Cut> = [Cut { ops: 0, pts: 0 }]
     let at: u64 = 0
     let last: u64 = 0
@@ -27,9 +41,13 @@ fn flat_heap(p: geo.Path, m: geo.Mat, view: geo.IRect) -> rast.Edges needs { std
     cuts.push(Cut { ops: i, pts: at })
     let idx: Vec<u64> = [k for k in 0..cuts.len() - 1]
     let ends: [Cut] = cuts
+    // Paths of small loops are taken apart: what cancels out goes away and, if nothing can be erased by it, so do copies.
+    let loose = std.tasks.par_map_dynamic(idx, 1) { k => rast.loops_in(piece_of(p, ends[k], ends[k + 1]), m, TOL, view) ?? rast.Loops.new() }
+    let gone = heap_twins(loose, wind)
+    let all = gone.len() == loose.len()
+    if !all { gone.push([]) }
     let parts = std.tasks.par_map_dynamic(idx, 1) { k =>
-        let q = geo.Path { ops: p.ops.slice(ends[k].ops, ends[k + 1].ops), pts: p.pts.slice(ends[k].pts, ends[k + 1].pts) }
-        let e = rast.flatten_in(q, m, TOL, view)
+        let e = if loose[k].len() > 0 { loose[k].edges(gone[if all { k } else { 0u64 }], view) } else { rast.flatten_in(piece_of(p, ends[k], ends[k + 1]), m, TOL, view) }
         let top: u32 = 0
         for v in e.keys { top = std.num.max(top, v) }
         Heap { edges: move e, keys: top.to_u64() + 1, at: 0, key: 0 }

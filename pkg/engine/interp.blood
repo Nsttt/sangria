@@ -154,6 +154,7 @@ fn Ctx.paint_shape(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move q: P
         c.paint_edges(mut d, res, s, move e, even_odd, ink, alpha, depth)
         return
     }
+    q.wind = !even_odd
     let shape = c.later(move q)
     c.push(Item { op: .Fill, blend: s.blend, even_odd: even_odd, shape: shape, clip: s.clip, smask: s.smask, alpha: alpha, rgb: ink.rgb, box: box })
 }
