@@ -418,6 +418,9 @@ fn inherited(s: State, c: Ctx) -> u64 {
     h
 }
 
+/// Texels for `v` pixels of a form: at least twice as many, and the margin.
+fn tile_side(v: f64) -> u32 { let s: u32 = 16; while (s - 2 * QUAD_EDGE).to_f64() < v * 2.0 { s *= 2 }; s }
+
 /// Draws a small, often repeated form from a texture of itself. Only for forms whose result cannot depend on what is under
 /// them: isolated groups, and content that never blends, which composes the same one object at a time or all at once.
 /// The texture has at least twice the pixels it is shown at. False when the form has to be drawn the ordinary way.
@@ -435,18 +438,20 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let h = (bx * bx + by * by).sqrt()
     let long = std.f64.max(w, h)
     if !(long <= TILE_PX) || !(r.x1 > r.x0) || !(r.y1 > r.y0) { return false }
-    let side: u32 = 4
-    while side.to_f64() < long * 2.0 { side *= 2 }
-    let key = (id, inherited(outer, c), side)
-    // One clear texel all around, so that the edge of the form is part of the texture.
-    let k = (side - 2).to_f64()
-    let to = geo.Mat { a: k / (r.x1 - r.x0), d: k / (r.y1 - r.y0), e: 1.0 - r.x0 * k / (r.x1 - r.x0), f: 1.0 - r.y0 * k / (r.y1 - r.y0) }
+    // At least twice the pixels it is shown at, and clear texels all around, so that the edge of the form is part of the texture.
+    let sw = tile_side(w)
+    let sh = tile_side(h)
+    let key = (id, inherited(outer, c), (sw << 16) | sh)
+    let kw = (sw - 2 * QUAD_EDGE).to_f64()
+    let kh = (sh - 2 * QUAD_EDGE).to_f64()
+    let z = QUAD_EDGE.to_f64()
+    let to = geo.Mat { a: kw / (r.x1 - r.x0), d: kh / (r.y1 - r.y0), e: z - r.x0 * kw / (r.x1 - r.x0), f: z - r.y0 * kh / (r.y1 - r.y0) }
     let at = c.tiles.get_cloned(key) ?? NONE
     if at == NONE {
         let saved = std.mem.take(mut c.items)
         let blended = c.blended
         c.blended = false
-        let q = State { ctm: to, clip_box: geo.IRect { x1: side.to_i32(), y1: side.to_i32() }, ..outer }
+        let q = State { ctm: to, clip_box: geo.IRect { x0: QUAD_EDGE.to_i32(), y0: QUAD_EDGE.to_i32(), x1: (sw - QUAD_EDGE).to_i32(), y1: (sh - QUAD_EDGE).to_i32() }, ..outer }
         q.clip = NONE
         q.fill_alpha = 1.0
         q.line_alpha = 1.0
@@ -454,22 +459,21 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         q.smask = NONE
         c.form_body(mut d, res, f, q, depth)
         let size = c.size
-        c.size = [side, side]
+        c.size = [sw, sh]
         let sc = c.seal(move saved)
         c.size = size
         c.blended = blended
-        c.book.sources.push(.Texture(Texture { w: side, h: side, px: rasterize_rgba(c.book, sc, side, side), inv: geo.Mat.identity() }))
+        c.book.sources.push(.Texture(Texture { w: sw, h: sh, px: rasterize_rgba(c.book, sc, sw, sh), inv: geo.Mat.identity() }))
         at = (c.book.sources.len() - 1).to_u32()
         c.tiles.insert(key, at)
     }
     let .Some(inv) = m.invert() else { return true }
-    let e = 1.0 / k
-    let p = geo.Path.new()
-    p.rect(r.x0 - (r.x1 - r.x0) * e, r.y0 - (r.y1 - r.y0) * e, (r.x1 - r.x0) * (1.0 + 2.0 * e), (r.y1 - r.y0) * (1.0 + 2.0 * e))
-    let g = rast.flatten(p, m, TOL)
-    let box = g.box.meet(outer.clip_box)
+    let g = r.transform(m)
+    let box = geo.Rect { x0: g.x0 - 0.5, y0: g.y0 - 0.5, x1: g.x1 + 0.5, y1: g.y1 + 0.5 }.cover().meet(outer.clip_box)
     if box.is_empty() { return true }
-    c.book.sources.push(.Tile(TileUse { texture: at, inv: inv.then(to), taps: if side.to_f64() > long * 3.0 { 4 } else { 3 } }))
+    // Four look-ups do for pixels of up to four texels or so; the few forms smaller than that need more of them.
+    let look = TileUse { texture: at, inv: inv.then(to), taps: std.f64.clamp(std.f64.ceil(std.f64.max(kw / std.f64.max(w, 1.0), kh / std.f64.max(h, 1.0))), 1.0, 8.0).to_u32(), bilinear: true }
+    c.book.sources.push(if kw < w * 5.0 && kh < h * 5.0 { .Quad(look) } else { .Tile(look) })
     c.push(Item { op: .Image, blend: outer.blend, clip: outer.clip, smask: outer.smask, alpha: outer.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: box })
     true
 }

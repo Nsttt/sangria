@@ -111,7 +111,7 @@ fn grow(mut v: Vec<f32>, n: u64) { if v.len() < n { v.reserve(n - v.len()); whil
 
 /// One linear look-up per pixel in a softened texture, only where `m` covers something.
 @overflow(wrap)
-fn sample_cell(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
+fn sample_cell(t: Texture, inv_: geo.Mat, tint: [f32; 3], m: rast.Mask, mut out: Vec<f32>) {
     let box = m.box
     let n = box.w().to_u64()
     grow(mut out, area4(box))
@@ -120,6 +120,7 @@ fn sample_cell(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
     let wide = t.w.to_u64() + 1
     if t.px.len() < wide * (t.h.to_u64() + 1) * 4 { return }
     let (du, dv) = (fixed(wrapped(inv_.a, w)), fixed(wrapped(inv_.b, h)))
+    let color = std.simd.f32x4.from_array([tint[0], tint[1], tint[2], 1.0])
     let (ew, eh) = (t.w.to_i64() << FRACTION, t.h.to_i64() << FRACTION)
     let px = t.px.view_of()
     for y in box.y0..box.y1 {
@@ -130,16 +131,7 @@ fn sample_cell(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
         let b = std.num.min(fixed(wrapped(v, h)), eh - 1)
         for i in 0..n {
             if cov[i] != 0 {
-                let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
-                let p = std.simd.f32x4.load_slice(px, at)
-                let q = std.simd.f32x4.load_slice(px, at + 4)
-                let s = std.simd.f32x4.load_slice(px, at + wide * 4)
-                let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
-                let ku = std.simd.f32x4.splat((a & FRACTION_MASK).to_f32() * FRACTION_STEP)
-                let kv = std.simd.f32x4.splat((b & FRACTION_MASK).to_f32() * FRACTION_STEP)
-                let top = std.simd.f32x4.fma(q - p, ku, p)
-                let low = std.simd.f32x4.fma(z - s, ku, s)
-                std.simd.f32x4.store_slice(std.simd.f32x4.fma(low - top, kv, top), mut out, (r + i) * 4)
+                std.simd.f32x4.store_slice(look(px, wide, a, b) * color, mut out, (r + i) * 4)
             }
             // Both steps are less than the texture is long.
             a += du
@@ -158,10 +150,12 @@ const DUST_SIDE: u32 = 32
 /// A pattern ready to be repeated: its content, box and steps, and the color of an uncolored one.
 struct Motif { data: [u8], res: cos.Obj, cell: geo.Rect, xs: f64, ys: f64, ink: Ink, colored: bool, depth: u32 }
 
-/// Draws one step of the pattern on `tw` x `th` texels, each `grain` page pixels wide.
-fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, to: geo.Mat, tw: u32, th: u32, grain: f64) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs } {
+/// Draws one step of the pattern on `tw` x `th` texels, each `grain` page pixels wide, uncolored content in `ink`. Second, whether
+/// anything in it blends.
+fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, ink: Ink, to: geo.Mat, tw: u32, th: u32, grain: f64) -> (Vec<f32>, bool) needs { std.tasks.Tasks, std.sys.Fs } {
     let saved = std.mem.take(mut c.items)
     let blended = c.blended
+    c.blended = false
     let coarse = c.grain
     let knock = c.knock
     c.knock = false
@@ -172,16 +166,23 @@ fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, to: geo.Mat, tw: u32, th:
     let ny = std.f64.clamp(std.f64.ceil((g.cell.y1 - g.cell.y0) / g.ys - 1.0e-9), 1.0, 4.0).to_i32()
     for j in 0..ny { for i in 0..nx {
         let t = geo.Mat.translate(-(i.to_f64()) * g.xs, -(j.to_f64()) * g.ys).then(to)
-        c.run_cell(mut d, g.res, g.data, t, g.cell, q, g.ink, g.colored, g.depth)
+        c.run_cell(mut d, g.res, g.data, t, g.cell, q, ink, g.colored, g.depth)
     } }
     let size = c.size
     c.size = [tw, th]
     let sc = c.seal(move saved)
     c.size = size
+    let mixes = c.blended
     c.blended = blended
     c.grain = coarse
     c.knock = knock
-    rasterize_rgba(c.book, sc, tw, th)
+    (rasterize_rgba(c.book, sc, tw, th), mixes)
+}
+/// Whether all there is in a texture is white, more or less opaque.
+fn all_white(px: [f32]) -> bool {
+    let i: u64 = 0
+    while i + 3 < px.len() { let a = px[i + 3]; if std.f32.abs(px[i] - a) > 1.0e-4 || std.f32.abs(px[i + 1] - a) > 1.0e-4 || std.f32.abs(px[i + 2] - a) > 1.0e-4 { return false }; i += 4 }
+    true
 }
 
 @overflow(wrap)
@@ -190,26 +191,35 @@ fn stir(v: [f64]) -> u64 { let h: u64 = 14695981039346656037; for x in v { h = (
 /// Fills `it` with a pattern whose steps are `dw` x `dh` pixels; `inv` takes pixels to pattern space.
 fn Ctx.repeat(mut c: Ctx, mut d: cos.Doc, it: Item, g: Motif, inv: geo.Mat, dw: f64, dh: f64) needs { std.tasks.Tasks, std.sys.Fs } {
     let id = ref_key(ink_ref(g.ink))
-    let tint = if g.colored { 0u64 } else { stir([g.ink.rgb[0].to_f64(), g.ink.rgb[1].to_f64(), g.ink.rgb[2].to_f64()]) }
+    // An uncolored cell is drawn in white and takes its color as it is used, unless what it does inside depends on the color.
+    let tint = if g.colored { [1.0f32, 1.0, 1.0] } else { g.ink.rgb }
     let dust = dw * c.grain < DUST && dh * c.grain < DUST
     let full = c.cell_px > CELL_POOL
     let tw = if dust { DUST_SIDE } else if full { 64 } else { cell_side(dw, c.grain < 1.0) }
     let th = if dust { DUST_SIDE } else if full { 64 } else { cell_side(dh, c.grain < 1.0) }
     let to = geo.Mat { a: tw.to_f64() / g.xs, d: th.to_f64() / g.ys, e: -g.cell.x0 * tw.to_f64() / g.xs, f: -g.cell.y0 * th.to_f64() / g.ys }
-    let key = (id ^ if dust { 1u64 << 59 } else { 0 }, (tw.to_u64() << 32) | th.to_u64(), tint)
-    let at = if id == 0 { NONE } else { c.cells.get_cloned(key) ?? NONE }
+    let name = id ^ if dust { 1u64 << 59 } else { 0 }
+    let sides = (tw.to_u64() << 32) | th.to_u64()
+    let own = (name, sides, if g.colored { 0u64 } else { stir([g.ink.rgb[0].to_f64(), g.ink.rgb[1].to_f64(), g.ink.rgb[2].to_f64()]) | 1 })
+    let at = if id == 0 { NONE } else { c.cells.get_cloned((name, sides, 0)) ?? c.cells.get_cloned(own) ?? NONE }
     if at == NONE {
-        let px = c.draw_cell(mut d, g, to, tw, th, c.grain * std.f64.max(dw / tw.to_f64(), dh / th.to_f64()))
+        let grain = c.grain * std.f64.max(dw / tw.to_f64(), dh / th.to_f64())
+        // In white first: when nothing but the color of the ink is in it, that is all any ink needs.
+        let (px, mixes) = c.draw_cell(mut d, g, if g.colored { g.ink } else { Ink { rgb: [1.0, 1.0, 1.0], ..g.ink } }, to, tw, th, grain)
+        let shared = g.colored || (!mixes && all_white(px))
+        if !shared { let (again, _) = c.draw_cell(mut d, g, g.ink, to, tw, th, grain); px = again.clone(); if id == 0 { tint = [1.0, 1.0, 1.0] } }
         if dust { px = mean(px) }
         c.cell_px += px.len() / 4
         c.book.sources.push(.Texture(Texture { w: if dust { 1 } else { tw }, h: if dust { 1 } else { th }, px: move px, inv: geo.Mat.identity(), wrap: true }))
         at = (c.book.sources.len() - 1).to_u32()
-        if id != 0 { c.cells.insert(key, at) }
+        if id != 0 { c.cells.insert(if shared { (name, sides, 0) } else { own }, at) }
     }
+    // Found under its own color: the color is in it already.
+    if id != 0 && !c.cells.contains((name, sides, 0)) { tint = [1.0, 1.0, 1.0] }
     if dust {
         let q: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
         if c.book.sources[at.to_u64()] is .Texture(t) { q = [t.px[0], t.px[1], t.px[2], t.px[3]] }
-        if q[3] > 0.0 { c.push(Item { rgb: [q[0] / q[3], q[1] / q[3], q[2] / q[3]], alpha: it.alpha * q[3], ..it }) }
+        if q[3] > 0.0 { c.push(Item { rgb: [tint[0] * q[0] / q[3], tint[1] * q[1] / q[3], tint[2] * q[2] / q[3]], alpha: it.alpha * q[3], ..it }) }
         return
     }
     let texels = inv.then(to)
@@ -227,7 +237,7 @@ fn Ctx.repeat(mut c: Ctx, mut d: cos.Doc, it: Item, g: Motif, inv: geo.Mat, dw: 
     let k = c.softened.get_cloned(soft) ?? NONE
     if k == NONE {
         if c.cell_px > CELL_POOL {
-            c.book.sources.push(.Tile(TileUse { texture: at, inv: texels, taps: 4 }))
+            c.book.sources.push(.Tile(TileUse { texture: at, inv: texels, taps: 4, tint: tint }))
             c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
             return
         }
@@ -238,7 +248,7 @@ fn Ctx.repeat(mut c: Ctx, mut d: cos.Doc, it: Item, g: Motif, inv: geo.Mat, dw: 
         k = (c.book.sources.len() - 1).to_u32()
         c.softened.insert(soft, k)
     }
-    c.book.sources.push(.Cell(TileUse { texture: k, inv: texels.then(geo.Mat.translate(-p.0, -p.1)), taps: 1 }))
+    c.book.sources.push(.Cell(TileUse { texture: k, inv: texels.then(geo.Mat.translate(-p.0, -p.1)), taps: 1, tint: tint }))
     c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
 }
 fn ink_ref(i: Ink) -> cos.Obj { i.pattern }

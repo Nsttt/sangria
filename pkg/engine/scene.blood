@@ -61,9 +61,9 @@ pub struct ShadeUse { pub shading: color.Shading, pub inv: geo.Mat, pub fwd: geo
 
 /// Another source's texels through a different matrix.
 @derive(Copy)
-pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false }
+pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false, pub tint: [f32; 3] = [1.0, 1.0, 1.0] }
 
-pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse), Cell(TileUse), Still(TileUse), Fine(FineUse) }
+pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse), Cell(TileUse), Still(TileUse), Quad(TileUse), Fine(FineUse) }
 
 pub struct SoftMask {
     pub scene: u32,

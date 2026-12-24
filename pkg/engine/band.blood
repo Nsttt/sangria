@@ -115,6 +115,12 @@ fn texel(t: Texture, u: i64, v: i64, w: i64, h: i64) -> simd<f32, 4> {
     std.simd.f32x4.load_slice(t.px, (y * w + x).to_u64() * 4)
 }
 
+/// Gives a white source its color.
+fn dye(mut v: Vec<f32>, t: [f32; 3]) {
+    let i: u64 = 0
+    while i + 3 < v.len() { v[i] *= t[0]; v[i + 1] *= t[1]; v[i + 2] *= t[2]; i += 4 }
+}
+
 /// Composites the coverage in `m` (already clipped) with the item's paint.
 fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32>, mut wk: Worker) {
     let b = m.box
@@ -123,9 +129,10 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
     if it.source != NONE {
         match book.sources[it.source.to_u64()] {
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
-            .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows) } else { rows.clear() },
-            .Cell(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_cell(t, u.inv, m, mut rows) } else { rows.clear() },
+            .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows); if u.tint[0] * u.tint[1] * u.tint[2] != 1.0 { dye(mut rows, u.tint) } } else { rows.clear() },
+            .Cell(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_cell(t, u.inv, u.tint, m, mut rows) } else { rows.clear() },
             .Still(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_still(t, u.inv, m, mut rows) } else { rows.clear() },
+            .Quad(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_quad(t, u.inv, m, mut rows) } else { rows.clear() },
             .Fine(u) => paint_fine(book, u, b, mut rows, mut wk),
             .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
         }
@@ -138,7 +145,12 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
         let r = (y - b.y0).to_u64() * w
         let cov = m.data.view_of()[r..r + w]
         let at = row_at(layer.box, b.x0, y) * 4
-        if !layer.shape.is_empty() { row_shape(mut layer.shape.items.slice_mut(at / 4, at / 4 + w), [], cov) }
+        if !layer.shape.is_empty() {
+            // The texture of a form does not tell its shape from its opacity: anything clearly there counts as whole.
+            let own: Vec<f32> = []
+            if (it.op is .Image) && it.shape == NONE && it.source != NONE { for x in 0..w { own.push(std.f32.min(1.0, rows[(r + x) * 4 + 3] * 4.0f32)) } }
+            row_shape(mut layer.shape.items.slice_mut(at / 4, at / 4 + w), own, cov)
+        }
         if layer.knockout {
             let src = rows.view_of()[r * 4..(r + w) * 4]
             let base = if layer.base.is_empty() { layer.base.view_of() } else { layer.base.view_of()[at..at + w * 4] }

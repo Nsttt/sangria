@@ -184,6 +184,66 @@ fn within(a: f64, d: f64, lo: f64, hi: f64, n: u64, mut from: u64, mut to: u64) 
     to = std.num.max(from, std.num.min(to, j))
 }
 
+/// Four linear look-ups per pixel, a quarter of it away from its center each way: together they weigh everything in a pixel of up
+/// to about four texels a side. The texture has a clear margin at least `QUAD_EDGE` wide.
+@overflow(wrap)
+fn sample_quad(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
+    let box = m.box
+    let n = box.w().to_u64()
+    grow(mut out, area4(box))
+    let wide = t.w.to_u64()
+    let zero = std.simd.f32x4.splat(0.0)
+    let px = t.px.view_of()
+    let far = 0.25 * std.f64.max(std.f64.abs(inv_.a) + std.f64.abs(inv_.c), std.f64.abs(inv_.b) + std.f64.abs(inv_.d))
+    let (mw, mh) = (t.w.to_f64() - 1.0 - far, t.h.to_f64() - 1.0 - far)
+    if t.px.len() < wide * t.h.to_u64() * 4 || !(far < QUAD_EDGE.to_f64()) || !(mw > far) || !(mh > far) || !(std.f64.abs(inv_.e) + std.f64.abs(inv_.f) < 1.0e12) {
+        for i in 0..area4(box) { out[i] = 0.0f32 }
+        return
+    }
+    let du = fixed(inv_.a)
+    let dv = fixed(inv_.b)
+    let (pa, pb) = (fixed((inv_.a + inv_.c) * 0.25), fixed((inv_.b + inv_.d) * 0.25))
+    let (qa, qb) = (fixed((inv_.a - inv_.c) * 0.25), fixed((inv_.b - inv_.d) * 0.25))
+    let quarter = std.simd.f32x4.splat(0.25)
+    for y in box.y0..box.y1 {
+        let r = (y - box.y0).to_u64() * n
+        let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let from: u64 = 0
+        let to = n
+        // A little inside, so that rounding cannot take a look-up out.
+        within(u - 0.5, inv_.a, far + 1.0e-3, mw - 1.0e-3, n, mut from, mut to)
+        within(v - 0.5, inv_.b, far + 1.0e-3, mh - 1.0e-3, n, mut from, mut to)
+        for i in 0..from { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
+        for i in to..n { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
+        if from >= to { continue }
+        let a = fixed(u - 0.5 + inv_.a * from.to_f64())
+        let b = fixed(v - 0.5 + inv_.b * from.to_f64())
+        for i in from..to {
+            let s = look(px, wide, a + pa, b + pb) + look(px, wide, a - pa, b - pb) + look(px, wide, a + qa, b + qb) + look(px, wide, a - qa, b - qb)
+            std.simd.f32x4.store_slice(s * quarter, mut out, (r + i) * 4)
+            a += du
+            b += dv
+        }
+    }
+}
+/// Clear texels around a texture for `sample_quad`: pixels it leaves out only see these.
+const QUAD_EDGE: u32 = 5
+
+/// The texture at `a`, `b`, in fixed point from the center of its first texel.
+@inline(always) @overflow(wrap)
+fn look(px: [f32], wide: u64, a: i64, b: i64) -> simd<f32, 4> {
+    let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
+    let p = std.simd.f32x4.load_slice(px, at)
+    let q = std.simd.f32x4.load_slice(px, at + 4)
+    let s = std.simd.f32x4.load_slice(px, at + wide * 4)
+    let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
+    let ku = std.simd.f32x4.splat((a & FRACTION_MASK).to_f32() * FRACTION_STEP)
+    let kv = std.simd.f32x4.splat((b & FRACTION_MASK).to_f32() * FRACTION_STEP)
+    let top = std.simd.f32x4.fma(q - p, ku, p)
+    let low = std.simd.f32x4.fma(z - s, ku, s)
+    std.simd.f32x4.fma(low - top, kv, top)
+}
+
 /// One linear look-up per pixel in a texture that is clear beyond its border.
 @overflow(wrap)
 fn sample_still(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
@@ -220,16 +280,7 @@ fn sample_still(t: Texture, inv_: geo.Mat, m: rast.Mask, mut out: Vec<f32>) {
         for i in 0..from { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
         for i in to..n { std.simd.f32x4.store_slice(zero, mut out, (r + i) * 4) }
         for i in from..to {
-            let at = ((b >> FRACTION).to_u64() * wide + (a >> FRACTION).to_u64()) * 4
-            let p = std.simd.f32x4.load_slice(px, at)
-            let q = std.simd.f32x4.load_slice(px, at + 4)
-            let s = std.simd.f32x4.load_slice(px, at + wide * 4)
-            let z = std.simd.f32x4.load_slice(px, at + wide * 4 + 4)
-            let ku = std.simd.f32x4.splat((a & FRACTION_MASK).to_f32() * FRACTION_STEP)
-            let kv = std.simd.f32x4.splat((b & FRACTION_MASK).to_f32() * FRACTION_STEP)
-            let top = std.simd.f32x4.fma(q - p, ku, p)
-            let low = std.simd.f32x4.fma(z - s, ku, s)
-            std.simd.f32x4.store_slice(std.simd.f32x4.fma(low - top, kv, top), mut out, (r + i) * 4)
+            std.simd.f32x4.store_slice(look(px, wide, a, b), mut out, (r + i) * 4)
             a += du
             b += dv
         }
