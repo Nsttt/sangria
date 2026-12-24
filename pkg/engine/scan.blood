@@ -170,7 +170,7 @@ const FILMS_MAX: u64 = 1_610_612_736
 
 fn Scan.new(plan: Plan) -> Scan {
     Scan { plan: Plan { w: plan.w, h: plan.h, top: plan.top, lead: plan.lead, start: plan.start, saved: plan.saved.clone(), names: plan.names.clone(), fonts: plan.fonts.clone(), lines: plan.lines.clone(), shapes: plan.shapes.clone() },
-        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(WINDOW_BYTES + 64, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
+        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(MARKS, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
 }
 
 /// Begins at the top of the page, with nothing to suppose.
@@ -326,10 +326,26 @@ fn digits(t: u64, d: u64) -> u64 {
     v = v * 10 + (v >> 8)
     ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32
 }
-const TENS: [u64; 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
+/// For a point after `d` digits and a number that ends after `e` bytes: which byte is each of the last twelve digits, in
+/// groups of three with a gap after each.
+const SPREAD: [u8; 2048] = build_spread()
+fn build_spread() -> [u8; 2048] {
+    let t: [u8; 2048] = [16; 2048]
+    for d in 0u64..8 { for e in d + 1..14 {
+        let digits = e - 1
+        for k in 0..std.num.min(digits, 12) {
+            // Digit `k` counting from the right.
+            let from = digits - 1 - k
+            let at = from + (if from >= d { 1u64 } else { 0u64 })
+            t[(d * 16 + e) * 16 + (3 - k / 3) * 4 + 2 - k % 3] = at.to_u8()
+        }
+    } }
+    t
+}
 
 /// Bytes looked at in one go for the starts of tokens.
 const WINDOW_BYTES: u64 = 16384
+const MARKS: u64 = 16512
 // Classes by nibble: 1 and 2 white space, the others delimiters. A byte is in a class when both nibbles have its bit.
 const LOW: [u8; 16] = [3, 0, 0, 0, 0, 4, 0, 0, 4, 5, 1, 16, 9, 17, 8, 4]
 const HIGH: [u8; 16] = [1, 0, 6, 8, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -346,20 +362,26 @@ fn find_tokens(s: [u8], from: u64, to: u64, mut out: Vec<u32>) -> u64 {
     let prev = std.simd.u8x16.splat(1)
     let n: u64 = 0
     let i = from
-    let room = out.len()
-    let dst = out.items.slice_mut(0, room)
+    let dst = out.items.slice_mut(0, MARKS)
     while i < to {
-        let v = if i + 16 <= s.len() { std.simd.u8x16.load(s, i) } else { std.simd.u8x16.load_tail(s, i, 32) }
-        let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
-        let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
-        prev = k
-        let bits = (start != zero).bitmask().to_u64()
-        if n + 16 > room { break }
+        let bits: u64 = 0
+        for q in 0..4u64 {
+            let p = i + q * 16
+            let v = if p + 16 <= s.len() { std.simd.u8x16.load(s, p) } else if p < s.len() { std.simd.u8x16.load_tail(s, p, 32) } else { std.simd.u8x16.splat(32) }
+            let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
+            let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
+            prev = k
+            bits |= (start != zero).bitmask().to_u64() << (q * 16).to_u32()
+        }
+        if n >= MARKS - 64 { break }
         let c = bits.popcount()
-        for q in 0..4u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
-        if c > 4 { for q in 4..c { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 } }
+        for q in 0..8u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+        if c > 8 {
+            for q in 8..16u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+            if c > 16 { for q in 16..c { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 } }
+        }
         n += c
-        i += 16
+        i += 64
     }
     n
 }
@@ -380,6 +402,9 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
     let marks: u64 = 0
     // The token at `i` starts right after a number: it is not in the list.
     let glued = false
+    let nine = std.simd.u8x16.splat(9)
+    let none = std.simd.u32x4.splat(0)
+    let hundreds = std.simd.u8x16.from_array([100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0])
     loop {
         // The next place where a token starts, past what has been read.
         if glued {
@@ -402,34 +427,29 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
         let c = s[i]
         let k = CLASS[c.to_u64()]
         if k == 4 {
-            if i + 24 <= n {
-                let sign = c == '-' || c == '+'
-                let p = i + (if sign { 1u64 } else { 0u64 })
-                let t = std.bytes.load_u64_le(s, p) ^ 0x3030303030303030
-                let stopper = ((t + 0x7676767676767676) | t) & 0x8080808080808080
-                if stopper != 0 {
-                    let d = (stopper.trailing_zeros() >> 3) & 7
-                    let v = digits(t, d)
-                    let e = p + d
-                    let x = 0.0
-                    let ok = false
-                    if s[e] == '.' {
-                        let t2 = std.bytes.load_u64_le(s, e + 1) ^ 0x3030303030303030
-                        let s2 = ((t2 + 0x7676767676767676) | t2) & 0x8080808080808080
-                        if s2 != 0 {
-                            let d2 = (s2.trailing_zeros() >> 3) & 7
-                            x = (v * TENS[d2] + digits(t2, d2)).to_f64() / POW10[d2]
-                            e += 1 + d2
-                            ok = true
-                        }
-                    } else { x = v.to_f64(); ok = true }
-                    // A number glued to something else is read byte by byte.
-                    if ok && (CLASS[s[e].to_u64()] & 3) != 0 {
-                        num[have & 15] = if c == '-' { -x } else { x }
-                        have += 1
-                        i = e
-                        continue
-                    }
+            let p = if c < '.' { i + 1 } else { i }
+            if p + 16 < n {
+                // The digits and the point, all at once: where the point is and where the number ends pick the shuffle that
+                // lines the digits up in groups of three.
+                let z = std.simd.u8x16.load(s, p) ^ std.simd.u8x16.splat(48)
+                let stops = (std.simd.u8x16.max(z, nine) != nine).bitmask().to_u64()
+                let d = stops.trailing_zeros()
+                let e = (stops & (stops - 1)).trailing_zeros()
+                if e <= 13 && d < 8 && s[p + d] == '.' && (CLASS[s[p + e].to_u64()] & 3) != 0 {
+                    let g = std.simd.u32x4.to_array(std.simd.u8x16.udot(none, std.simd.u8x16.swizzle(z, std.simd.u8x16.load(SPREAD, ((d & 7) * 16 + (e & 15)) * 16)), hundreds))
+                    let v = ((g[0].to_u64() * 1000 + g[1].to_u64()) * 1000 + g[2].to_u64()) * 1000 + g[3].to_u64()
+                    let x = v.to_f64() / POW10[(e - 1 - d) & 15]
+                    num[have & 15] = if c == '-' { -x } else { x }
+                    have += 1
+                    i = p + e
+                    continue
+                }
+                if d > 0 && d < 8 && (CLASS[s[p + d].to_u64()] & 3) != 0 {
+                    let x = digits(std.bytes.load_u64_le(s, p) ^ 0x3030303030303030, d).to_f64()
+                    num[have & 15] = if c == '-' { -x } else { x }
+                    have += 1
+                    i = p + d
+                    continue
                 }
             }
             let v = number(s, mut i)

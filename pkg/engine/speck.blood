@@ -78,6 +78,17 @@ const PITCH: u64 = 10
 /// Adds the edge a-b to the signed area accumulator of a window. Coordinates are relative to it and inside it.
 @inline(always) @overflow(wrap)
 fn cover_edge(mut acc: [f32; 128], ax_: f32, ay_: f32, bx_: f32, by_: f32) {
+    let r0 = ay_.to_u64()
+    let q0 = ax_.to_u64()
+    if r0 == by_.to_u64() && q0 == bx_.to_u64() {
+        // Inside one pixel.
+        let d = by_ - ay_
+        let h = d * ((ax_ + bx_) * 0.5 - q0.to_f32())
+        let k = r0 * PITCH + q0
+        acc[k & 127] += d - h
+        acc[(k + 1) & 127] += h
+        return
+    }
     if ay_ == by_ { return }
     let up = ay_ > by_
     let ax = if up { bx_ } else { ax_ }
