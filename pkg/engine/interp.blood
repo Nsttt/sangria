@@ -55,6 +55,9 @@ pub struct Ctx {
     cells: Map<u64, u32>,
     /// Decoded images: (image, reduction, stencil color) to a texture source.
     rasters: Map<(u64, u64, u64), u32>,
+    /// Images with an exact picture, and the page pixels in all of those.
+    exact: Set<u64>,
+    exact_cells: u64 = 0,
     /// What is known of each form XObject, by identity.
     forms: Map<u64, FormUse>,
     /// Finished form tiles: (form, inherited state, size) to a texture source.
@@ -74,7 +77,7 @@ pub struct Ctx {
 }
 fn Ctx.new() -> Ctx {
     Ctx {
-        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), exact: Set.new(), forms: Map.new(), tiles: Map.new(),
         faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
@@ -567,12 +570,11 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     let tint: u64 = if stencil { (ink[0] * 255.0f32).to_u64() | ((ink[1] * 255.0f32).to_u64() << 8) | ((ink[2] * 255.0f32).to_u64() << 16) | (1u64 << 24) } else { 0 }
     let key = (id, (block(w, dw) << 32) ^ block(h, dh), tint)
     let at = if id == 0 { NONE } else { c.rasters.get_cloned(key) ?? NONE }
+    let source = NONE
+    if at == NONE { source = c.exact_image(mut d, res, o, data, m, box, ink, id) }
+    if source == NONE {
     if at == NONE {
-        let src = if data is .Some(x) { x.clone() } else {
-            // An image says how big it is, so its own size is the limit, however well it packs.
-            let bits = std.num.clamp(image_int(mut d, o, "BitsPerComponent", "BPC", 8), 1, 16).to_u64()
-            d.stream(o, std.num.min((w * bits / 2 + 3) * h + 65_536, MAX_STREAM * 8))
-        }
+        let src = if data is .Some(x) { x.clone() } else { image_data(mut d, o) }
         let .Some(r) = load_raster(mut d, res, o, move src, dw, dh, ink) else { return }
         c.book.sources.push(.Texture(Texture { w: r.w.to_u32(), h: r.h.to_u32(), px: std.mem.take(mut r.px), inv: geo.Mat.identity(), bilinear: r.smooth }))
         at = (c.book.sources.len() - 1).to_u32()
@@ -584,7 +586,8 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     if c.book.sources[at.to_u64()] is .Texture(t) { tw = t.w.to_u64(); th = t.h.to_u64(); smooth = t.bilinear }
     let ratio = std.f64.max(tw.to_f64() / std.f64.max(1.0, dw), th.to_f64() / std.f64.max(1.0, dh))
     c.book.sources.push(.Tile(TileUse { texture: at, inv: texels(m, tw, th), taps: taps_for(ratio), bilinear: smooth && ratio < 1.0 }))
-    let source = (c.book.sources.len() - 1).to_u32()
+    source = (c.book.sources.len() - 1).to_u32()
+    }
     let shape = c.shape(move e)
     // An image's own soft mask takes the place of the one in the graphics state (ISO 32000-1, 11.6.5.3).
     let own = d.get(o, "SMask")

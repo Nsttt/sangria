@@ -68,6 +68,17 @@ fn sample(t: Texture, inv_: geo.Mat, taps: u32, bilinear: bool, box: geo.IRect, 
     let step = 1.0 / n.to_f64()
     let w = t.w.to_i64()
     let h = t.h.to_i64()
+    if n == 1 && !bilinear && !t.wrap && inv_.a == 1.0 && inv_.d == 1.0 && inv_.b == 0.0 && inv_.c == 0.0 && std.f64.floor(inv_.e) == inv_.e && std.f64.floor(inv_.f) == inv_.f {
+        // One texel per pixel.
+        let x = box.x0.to_i64() + inv_.e.to_i64()
+        if x >= 0 && x + box.w().to_i64() <= w {
+            for y in box.y0..box.y1 {
+                let r = ((std.num.clamp(y.to_i64() + inv_.f.to_i64(), 0, h - 1) * w + x) * 4).to_u64()
+                for v in t.px.view_of()[r..r + box.w().to_u64() * 4] { out.push(v) }
+            }
+            return
+        }
+    }
     for y in box.y0..box.y1 {
         for x in box.x0..box.x1 {
             let acc = std.simd.f32x4.splat(0.0)

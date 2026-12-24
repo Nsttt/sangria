@@ -129,7 +129,16 @@ priv fn canon_build(lens: [u8], empty_ok: bool, mut c: Canon) -> u64 {
     let n = lens.len()
     if n > 288 { return 0 }
     let counts = [0u32; 16]
-    for i in 0..n { counts[lens[i].to_u64() & 15] += 1 }
+    let i: u64 = 0
+    while i < n {
+        // Most alphabets are mostly holes.
+        if n >= 8 && i <= n - 8 && std.bytes.load_u64_le(lens, i) == 0 {
+            i += 8
+            continue
+        }
+        counts[lens[i].to_u64() & 15] += 1
+        i += 1
+    }
     counts[0] = 0
     let used: u32 = 0
     let sum: u32 = 0
@@ -151,11 +160,17 @@ priv fn canon_build(lens: [u8], empty_ok: bool, mut c: Canon) -> u64 {
     if used != 32_768 && !(used == 16_384 && counts[1] == 1) && !(used == 0 && empty_ok) { return 0 }
     // Unused symbols land past the live ones, so the loop has no branch.
     next[0] = 319
-    for i in 0..n {
+    i = 0
+    while i < n {
+        if n >= 8 && i <= n - 8 && std.bytes.load_u64_le(lens, i) == 0 {
+            i += 8
+            continue
+        }
         let w = lens[i].to_u64() & 15
         let at = next[w]
         c.sorted[at.to_u64() & 511] = i.to_u16()
         next[w] = at + (if w != 0 { 1u32 } else { 0u32 })
+        i += 1
     }
     if longest == 0 { 1 } else { longest }
 }
@@ -184,14 +199,52 @@ priv struct Atoms {
     first: [u16; 16]
 }
 
+/// Repeats the first `size` entries of both arrays right after themselves.
+@inline
+@overflow(wrap)
+priv fn double_main(mut take: [u8], mut plan: [u64], size: u64) {
+    if size == 0 || size > 2048 || take.len() < size * 2 || plan.len() < size * 2 { return }
+    if size < 32 {
+        for i in 0..size {
+            take[size + i] = take[i]
+            plan[size + i] = plan[i]
+        }
+        return
+    }
+    let i: u64 = 0
+    while i <= size - 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(take, i), mut take, size + i)
+        i += 32
+    }
+    i = 0
+    while i <= size - 8 {
+        let a = plan[i]
+        let b = plan[i + 1]
+        let c = plan[i + 2]
+        let d = plan[i + 3]
+        let e = plan[i + 4]
+        let f = plan[i + 5]
+        let g = plan[i + 6]
+        let h = plan[i + 7]
+        plan[size + i] = a
+        plan[size + i + 1] = b
+        plan[size + i + 2] = c
+        plan[size + i + 3] = d
+        plan[size + i + 4] = e
+        plan[size + i + 5] = f
+        plan[size + i + 6] = g
+        plan[size + i + 7] = h
+        i += 8
+    }
+}
+
 /// Fills the main table one code length at a time. Each pass doubles the table, so an entry only
 /// has to be written once, and then places every single code of that length and every combination
 /// whose code bits add up to it: a literal and an older entry, or a short match and its distance.
 @overflow(wrap)
 priv fn fill_main(c: Canon, dc: Canon, bits: u64, mut a: Atoms, mut take: [u8], mut plan: [u64]) -> bool {
-    if bits > MAIN_BITS || take.len() < (1u64 << bits) || plan.len() < (1u64 << bits) { return false }
-    let room = a.plan.len()
-    if a.code.len() < room || a.take.len() < room { return false }
+    let mask = (1u64 << (bits & 15)) - 1
+    if bits > 12 || mask >= 4096 || take.len() <= mask || plan.len() <= mask { return false }
     let shortest: u64 = 16
     for len in 1..16u64 {
         if c.first[len + 1] > c.first[len] && c.sorted[c.first[len].to_u64()] < 256 {
@@ -199,64 +252,61 @@ priv fn fill_main(c: Canon, dc: Canon, bits: u64, mut a: Atoms, mut take: [u8], 
             break
         }
     }
-    // Only entries this short can still follow a literal.
+    // Only entries this short can still follow a literal, and only literals this short can lead.
     let keep = if shortest < bits { bits - shortest } else { 0u64 }
     take[0] = SLOW.to_u8()
     let size: u64 = 1
     let code: u32 = 0
     let n: u64 = 0
-    let lits_end = [0u16; 16]
-    let match_code = [0u16; 24]
-    let match_used = [0u8; 24]
-    let match_sym = [0u8; 24]
+    let lit_code = [0u16; 256]
+    let lit_plan = [0u64; 256]
+    let lits: u64 = 0
+    let lit_end = [0u16; 16]
+    let match_code = [0u16; 32]
+    let match_used = [0u8; 32]
+    let match_sym = [0u8; 32]
     let matches: u64 = 0
     for len in 1..(bits + 1) {
-        take.copy_within(size, 0, size)
-        plan.copy_within(size, 0, size)
+        double_main(mut take[0..mask + 1], mut plan[0..mask + 1], size)
         size <<= 1
         code <<= 1
         a.first[len] = n.to_u16()
         let k = c.first[len].to_u64()
         let to = c.first[len + 1].to_u64()
-        while k < to {
+        while k < to && k < 320 {
             let sym = c.sorted[k].to_u64()
             if sym >= 256 { break }
             let at = reversed(code, len)
             let p = literal_plan(sym)
-            take[at] = len.to_u8()
-            plan[at] = p
-            if n < room {
-                a.code[n] = at.to_u16()
-                a.take[n] = len.to_u8()
-                a.plan[n] = p
-                n += 1
+            take[at & mask] = len.to_u8()
+            plan[at & mask] = p
+            if len < bits && lits < 256 {
+                lit_code[lits] = at.to_u16()
+                lit_plan[lits] = sym << LITS_AT
+                lits += 1
             }
+            if len <= keep { n = keep_atom(mut a, n, at, len, p) }
             code += 1
             k += 1
         }
-        lits_end[len] = n.to_u16()
-        while k < to {
+        lit_end[len & 15] = lits.to_u16()
+        while k < to && k < 320 {
             let sym = c.sorted[k].to_u64()
             let at = reversed(code, len)
             code += 1
             k += 1
             if sym == 256 || sym > 285 {
-                take[at] = SLOW.to_u8()
+                take[at & mask] = SLOW.to_u8()
                 continue
             }
             let ex = LEN_EXTRA[sym - 257].to_u64()
             let base = LEN_BASE[sym - 257].to_u64()
             let p = length_plan(sym - 257, len)
             let tk = (len + ex) | SPLIT
-            take[at] = tk.to_u8()
-            plan[at] = p
-            if len <= keep && n < room {
-                a.code[n] = at.to_u16()
-                a.take[n] = tk.to_u8()
-                a.plan[n] = p
-                n += 1
-            }
-            if base <= 32 && len + ex < bits && matches < 24 {
+            take[at & mask] = tk.to_u8()
+            plan[at & mask] = p
+            if len <= keep { n = keep_atom(mut a, n, at, tk, p) }
+            if base <= 32 && len + ex < bits && matches < 32 {
                 match_code[matches] = at.to_u16()
                 match_used[matches] = (len + ex).to_u8()
                 match_sym[matches] = (sym - 257).to_u8()
@@ -265,17 +315,20 @@ priv fn fill_main(c: Canon, dc: Canon, bits: u64, mut a: Atoms, mut take: [u8], 
         }
         // A short match whose distance code ends here.
         for m in 0..matches {
-            let used = match_used[m].to_u64()
+            let used = match_used[m & 31].to_u64()
             if used >= len { continue }
             let dlen = len - used
-            let ex = LEN_EXTRA[match_sym[m].to_u64()].to_u64()
-            let base = LEN_BASE[match_sym[m].to_u64()].to_u64()
+            let d0 = dc.first[dlen].to_u64()
+            let d1 = dc.first[dlen + 1].to_u64()
+            if d0 >= d1 { continue }
+            let ex = LEN_EXTRA[match_sym[m & 31].to_u64()].to_u64()
+            let base = LEN_BASE[match_sym[m & 31].to_u64()].to_u64()
             for x in 0..(1u64 << ex) {
                 let run = base + x
                 if run > 32 { break }
-                let head = match_code[m].to_u64() | (x << (used - ex))
+                let head = match_code[m & 31].to_u64() | (x << (used - ex))
                 let dcode = dc.limit[dlen - 1] >> (15 - dlen).to_u32()
-                for q in dc.first[dlen].to_u64()..dc.first[dlen + 1].to_u64() {
+                for q in d0..d1 {
                     let ds = dc.sorted[q].to_u64()
                     let r = reversed(dcode, dlen)
                     dcode += 1
@@ -285,49 +338,51 @@ priv fn fill_main(c: Canon, dc: Canon, bits: u64, mut a: Atoms, mut take: [u8], 
                     let dex = DIST_EXTRA[ds].to_u64()
                     let at = head | (r << used)
                     let p = len | (run << 6) | (dbase << 14) | (((1u64 << dex) - 1) << 51)
-                    take[at] = (len + dex).to_u8()
-                    plan[at] = p
-                    if len <= keep && n < room {
-                        a.code[n] = at.to_u16()
-                        a.take[n] = (len + dex).to_u8()
-                        a.plan[n] = p
-                        n += 1
-                    }
+                    take[at & mask] = (len + dex).to_u8()
+                    plan[at & mask] = p
+                    if len <= keep { n = keep_atom(mut a, n, at, len + dex, p) }
                 }
             }
         }
         // A literal in front of an entry of the remaining length.
         for w in shortest..len {
             let rest = len - w
-            let l0 = a.first[w].to_u64()
-            let l1 = lits_end[w].to_u64()
-            let b0 = a.first[rest].to_u64()
-            let b1 = a.first[rest + 1].to_u64()
-            if l0 >= l1 || b0 >= b1 { continue }
+            if rest > keep { continue }
+            let l0 = if w > 1 { lit_end[(w - 1) & 15].to_u64() } else { 0u64 }
+            let l1 = lit_end[w & 15].to_u64()
+            let b0 = a.first[rest & 15].to_u64()
+            let b1 = a.first[(rest + 1) & 15].to_u64()
+            if l0 >= l1 || l1 > 256 || b0 >= b1 { continue }
             for q in b0..b1 {
                 let f = a.plan[q]
                 if (f & 0x2000) != 0 { continue }
                 let tail = a.code[q].to_u64() << w
-                let tk = (a.take[q].to_u64() + w).to_u8()
+                let tk = a.take[q].to_u64() + w
                 let lit = (f >> LITS_AT) & 0xff
-                let g = ((f & ~(0xffffu64 << LITS_AT)) | (lit << (LITS_AT + 8))) + (1u64 << 12) + (if (f & 0xfc0) != 0 || (tk & 0x80) != 0 { w } else { 0u64 })
+                let g = ((f & ~(0xffffu64 << LITS_AT)) | (lit << (LITS_AT + 8))) + (1u64 << 12) + (if (f & 0xfc0) != 0 || tk >= SPLIT { w } else { 0u64 })
                 for l in l0..l1 {
-                    let at = a.code[l].to_u64() | tail
-                    let p = g | (a.plan[l] & (0xffu64 << LITS_AT))
-                    take[at] = tk
-                    plan[at] = p
-                    if len <= keep && n < room {
-                        a.code[n] = at.to_u16()
-                        a.take[n] = tk
-                        a.plan[n] = p
-                        n += 1
-                    }
+                    let at = (lit_code[l].to_u64() | tail) & mask
+                    take[at] = tk.to_u8()
+                    plan[at] = g | lit_plan[l]
+                }
+                if len <= keep {
+                    for l in l0..l1 { n = keep_atom(mut a, n, lit_code[l].to_u64() | tail, tk, g | lit_plan[l]) }
                 }
             }
         }
         if len < 15 { a.first[len + 1] = n.to_u16() }
     }
     true
+}
+
+@inline
+@overflow(wrap)
+priv fn keep_atom(mut a: Atoms, n: u64, code: u64, take: u64, plan: u64) -> u64 {
+    if n >= a.plan.len() || n >= a.code.len() || n >= a.take.len() { return n }
+    a.code[n] = code.to_u16()
+    a.take[n] = take.to_u8()
+    a.plan[n] = plan
+    n + 1
 }
 
 @overflow(wrap)
