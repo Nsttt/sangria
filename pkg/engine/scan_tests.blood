@@ -1,0 +1,164 @@
+/// Stretches of a huge content: wherever it is cut, the picture is the one of the whole.
+namespace engine
+
+const SIDE: u64 = 48
+
+fn plan_of() -> Plan {
+    let top = Known { ctm: geo.Mat { d: -1.0, f: 48.0 }, fill_ok: true, line_ok: true, fill_space: 0, line_space: 0, set: S_ALL }
+    Plan { w: 48.0, h: 48.0, top: top, lead: true, start: top, saved: [], names: [], fonts: [] }
+}
+
+/// What the films, lengths and samples of a scan look like, one over the other, and how much text is left.
+fn picture(m: Scan) -> (Vec<f32>, u64) {
+    let box = geo.IRect { x0: 0, y0: 0, x1: 48, y1: 48 }
+    let page: Vec<f32> = Vec.filled(area4(box), 0.0f32)
+    let rows: Vec<f32> = []
+    let left: u64 = 0
+    let webs: Vec<Grid> = []
+    let dots: Vec<Stamp> = []
+    for p in m.parts {
+        rows.clear()
+        match p {
+            .Text(t) => left += t.len(),
+            .Film(g, tint) => film_rows(g, if tint != 0 { .Some([0.5f32, 0.5f32, 0.5f32]) } else { .None }, box, mut rows),
+            .Web(g, last) => { webs.push(g.clone()); if last { web_rows(Web { parts: std.mem.take(mut webs), width: 0.1 }, [0.5, 0.5, 0.5], box, mut rows) } },
+            .Dots(g) => { dots.push(g.all.clone()); stamp_rows(dots, [0.5, 0.5, 0.5], box, mut rows); dots.clear() },
+        }
+        let i: u64 = 0
+        while i + 3 < rows.len() { for k in 0..4u64 { page[i + k] = rows[i + k] + page[i + k] * (1.0f32 - rows[i + 3]) }; i += 4 }
+    }
+    (move page, left)
+}
+
+fn scanned(s: [u8]) -> Scan { let m = Scan.new(plan_of()); m.lead(); m.feed(s); m.finish(); m }
+
+/// Reads `s` in stretches cut at `cuts`, each in slices of `slice` bytes.
+fn in_stretches(s: [u8], cuts: [u64], slice: u64) -> Scan {
+    let all = Scan.new(plan_of())
+    let a: u64 = 0
+    for k in 0..cuts.len() + 1 {
+        let b = if k < cuts.len() { cuts[k] } else { s.len() }
+        let one = Scan.new(plan_of())
+        if a == 0 { one.lead() }
+        let i = a
+        while i < b { let e = std.num.min(b, i + slice); one.feed(s[i..e]); i = e }
+        all.join(move one)
+        a = b
+    }
+    all.finish()
+    all
+}
+
+fn same_picture(s: [u8], cuts: [u64], slice: u64) needs { std.r#test.Asserts } {
+    let whole = scanned(s)
+    assert(whole.bad == 0)
+    let m = in_stretches(s, cuts, slice)
+    std.r#test.assert_eq("bad ${m.bad} at ${if cuts.len() > 0 { cuts[0] } else { 0 }}", m.bad, 0)
+    let (a, _) = picture(whole)
+    let (b, _) = picture(m)
+    let far: f32 = 0.0
+    let sum: f32 = 0.0
+    // Coverage only: a film that began before its color was known does not have it.
+    for i in 0..a.len() / 4 { let d = std.f32.abs(a[i * 4 + 3] - b[i * 4 + 3]); far = std.f32.max(far, d); sum += d }
+    // One thing per stretch may be drawn with samples and not by its exact area.
+    assert(far < 0.06)
+    assert(sum < 0.5)
+}
+
+fn buildings(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let x = (i * 7) % 45
+        let y = (i * 11) % 45
+        out.push_str("0.${i % 9 + 1} 0.3 .${(i * 3) % 9}5 rg $x.${i % 7} $y.25 m ${x + 2}.1 $y.5 l ${x + 1}.50 ${y + 1}.75 l h f % (not text f\n")
+        if i % 5 == 0 { out.push_str("q 1 0 0 1 .5 +0.25 cm $x $y 1.5 -1.25 re f Q\n") }
+    }
+    out
+}
+
+test "a cut anywhere gives the same films" {
+    let s = buildings(60)
+    let at: u64 = 1
+    while at < s.len() { same_picture(s, [at], 97); at += 13 }
+    same_picture(s, [500, 1000, 1500, 2100], 16384)
+}
+
+test "a cut inside a long thin path" {
+    let s: Vec<u8> = std.bytes.of_str(".1 w 1 J [] 0 d 1 0 0 RG\n")
+    for i in 0..500u64 { let x = i % 22; let y = i / 22; s.push_str("${x * 2}.5 ${y * 2}.250 m ${x * 2 + 1}.7 ${y * 2}.25 l ${x * 2 + 1}.7 ${y * 2 + 1}.5 l h\n") }
+    s.push_str("S\n")
+    let at: u64 = 3000
+    while at + 3000 < s.len() { same_picture(s, [at], 1000); at += 611 }
+    same_picture(s, [4000, 8000, 12000], 16384)
+}
+
+test "strings, comments and hex are not operators" {
+    let s = std.bytes.of_str("BT (f S \\) h f) Tj <41f 42> Tj ET 1 0 0 rg % f S\n1 1 2 2 re f\n")
+    let m = scanned(s)
+    std.r#test.assert_eq("bad", m.bad, 0)
+    let (p, _) = picture(m)
+    // Pixel (1, 45) is covered; the text object was left for the interpreter.
+    assert(p[(45 * SIDE + 1) * 4 + 3] > 0.99)
+    assert(m.left > 0)
+}
+
+test "wrong suppositions are found out" {
+    let s = buildings(20)
+    s.push_str("2 0 0 2 0 0 cm\n")
+    let at = s.len()
+    s.push_bytes(buildings(20))
+    assert(scanned(s).bad == 0)
+    assert(in_stretches(s, [at + 40], 16384).bad != 0)
+}
+
+test "numbers read at once are the ones read byte by byte" {
+    let r = 77u64
+    for _ in 0..2000 {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let whole = (r >> 33) % 100_000
+        let part = (r >> 13) % 10_000
+        let t = if r % 5 == 0 { "-$whole.$part" } else if r % 5 == 1 { "$whole" } else if r % 5 == 2 { ".$part" } else if r % 5 == 3 { "+$whole." } else { "$whole.$part" }
+        let s = std.bytes.of_str("$t 0 m 0 0 l 5 5 l f                      ")
+        let at: u64 = 0
+        let v = number(s, mut at)
+        let m = Scan.new(plan_of())
+        m.lead()
+        m.plan.top.ctm = geo.Mat {}
+        m.s.ctm = geo.Mat {}
+        let _ = m.scan(s, 0)
+        assert(m.path == 1 && m.pts[0] == v)
+    }
+}
+
+test "a line's length is shared out among its pixels" {
+    let r = 5u64
+    for _ in 0..300 {
+        let v: [f64; 4] = [0.0; 4]
+        for k in 0..4u64 { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); v[k] = ((r >> 34) % 47_000).to_f64() / 1000.0 }
+        let g = Grid.new(48, 48, 1)
+        g.run_length(v[0], v[1], v[2], v[3], 48.0, 48.0)
+        let sum = 0.0
+        for p in g.px { sum += p.to_f64(); assert(p < 1.4143) }
+        let dx = v[2] - v[0]
+        let dy = v[3] - v[1]
+        assert(std.f64.abs(sum - (dx * dx + dy * dy).sqrt()) < 0.001)
+    }
+}
+
+test "both ways to fill a small polygon agree" {
+    let m = Scan.new(plan_of())
+    m.lead()
+    m.plan.top.ctm = geo.Mat {}
+    m.feed(std.bytes.of_str("1 g 10.2 10.3 m 13.7 10.9 l 14.1 13.2 l 11.0 14.6 l h "))
+    for k in 0..m.n * 2 { m.q[k] = m.pts[k].to_f32() - (if k % 2 == 0 { 10.0f32 } else { 33.0f32 }) }
+    let area: f32 = 0.0
+    let p = m.n - 1
+    for k in 0..m.n {
+        area += m.q[p * 2] * m.q[k * 2 + 1] - m.q[k * 2] * m.q[p * 2 + 1]
+        p = k
+    }
+    m.wind(m.n, 6, false)
+    let sum: f32 = 0.0
+    for y in 0..6u64 { let row: f32 = 0.0; for x in 0..9u64 { row += m.acc[y * PITCH + x]; sum += row } }
+    assert(std.f32.abs(sum - std.f32.abs(area) * 0.5) < 0.05)
+}

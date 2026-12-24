@@ -122,10 +122,10 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     guess.lead()
     guess.guessing = true
     guess.feed(some)
-    if guess.bad != 0 { note("flood: not even the beginning, reason ${guess.bad}"); return false }
+    if guess.bad != 0 { return false }
     guess.close_film()
     guess.harden()
-    if (guess.left + guess.out.len()) * 2 > guess.read { note("flood: too much is left"); return false }
+    if (guess.left + guess.out.len()) * 2 > guess.read { return false }
     if guess.calm.try_pop() is .Some(k) { plan.start = k; plan.saved = guess.calm.clone() } else { plan.start = guess.s; plan.saved = guess.saved.clone() }
     let all = Scan.new(plan)
     let rest = Scan.new(plan)
@@ -146,12 +146,10 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
         if all.bad != 0 { break }
     }
     all.finish()
-    if all.bad != 0 { note("flood: gave up, reason ${all.bad}"); return false }
-    if !c.follow(mut d, p.resources, std.mem.take(mut all.parts), s) { note("flood: a film does not fit the state it met"); return false }
-    note("flood: ${all.read} bytes read, ${all.left} left")
+    if all.bad != 0 { return false }
+    if !c.follow(mut d, p.resources, std.mem.take(mut all.parts), s) { return false }
     true
 }
-fn note(s: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write("tmp/why.txt", std.bytes.of_str(s)) }
 
 /// Runs the pieces in order: films become items, text goes through the interpreter.
 fn Ctx.follow(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, move parts: Vec<Part>, s: State) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
