@@ -25,12 +25,12 @@ fn reach(p: geo.Path, m: geo.Mat, pen: Option<rast.Stroke>) -> geo.IRect {
 }
 
 fn flat(p: geo.Path, q: Pending) -> rast.Edges {
-    if q.pen is .Some(k) { rast.stroke_ink(p, k, q.m, TOL, 0.0, q.view).edges } else { rast.flatten_in(p, q.m, TOL, q.view) }
+    if q.pen is .Some(k) { ink(p, q, k).edges } else { rast.flatten_in(p, q.m, TOL, q.view) }
 }
 /// The edges and the opacity they carry: dashes far smaller than a pixel are a solid line of partial coverage.
 struct Flat { edges: rast.Edges, alpha: f32 }
 fn flat_ink(p: geo.Path, q: Pending) -> Flat {
-    if q.pen is .Some(k) { let i = rast.stroke_ink(p, k, q.m, TOL, 0.0, q.view); return Flat { edges: std.mem.replace(mut i.edges, rast.Edges { lines: [], box: geo.IRect {} }), alpha: i.alpha.to_f32() } }
+    if q.pen is .Some(k) { let i = ink(p, q, k); return Flat { edges: std.mem.replace(mut i.edges, rast.Edges { lines: [], box: geo.IRect {} }), alpha: i.alpha.to_f32() } }
     Flat { edges: rast.flatten_in(p, q.m, TOL, q.view), alpha: 1.0 }
 }
 
@@ -43,11 +43,14 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     let work: u64 = 0
     for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }
     if todo.len() < LAZY_MIN && work < 4096 {
-        for q in todo { let r = if q.font == NONE { flat_ink(q.path, q) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }; c.place(q.at, move r) }
+        for q in todo { if std.perf.now_ns() > c.settle_by { break }; let r = if q.font == NONE { flat_ink(q.path, q) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }; c.place(q.at, move r) }
         return
     }
     let fonts = c.fonts.view_of()
+    let deadline = c.settle_by
     let done = std.tasks.par_map_dynamic(todo, std.num.clamp(todo.len() / 256, 1, 64)) { q =>
+        // Late: what is not ready stays empty.
+        if std.perf.now_ns() > deadline { return Flat { edges: rast.Edges { lines: [], box: geo.IRect {} }, alpha: 1.0 } }
         if q.font == NONE { flat_ink(q.path, q) } else { flat_ink(fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }
     }
     let i: u64 = 0

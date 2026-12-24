@@ -1,0 +1,48 @@
+/// Limits on what one stroke can cost. The rasterizer gives round caps and joins as many points as their radius asks for, and
+/// a file can ask for a pen a light year wide.
+namespace engine
+
+/// Pens under this many pixels in radius go through untouched.
+const WIDE_PEN: f64 = 2048.0
+/// Points spent on the round parts of one path with a wider pen.
+const PEN_POINTS: f64 = 2.0e6
+
+/// The pen to stroke `p` with under `q.m`, and the flattening tolerance.
+///
+/// Once the pen reaches from every point of the path past everything in view, in its thinnest direction, a wider one paints
+/// the same pixels: only the ends of the segments still matter, and those do not move. So the width stops there.
+fn held(p: geo.Path, q: Pending, k: rast.Stroke) -> (f64, f64) {
+    let m = q.m
+    let norm = (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt()
+    if !(norm * k.width * 0.5 > WIDE_PEN) { return (k.width, TOL) }
+    let .Some(b) = p.bounds(m) else { return (k.width, TOL) }
+    let far = 1.0
+    for v in [b.x0, b.y0, b.x1, b.y1, q.view.x0.to_f64(), q.view.y0.to_f64(), q.view.x1.to_f64(), q.view.y1.to_f64()] { far = std.f64.max(far, std.f64.abs(v)) }
+    // The thinnest direction stretches by |det| / the longest one, which is at most `norm`.
+    let thin = std.f64.abs(m.det()) / norm
+    let width = k.width
+    let most = far * 64.0 / thin
+    if most > 0.0 && most < width { width = most }
+    // A pen flattened to a line by its matrix never gets there; it still has to end.
+    width = std.f64.min(width, 2.0e9 / norm)
+    let r = width * 0.5 * norm
+    let turns = 0.0
+    if k.join is .Round { turns += p.ops.len().to_f64() }
+    if k.cap is .Round {
+        let ends = p.ops.len().to_f64()
+        let period = 0.0
+        for v in k.dash { period += v }
+        // Dashes have ends of their own: as many as fit in the longest line of the path.
+        if period > 0.0 { ends *= 1.0 + std.f64.min(1.0e6, 4.0 * (far + r) / std.f64.max(period * thin, 1.0e-9)) }
+        turns += ends
+    }
+    // Half a turn in steps of 2 sqrt(3 tol / r).
+    let step = turns * std.f64.PI / PEN_POINTS
+    (width, std.f64.max(TOL, step * step * r / 12.0))
+}
+/// `stroke_ink` with a pen that is sure to end.
+fn ink(p: geo.Path, q: Pending, k: rast.Stroke) -> rast.Ink {
+    let (width, tol) = held(p, q, k)
+    if width == k.width { return rast.stroke_ink(p, k, q.m, tol, 0.0, q.view) }
+    rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter, dash: k.dash.clone(), phase: k.phase }, q.m, tol, 0.0, q.view)
+}

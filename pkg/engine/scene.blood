@@ -86,6 +86,8 @@ pub struct Book {
     pub tapes: Vec<Tape>,
     pub dots: Vec<Dots>,
     pub polygons: Vec<Polygons>,
+    /// Drawing ends here, finished or not (monotonic nanoseconds).
+    pub deadline: u64 = 18446744073709551615,
 }
 pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dots: [], polygons: [] } }
 

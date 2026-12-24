@@ -4,8 +4,12 @@ namespace engine
 const MAX_DEPTH: u32 = 72
 const MAX_ITEMS: u64 = 24_000_000
 const MAX_STATES: u64 = 65_536
-/// Interpretation stops here and the page shows what it has: better late than never.
-const MAX_NS: u64 = 25_000_000_000
+/// Interpretation stops here and the page shows what it has: better late than never. Content that is really there, byte by
+/// byte, gets more time, up to twice as much.
+const MAX_NS: u64 = 15_000_000_000
+/// Drawing what was interpreted stops this long after the page began.
+const MAX_DRAW_NS: u64 = 38_000_000_000
+fn time_for(content: u64) -> u64 { MAX_NS + std.num.min(MAX_NS, content * 50) }
 
 @derive(Copy)
 struct Ink { space: u32 = 0, rgb: [f32; 3] = [0.0, 0.0, 0.0], pattern: cos.Obj = .Null, none: bool = false }
@@ -66,6 +70,8 @@ pub struct Ctx {
     /// Glyph procedures that only give a shape (d1) keep the caller's color.
     locked: bool = false,
     deadline: u64,
+    /// Shapes not flattened by now stay out.
+    settle_by: u64 = 18446744073709551615,
     steps: u64 = 0,
     /// Pattern cells being run inside one another, and how many ran directly so far.
     nest: u32 = 0,
@@ -887,7 +893,7 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
 /// Counts one operator and watches the clock.
 fn Ctx.tick(mut c: Ctx) -> bool {
     c.steps += 1
-    if c.steps % 4096 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
+    if c.steps % 64 == 0 && std.perf.now_ns() > c.deadline { c.stopped = true }
     !c.stopped
 }
 

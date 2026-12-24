@@ -68,3 +68,19 @@ test "chunked tapes equal the serial one wherever the boundaries fall, strings a
         }
     }
 }
+
+test "content with nothing in it for megabytes is walked once, and what comes after it is kept" {
+    provide { std.tasks.PoolTasks } {
+        for filler in ["\0", "1 ", "(", "%", "5", "x"] {
+            let s = std.bytes.Bytes.new()
+            s.push_str("1 2 m 3 4 l S ")
+            while s.len() < 3_000_000 { s.push_str(filler) }
+            if filler == "(" { for _ in 0..3_000_000u64 { s.push_byte(')') } }
+            s.push_str("\n5 6 m 7 8 l S 9 9 m 8 8 l S")
+            let one = total(tapes(s, 1_000_000_000))
+            let many = total(tapes(s, 100_000))
+            assert one == many
+            assert many.3 >= 2
+        }
+    }
+}
