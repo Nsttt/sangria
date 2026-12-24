@@ -1,0 +1,125 @@
+/// Long runs of tiny round-capped strokes, drawn straight from the tape.
+///
+/// CAD plots fill areas with millions of `x y m x y l S`. When the pen is round, the color opaque and each segment far
+/// shorter than a sample, every stroke is a disc, and a run of them in one color is the union of the discs. Each pixel gets a
+/// 64-point sample mask, so discs that overlap or touch count once.
+namespace engine
+
+struct Dots {
+    tape: u32,
+    from: u64,
+    n: u64,
+    m: geo.Mat,
+    /// Disc radius in pixels.
+    r: f64,
+    /// Pixel box of every `BLOCK` consecutive discs.
+    blocks: Vec<geo.IRect> = [],
+}
+const BLOCK: u64 = 512
+/// Segments up to this many pixels long are points: an eighth of the sample spacing.
+const POINT: f64 = 0.0157
+
+fn dots_box(v: [f64], m: geo.Mat, r: f64) -> geo.IRect {
+    let x0 = 1.0e30
+    let y0 = 1.0e30
+    let x1 = -1.0e30
+    let y1 = -1.0e30
+    let i: u64 = 0
+    while i + 3 < v.len() {
+        let (x, y) = m.apply(v[i], v[i + 1])
+        x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y)
+        i += 4
+    }
+    geo.Rect { x0: x0 - r - POINT, y0: y0 - r - POINT, x1: x1 + r + POINT, y1: y1 + r + POINT }.cover()
+}
+
+/// Are all these segments points under `m`?
+fn all_points(v: [f64], m: geo.Mat) -> bool {
+    let i: u64 = 0
+    let k = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d
+    let most = POINT * POINT / std.f64.max(k, 1.0e-300)
+    while i + 3 < v.len() {
+        let dx = v[i + 2] - v[i]
+        let dy = v[i + 3] - v[i + 1]
+        if !(dx * dx + dy * dy <= most) { return false }
+        i += 4
+    }
+    true
+}
+
+/// Coverage of the union of the discs over `box`.
+@overflow(wrap)
+fn dots_mask(book: Book, q: Dots, box: geo.IRect, mut bits: Vec<u64>, mut out: rast.Mask) {
+    let w = box.w().to_u64()
+    let h = box.h().to_u64()
+    bits.clear()
+    for _ in 0..w * h { bits.push(0) }
+    let v = book.tapes[q.tape.to_u64()].nums.view_of()[q.from..q.from + q.n * 4]
+    let r = q.r * 8.0
+    let rr = r * r
+    let wi = (w * 8).to_i64()
+    let hi = (h * 8).to_i64()
+    let ox = box.x0.to_f64()
+    let oy = box.y0.to_f64()
+    for b in 0..q.blocks.len() {
+        if q.blocks[b].meet(box).is_empty() { continue }
+        let i = b * BLOCK * 4
+        let e = std.num.min(v.len(), i + BLOCK * 4)
+        while i < e {
+            let (px, py) = q.m.apply((v[i] + v[i + 2]) * 0.5, (v[i + 1] + v[i + 3]) * 0.5)
+            i += 4
+            // In sample units; sample (i, j) sits at its center.
+            let cx = (px - ox) * 8.0 - 0.5
+            let cy = (py - oy) * 8.0 - 0.5
+            let y0 = std.num.max(0, std.f64.ceil(cy - r).to_i64())
+            let y1 = std.num.min(hi - 1, std.f64.floor(cy + r).to_i64())
+            let y = y0
+            while y <= y1 {
+                let dy = y.to_f64() - cy
+                let half = (rr - dy * dy).sqrt()
+                let x0 = std.num.max(0, std.f64.ceil(cx - half).to_i64())
+                let x1 = std.num.min(wi - 1, std.f64.floor(cx + half).to_i64())
+                let row = (y >> 3).to_u64() * w
+                let shift = ((y & 7) * 8).to_u32()
+                while x0 <= x1 {
+                    let p = x0 >> 3
+                    let last = std.num.min(x1, p * 8 + 7)
+                    let ones = ((1u64 << (last - x0 + 1).to_u32()) - 1) << (x0 & 7).to_u32()
+                    bits[row + p.to_u64()] |= ones << shift
+                    x0 = last + 1
+                }
+                y += 1
+            }
+        }
+    }
+    out.box = box
+    out.data.clear()
+    out.data.reserve(w * h)
+    for b in bits { out.data.push(((b.popcount().to_u32() * 255 + 32) >> 6).to_u8()) }
+}
+
+/// Takes a run of segments as dots when that is exact; false to stroke them one by one.
+fn Ctx.dot_run(mut c: Ctx, f: Frame, tape: u32, from: u64, n: u64, v: [f64]) -> bool {
+    let s = f.s
+    let k = s.ctm
+    if n < 32 || !(s.cap is .Round) || s.dash != NONE || s.line_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE { return false }
+    if !(s.line.pattern is .Null) || !f.path.is_empty() || c.hidden > 0 { return false }
+    let size = std.f64.max(std.f64.abs(k.a) + std.f64.abs(k.c), 1.0e-300)
+    // Discs stay discs only under a similarity.
+    if std.f64.abs(std.f64.abs(k.a) - std.f64.abs(k.d)) > size * 1.0e-6 || std.f64.abs(std.f64.abs(k.b) - std.f64.abs(k.c)) > size * 1.0e-6 { return false }
+    let r = s.width * 0.5 * k.mean_scale()
+    if !(r > 0.05) || r > 8.0 || !all_points(v, k) { return false }
+    if s.line.none { return true }
+    let q = Dots { tape: tape, from: from, n: n, m: k, r: r }
+    let box = geo.IRect {}
+    let i: u64 = 0
+    while i < v.len() {
+        let b = dots_box(v[i..std.num.min(v.len(), i + BLOCK * 4)], k, r)
+        box = if box.is_empty() { b } else { join_box(box, b) }
+        q.blocks.push(b)
+        i += BLOCK * 4
+    }
+    c.book.dots.push(move q)
+    c.push(Item { op: .Dots, clip: s.clip, rgb: s.line.rgb, box: box.meet(s.clip_box), shape: (c.book.dots.len() - 1).to_u32() })
+    true
+}

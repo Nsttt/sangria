@@ -783,13 +783,22 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
     } else {
         let all = tapes(src, 131_072)
         let i: u64 = 0
-        while i < all.len() && c.play(mut d, res, src, mut f, all[i], depth) { i += 1 }
+        let on = true
+        while i < all.len() && on {
+            // The tape is kept: runs of dots are drawn from it.
+            let t = std.mem.replace(mut all[i], Tape.at(0))
+            let id = c.book.tapes.len()
+            c.book.tapes.push(Tape.at(0))
+            on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth)
+            if !t.runs.is_empty() { c.book.tapes[id] = move t }
+            i += 1
+        }
     }
     c.hidden = hidden0
 }
 
 /// Runs a tape; false when the page has to stop.
-fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t: Tape, depth: u32) -> bool needs { std.tasks.Tasks } {
+fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t: Tape, id: u32, depth: u32) -> bool needs { std.tasks.Tasks } {
     let k: u64 = 0
     let slow: u64 = 0
     let run: u64 = 0
@@ -815,7 +824,7 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
         else if op == T_SEGMENTS {
             let n = t.runs[run]
             run += 1
-            c.segments(mut d, res, mut f, v[k..k + n * 4], depth)
+            if !c.dot_run(f, id, k, n, v[k..k + n * 4]) { c.segments(mut d, res, mut f, v[k..k + n * 4], depth) }
             k += n * 4
             if !c.tick() { return false }
         }

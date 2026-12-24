@@ -21,8 +21,9 @@ pub struct Worker {
     mask: rast.Mask,
     rows: Vec<f32>,
     smasks: Vec<ClipEntry>,
+    bits: Vec<u64>,
 }
-pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast.Mask.new(), rows: [], smasks: [] } }
+pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast.Mask.new(), rows: [], smasks: [], bits: [] } }
 
 @inline fn row_at(b: geo.IRect, x: i32, y: i32) -> u64 { (y - b.y0).to_u64() * b.w().to_u64() + (x - b.x0).to_u64() }
 
@@ -214,9 +215,10 @@ pub fn replay(book: Book, scene: u32, mut root: Layer, mut w: Worker) {
         let box = it.box.meet(layers[top].box)
         match it.op {
             .Skip => {},
-            .Fill | .Shade | .Image => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+            .Fill | .Shade | .Image | .Dots => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
                 let m = std.mem.replace(mut w.mask, rast.Mask.new())
-                if it.shape != NONE {
+                if it.op is .Dots { dots_mask(book, book.dots[it.shape.to_u64()], box, mut w.bits, mut m) }
+                else if it.shape != NONE {
                     rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
                 } else { solid_mask(box, mut m) }
                 limit(book, it, stack, band, mut m, mut w)
