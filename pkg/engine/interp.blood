@@ -562,6 +562,8 @@ fn Ctx.set_color(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, old: Ink, n: [f64], n
 
 fn device_ink(c: Ctx, space: u32, n: [f64]) -> Ink { Ink { space: space, rgb: c.spaces[space.to_u64()].rgb(n) } }
 
+fn see_through(s: State) -> bool { s.fill_alpha < 1.0 || s.line_alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE }
+
 const STACK: u64 = 64
 
 /// What one content stream keeps between operators.
@@ -726,8 +728,21 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
             let fills = !(v is .EndPath | .Stroke | .CloseStroke)
             let lines = v is .Stroke | .CloseStroke | .FillStroke | .EoFillStroke | .CloseFillStroke | .CloseEoFillStroke
             if !f.path.is_empty() {
-                if fills && c.hidden == 0 { c.paint_edges(mut d, res, f.s, rast.flatten(f.path, f.s.ctm, TOL), eo, f.s.fill, f.s.fill_alpha, depth) }
-                if lines && c.hidden == 0 { c.stroke_path(mut d, res, f.s, f.path, depth) }
+                if c.hidden == 0 {
+                    // Filling and stroking at once is one object: the stroke replaces the fill under it instead of mixing with it.
+                    let both = fills && lines && see_through(f.s)
+                    let q = f.s.clone()
+                    let g = MISSING
+                    if both {
+                        g = c.open_group(q, true, true, 1.0, q.clip_box)
+                        q.blend = .Normal
+                        q.smask = NONE
+                        q.clip = NONE
+                    }
+                    if fills { c.paint_edges(mut d, res, q, rast.flatten(f.path, q.ctm, TOL), eo, q.fill, q.fill_alpha, depth) }
+                    if lines { c.stroke_path(mut d, res, q, f.path, depth) }
+                    if both { c.close_group(g) }
+                }
                 if f.pending != 0 { c.add_clip(mut f.s, rast.flatten(f.path, f.s.ctm, TOL), f.pending == 2) }
             }
             f.pending = 0
