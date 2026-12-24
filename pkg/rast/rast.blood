@@ -18,6 +18,8 @@ pub fn Scratch.new() -> Scratch { Scratch { cells: [], edges: [] } }
 pub struct Edges { pub lines: Vec<f32>, pub box: geo.IRect }
 /// Flattens and implicitly closes `p` under `m`. `tol` is in pixels.
 pub fn flatten(p: geo.Path, m: geo.Mat, tol: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
+/// `flatten` for the pixels of `view` only.
+pub fn flatten_in(p: geo.Path, m: geo.Mat, tol: f64, view: geo.IRect) -> Edges { flatten(p, m, tol) }
 /// Outline of the stroke of `p` (user space) under `m`, to be filled NonZero. Dashes and zero-length
 /// segments follow ISO 32000 8.4.3; `min_px` widens thinner lines to that many pixels (0 = never).
 pub fn stroke(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Edges { Edges { lines: [], box: geo.IRect {} } }
