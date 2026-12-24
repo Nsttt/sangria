@@ -1077,6 +1077,8 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
                 if f.s.ctm.invert() is .Some(inv) {
                     if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
                         g.background = .None
+                        // Meshes are read, sorted by height and colored once, not once per band.
+                        if g.geometry is .Mesh(_) { provide { color.Jit.Off } { g.prepare(inv, f.s.ctm, geo.IRect {}) } }
                         c.book.sources.push(.Shade(ShadeUse { shading: move g, inv: inv, fwd: f.s.ctm }))
                         at = (c.book.sources.len() - 1).to_u32()
                         if id != 0 { c.shades.insert(id, (at, f.s.ctm)) }
