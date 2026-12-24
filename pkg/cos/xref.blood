@@ -5,7 +5,8 @@ namespace cos
 @derive(Copy, Eq) priv enum Loc { None, Free, File(u64), InStm { stm: u32, idx: u32 } }
 
 /// A run of entries. `kind` 0: 20-byte rows of the file at `at`. 1: rows of `w0 + w1 + w2` bytes of `bufs[buf]` at
-/// `at`. 2: `rows[at..]`, for tables whose rows are not where the format puts them.
+/// `at`. 2: `rows[at..]`, for tables whose rows are not where the format puts them. 3: words of `words[buf]` from `at` on, for
+/// big streams that many workers read (see [[Words]]).
 @derive(Copy) priv struct Sec { kind: u8, first: u64, count: u64, at: u64, w0: u64 = 0, w1: u64 = 0, w2: u64 = 0, buf: u64 = 0 }
 
 /// Newest section first: the first one that knows a number wins.
@@ -13,6 +14,7 @@ priv struct Xref {
     secs: Vec<Sec>
     rows: Vec<Loc>
     bufs: Vec<Vec<u8>>
+    words: Vec<Vec<Atomic<u64>>>
     /// Every section merged, once there are many of them.
     dense: Vec<Loc>
 }
@@ -56,10 +58,29 @@ priv fn stream_loc(b: [u8], at: u64, s: Sec) -> Loc {
     if kind == 0 { .Free } else { .None }
 }
 
+/// Entries of a stream in one word each: 0 is nothing, and else the two low bits are 1 free, 2 at the offset above them, 3 in the
+/// stream above them (27 bits) and there at the index above that.
+priv struct Words {}
+impl codec.RowWord for Words {
+    @inline @overflow(wrap)
+    fn word(a: u64, b: u64, c: u64) -> u64 {
+        if a == 2 { return if b == 0 || b > MAX_OBJ { 0u64 } else { word_in(b, c) } }
+        if a == 1 { if b == 0 { 1 } else if b >> 61 != 0 { 0u64 } else { (b << 2) | 2 } } else if a == 0 { 1 } else { 0u64 }
+    }
+}
+@inline @overflow(wrap)
+priv fn word_in(stm: u64, idx: u64) -> u64 { ((idx & 0xffff_ffff) << 29) | (stm << 2) | 3 }
+@inline @overflow(wrap)
+priv fn word_loc(w: u64) -> Loc {
+    let tag = w & 3
+    if tag == 3 { .InStm { stm: ((w >> 2) & MAX_OBJ).to_u32(), idx: (w >> 29).to_u32() } } else if tag == 2 { .File(w >> 2) } else if tag == 1 { .Free } else { .None }
+}
+
 @inline
 priv fn sec_loc(x: Xref, data: [u8], s: Sec, i: u64) -> Loc {
     match s.kind {
         0 => row_loc(data, s.at + i * 20)
+        3 => word_loc(word_at(x.words[s.buf], s.at + i))
         1 => stream_loc(x.bufs[s.buf], s.at + i * (s.w0 + s.w1 + s.w2), s)
         _ => x.rows[s.at + i]
     }

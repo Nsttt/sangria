@@ -32,7 +32,7 @@ priv const MAX_STM: u64 = 0x2000_0000
 
 priv fn new_doc(data: [u8]) -> Doc {
     Doc {
-        data, trailer: .Null, ar: new_arena(), xr: Xref { secs: [], rows: [], bufs: [], dense: [] }, trailers: [], base: 0,
+        data, trailer: .Null, ar: new_arena(), xr: Xref { secs: [], rows: [], bufs: [], words: [], dense: [] }, trailers: [], base: 0,
         slots: Slots { top: [], cells: [] }, stms: [], stm_index: Sparse { top: [], cells: [] }, stm_bytes: 0,
         crypt: no_crypt(), scan: new_scan(), repaired: false, tree: new_tree(), oc: OcConfig { ready: false, any: false, hidden: Map.new() },
         end_from: 1, end_at: 0, nest: 0,
@@ -285,19 +285,36 @@ priv fn read_xref_stream(mut d: Doc, at: u64) -> Obj needs { std.tasks.Tasks } {
         runs.push((0, total))
     }
     if total > MAX_OBJ { total = MAX_OBJ }
+    // A big one goes straight into a table, without its bytes ever being together.
+    let (place, len, plain) = d.stream_raw(s)
+    if plain && d.get_raw(dict, "DecodeParms") is .Null && d.get_raw(dict, "DP") is .Null {
+        if codec.inflate_packed<Words>(d.data[place..place + len], codec.Fields { w: ws, rows: total }) is .Some((words, rows)) {
+            if rows == 0 { return .Null }
+            let buf = d.xr.words.len()
+            push_secs(mut d.xr, runs, rows, Sec { kind: 3, first: 0, count: 0, at: 0, buf })
+            d.xr.words.push(move words)
+            return dict
+        }
+    }
     // Room for a predictor byte per row, and for a writer that miscounted.
     let out = d.stream(s, total * (width + 1) + 65536)
     let rows = out.data.len() / width
     if rows == 0 { return .Null }
     let buf = d.xr.bufs.len()
+    push_secs(mut d.xr, runs, rows, Sec { kind: 1, first: 0, count: 0, at: width, w0: ws[0], w1: ws[1], w2: ws[2], buf })
+    d.xr.bufs.push(move out.data)
+    dict
+}
+
+/// One section like `s` for each run of numbers, as far as there are rows.
+priv fn push_secs(mut x: Xref, runs: Vec<(u64, u64)>, rows: u64, s: Sec) {
+    let step = if s.kind == 1 { s.at } else { 1u64 }
     let from: u64 = 0
     for r in runs {
         let n = if r.1 < rows - from { r.1 } else { rows - from }
-        if n > 0 { d.xr.secs.push(Sec { kind: 1, first: r.0, count: n, at: from * width, w0: ws[0], w1: ws[1], w2: ws[2], buf }) }
+        if n > 0 { x.secs.push(Sec { first: r.0, count: n, at: from * step, ..s }) }
         from += n
     }
-    d.xr.bufs.push(move out.data)
-    dict
 }
 
 /// The last place `word` is at in the end of the file, or in all of it; `u64.MAX` when nowhere.

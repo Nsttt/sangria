@@ -104,12 +104,12 @@ priv const SAMPLES: u64 = 24
 priv fn some_packs(xr: Xref) -> Vec<u32> {
     let out: Vec<u32> = []
     for s in xr.secs {
-        if s.kind != 1 { continue }
+        if s.kind != 1 && s.kind != 3 { continue }
         for i in 0..SAMPLES * 4 {
             if out.len() >= SAMPLES { return out }
             // Steps that share nothing with powers of two, so as not to fall in with the habits of a writer.
             let k = i * 5 % (SAMPLES * 4)
-            let l = stream_loc(xr.bufs[s.buf], s.at + k * s.count / (SAMPLES * 4) * (s.w0 + s.w1 + s.w2), s)
+            let l = sec_loc(xr, [], s, k * s.count / (SAMPLES * 4))
             if l is .InStm { stm, .. } && !out.contains(stm) { out.push(stm) }
         }
     }
@@ -146,7 +146,7 @@ priv fn packs_in_use(xr: Xref, lo: u64, hi: u64) -> Vec<u32> needs { std.tasks.T
     let tiles: Vec<(u64, u64)> = []
     for k in 0..xr.secs.len() {
         let s = xr.secs[k]
-        if s.kind != 1 { continue }
+        if s.kind != 1 && s.kind != 3 { continue }
         if hi < s.first || lo >= s.first + s.count { continue }
         let i = if lo > s.first { lo - s.first } else { 0u64 }
         while i < s.count && s.first + i <= hi {
@@ -163,7 +163,7 @@ priv fn packs_in_use(xr: Xref, lo: u64, hi: u64) -> Vec<u32> needs { std.tasks.T
         let s = xr.secs[k]
         let to = if s.count - from < ROWS_AT_ONCE { s.count } else { from + ROWS_AT_ONCE }
         if s.first + to > hi + 1 { to = hi + 1 - s.first }
-        mark_packs(xr.bufs[s.buf], s, from, to, used)
+        if s.kind == 3 { mark_words(xr.words[s.buf].view_of()[s.at + from..s.at + to], used) } else { mark_packs(xr.bufs[s.buf], s, from, to, used) }
     }
     let out: Vec<u32> = []
     for i in 0..used.len() {
@@ -177,6 +177,19 @@ priv fn packs_in_use(xr: Xref, lo: u64, hi: u64) -> Vec<u32> needs { std.tasks.T
 }
 @inline priv fn word_at(xs: [Atomic<u64>], i: u64) -> u64 { xs[i].load(.Relaxed) }
 priv const ROWS_AT_ONCE: u64 = 65536
+@overflow(wrap)
+priv fn mark_words(words: [Atomic<u64>], used: [Atomic<u64>]) {
+    let last: u64 = 0
+    for i in 0..words.len {
+        let w = words[i].load(.Relaxed)
+        if (w & 3) != 3 { continue }
+        let stm = (w >> 2) & MAX_OBJ
+        if stm == last || (stm >> 6) >= used.len { continue }
+        last = stm
+        let bit = 1u64 << (stm & 63)
+        if (used[stm >> 6].load(.Relaxed) & bit) == 0 { let _ = used[stm >> 6].fetch_or(bit, .Relaxed) }
+    }
+}
 @overflow(wrap)
 priv fn mark_packs(b: [u8], s: Sec, from: u64, to: u64, used: [Atomic<u64>]) {
     let w = s.w0 + s.w1 + s.w2
@@ -361,6 +374,7 @@ priv fn is_packed_at(xr: Xref, data: [u8], num: u64, stm: u32, idx: u32) -> bool
     if xr.secs.len() == 1 && xr.dense.is_empty() {
         let s = xr.secs[0]
         let i = num - s.first
+        if s.kind == 3 { return i < s.count && word_at(xr.words[s.buf], s.at + i) == word_in(stm.to_u64(), idx.to_u64()) }
         if s.kind == 1 && i < s.count && s.w0 == 1 && s.w1 > 0 && s.w1 <= 8 && s.w2 > 0 && s.w2 <= 8 {
             let b = xr.bufs[s.buf].view_of()
             let at = s.at + i * (1 + s.w1 + s.w2)

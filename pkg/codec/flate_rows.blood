@@ -65,7 +65,7 @@ impl<T: RowFold> Stage for Rows<T> {
     /// A row that uses nothing from the row above (None or Sub) starts over, so everything from the first such row
     /// on can be undone right here, before the pieces ahead are.
     @overflow(wrap)
-    fn work(mut s: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64) {
+    fn work(mut s: Self, _proto: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64) {
         let y = (offset + s.stride - 1) / s.stride
         let at = head + (y * s.stride - offset)
         while s.png && y > 0 && at < len && buf[at] >= 2 && buf[at] <= 4 {

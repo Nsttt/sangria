@@ -1,0 +1,107 @@
+/// A big Flate stream of short rows of big-endian fields, such as a cross-reference stream, read straight into a table with one
+/// word per row. Every worker writes the rows of the pieces it finishes, so the bytes themselves are never put together.
+namespace codec
+
+/// Rows of three fields, `w[0] + w[1] + w[2]` bytes in all, each of at most eight.
+@derive(Copy) pub struct Fields { pub w: [u64; 3], pub rows: u64 }
+/// What a row becomes: `pack` of its three values. A row that says 0 is as good as one that never came.
+pub trait RowWord { fn word(a: u64, b: u64, c: u64) -> u64; }
+
+priv struct Packed<P> {
+    /// The table, in the prototype alone.
+    table: Vec<Atomic<u64>>
+    f: Fields
+    /// Bytes of the piece that `work` has not used: before its first whole row and after the last one, and how many of the first.
+    ends: Vec<u8>
+    lead: u64 = 0
+    /// Whether a row begins in the piece, and how many bytes it has.
+    whole: bool = false
+    span: u64 = 0
+    /// The total so far: the start of a row cut in two, and the bytes seen.
+    carry: Vec<u8>
+    seen: u64 = 0
+    late: Vec<(u64, u64)>
+    p: Vec<P>
+}
+impl<P: RowWord> Stage for Packed<P> {
+    fn fresh(proto: Self) -> Self { Packed<P> { table: [], f: proto.f, ends: [], carry: [], late: [], p: [] } }
+    @overflow(wrap)
+    fn work(mut s: Self, proto: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64) {
+        let width = s.f.w[0] + s.f.w[1] + s.f.w[2]
+        s.span = len - head
+        let y = (offset + width - 1) / width
+        let at = head + (y * width - offset)
+        if at > len { s.ends.push_bytes(buf.view_of()[head..len]); return }
+        let n = (len - at) / width
+        s.whole = true
+        s.lead = at - head
+        s.ends.push_bytes(buf.view_of()[head..at])
+        s.ends.push_bytes(buf.view_of()[at + n * width..len])
+        let rows = if y >= s.f.rows { 0u64 } else if n > s.f.rows - y { s.f.rows - y } else { n }
+        packed_rows<P>(buf.view_of()[at..len], s.f.w, proto.table, y, rows)
+    }
+    @overflow(wrap)
+    fn merge(mut s: Self, move next: Self, mut _buf: Vec<u8>, _head: u64, _len: u64) -> bool { packed_join(mut s, next, next.span) }
+    /// Nothing of the piece itself is needed any more.
+    fn slim(mut _s: Self, _buf: Vec<u8>, _head: u64, _len: u64) -> Option<Vec<u8>> { .Some([]) }
+}
+@overflow(wrap)
+priv fn packed_join<P: RowWord>(mut s: Packed<P>, next: Packed<P>, len: u64) -> bool {
+    let width = s.f.w[0] + s.f.w[1] + s.f.w[2]
+    s.seen += len
+    let lead = if next.whole { next.lead } else { next.ends.len() }
+    s.carry.push_bytes(next.ends.view_of()[0..lead])
+    if s.carry.len() == width {
+        let y = (s.seen - (len - lead)) / width - 1
+        if y < s.f.rows { s.late.push((y, packed_row<P>(s.carry, 0, s.f.w))) }
+        s.carry.clear()
+    }
+    if next.whole { s.carry.push_bytes(next.ends.view_of()[lead..next.ends.len()]) }
+    s.seen / width < s.f.rows
+}
+@inline @overflow(wrap)
+priv fn packed_field(b: [u8], at: u64, w: u64) -> u64 { let v: u64 = 0; for i in 0..w { v = (v << 8) | b[at + i].to_u64() }; v }
+/// A missing first field is a 1 (ISO 32000-1, table 17).
+@inline @overflow(wrap)
+priv fn packed_row<P: RowWord>(b: [u8], at: u64, w: [u64; 3]) -> u64 {
+    RowWord.word<P>(if w[0] == 0 { 1u64 } else { packed_field(b, at, w[0]) }, packed_field(b, at + w[0], w[1]), packed_field(b, at + w[0] + w[1], w[2]))
+}
+@overflow(wrap)
+priv fn packed_rows<P: RowWord>(b: [u8], w: [u64; 3], table: [Atomic<u64>], y: u64, n: u64) {
+    let width = w[0] + w[1] + w[2]
+    let at: u64 = 0
+    let i: u64 = 0
+    if w[0] == 1 && w[1] >= 1 && w[2] >= 1 {
+        // Each field is the top of an eight-byte word that starts with it.
+        let (down1, down2) = (64 - 8 * w[1], 64 - 8 * w[2])
+        while i < n && at + width + 8 <= b.len() {
+            let v = RowWord.word<P>(b[at].to_u64(), std.bytes.load_u64_be(b, at + 1) >> down1, std.bytes.load_u64_be(b, at + 1 + w[1]) >> down2)
+            table[y + i].store(v, .Relaxed)
+            at += width
+            i += 1
+        }
+    }
+    while i < n { table[y + i].store(packed_row<P>(b, at, w), .Relaxed); at += width; i += 1 }
+}
+
+priv fn packed_late(table: [Atomic<u64>], late: Vec<(u64, u64)>) { for q in late { table[q.0].store(q.1, .Relaxed) } }
+
+/// Reads at most `f.rows` rows of `input`: the table and how many rows there were, or nothing when the stream is small, damaged
+/// or of another shape and has to be read the ordinary way. The table has a word for every row asked for.
+pub fn inflate_packed<P: RowWord + std.Portable + std.Storable + std.Shareable>(input: [u8], f: Fields) -> Option<(Vec<Atomic<u64>>, u64)> needs { std.tasks.Tasks } {
+    if input.len() < PAR_MIN || std.tasks.Tasks.width() < 2 { return .None }
+    inflate_packed_in<P>(input, f, Cut {})
+}
+priv fn inflate_packed_in<P: RowWord + std.Portable + std.Storable + std.Shareable>(input: [u8], f: Fields, cut: Cut) -> Option<(Vec<Atomic<u64>>, u64)> needs { std.tasks.Tasks } {
+    let width = f.w[0] + f.w[1] + f.w[2]
+    if f.w[0] > 8 || f.w[1] > 8 || f.w[2] > 8 || width == 0 || f.rows == 0 || f.rows > (1u64 << 32) { return .None }
+    let proto = Packed<P> { table: Vec.zeroed_atomic_u64(f.rows), f, ends: [], carry: [], late: [], p: [] }
+    let (got, _, whole) = run_stage(input, zlib_skip(input) * 8, 1u64 << 60, cut, proto)
+    let all = move got
+    if !whole && all.seen / width < f.rows { return .None }
+    let late = std.mem.take(mut all.late)
+    let table = std.mem.take(mut proto.table)
+    packed_late(table, late)
+    let n = if all.seen / width < f.rows { all.seen / width } else { f.rows }
+    .Some((move table, n))
+}

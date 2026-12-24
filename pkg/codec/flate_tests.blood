@@ -257,3 +257,33 @@ test "the public parallel calls on a stream big enough for them" {
         assert ok && rows == 1000 && k.sound && k.all == d.view_of()[..2_100_000]
     }
 }
+
+priv struct Plus {}
+impl RowWord for Plus { @overflow(wrap) fn word(a: u64, b: u64, c: u64) -> u64 { a * 1000003 + b * 31 + c } }
+priv fn check_packed(seed: u64, w: [u64; 3], bytes: u64, asked: u64, piece: u64) -> bool needs { std.tasks.Tasks } {
+    let d = sample(seed, bytes)
+    let z = std.compress.deflate.deflate_zlib_level(d, 1)
+    let width = w[0] + w[1] + w[2]
+    let .Some((t, n)) = inflate_packed_in<Plus>(z, Fields { w, rows: asked }, Cut { piece }) else { return false }
+    let want = if bytes / width < asked { bytes / width } else { asked }
+    if n != want || t.len() != asked { return false }
+    packed_same(t, d, w, n)
+}
+priv fn packed_same(t: [Atomic<u64>], d: Vec<u8>, w: [u64; 3], n: u64) -> bool {
+    let width = w[0] + w[1] + w[2]
+    for y in 0..n { if t[y].load(.Relaxed) != packed_row<Plus>(d, y * width, w) { return false } }
+    for y in n..t.len { if t[y].load(.Relaxed) != 0 { return false } }
+    true
+}
+
+test "rows packed by many workers are the rows of the stream" {
+    provide { std.tasks.PoolTasks } {
+        for w in [[1u64, 6, 2], [1, 2, 1], [0, 3, 1], [1, 8, 8], [2, 5, 0], [1, 4, 0]] {
+            let k = w[0] + w[1] + w[2]
+            assert check_packed(40 + k, w, 400_000, 400_000 / k + 7, 9_000)
+            assert check_packed(41 + k, w, 400_000 / k * k, 400_000 / k, 5_000)
+            assert check_packed(42 + k, w, 400_003, 20_000 / k, 9_000)
+        }
+        assert check_packed(5, [1, 6, 2], 10, 4, 9_000)
+    }
+}

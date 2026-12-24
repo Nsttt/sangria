@@ -21,7 +21,8 @@ priv const RESERVE: u64 = 2
 priv trait Stage {
     fn fresh(proto: Self) -> Self from {};
     /// Runs on any worker, in any order: `buf[head..len]` are the bytes from `offset` on.
-    fn work(mut s: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64);
+    /// `proto` is the one all of them share.
+    fn work(mut s: Self, proto: Self, mut buf: Vec<u8>, head: u64, len: u64, offset: u64);
     /// Runs alone and in stream order. `false` ends the decoding.
     fn merge(mut s: Self, move next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool;
     /// After `work`: the few bytes that `merge` still needs, all of a new buffer, so that the big one can go on to other
@@ -208,7 +209,7 @@ priv fn finish_piece<S: Stage>(mut s: Slot, proto: S) -> S {
         s.marked = 0
     }
     let out = Stage.fresh(proto)
-    Stage.work(mut out, mut s.buf, s.head, s.head + s.len, s.offset)
+    Stage.work(mut out, proto, mut s.buf, s.head, s.head + s.len, s.offset)
     out
 }
 
@@ -242,6 +243,8 @@ priv fn slide<S>(mut h: Hub<S>, s: Slot) {
 /// Takes the next piece in stream order: checks how it ended and sends it on to be finished.
 @overflow(wrap)
 priv fn accept<S>(mut h: Hub<S>, move piece: Slot, jobs: std.sync.Channel<Job>) {
+    // A gap that was still being decoded when the stage had enough.
+    if h.finished { h.free.push(move piece); return }
     let s = move piece
     s.window.clear()
     s.window.push_bytes(h.window)
