@@ -38,8 +38,9 @@ pub struct Program {
     /// Past this moment (monotonic nanoseconds) it does not run any more: its results are whatever they are.
     priv until: u64
 }
-/// How long after it was compiled a program may still run. A few kilobytes can ask for hours.
-const RUN_NS: u64 = 15_000_000_000
+/// How long after it was compiled a program may still run: a few kilobytes can ask for hours. Programs live as long as a page,
+/// and drawing one stops 35 s after it began, so honest ones lose nothing.
+const RUN_NS: u64 = 30_000_000_000
 @inline pub fn Program.late(p: Program) -> bool { std.perf.now_ns() > p.until }
 
 /// How to run a program: `Auto` writes native code when the program is long enough to repay it.

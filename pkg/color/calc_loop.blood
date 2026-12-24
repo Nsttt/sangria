@@ -57,7 +57,7 @@ pub fn Loop.of(move k: Kernel) -> Loop {
             let sum = if flip { c.c } else { c.b }
             if (flip || is_input(k, c.c, slot)) && reads[sum.to_u64()] == 1 {
                 if gain_of(k, sum, slot) is .Some(g) {
-                    if whole_number(g) {
+                    if whole_number(g) && j < MOST_COUNTERS {
                         role = Role { class: C_COUNTER, cond: c.a, flip: flip, gain: g }
                         any = true
                     }
@@ -75,6 +75,8 @@ pub fn Loop.of(move k: Kernel) -> Loop {
 
 /// In the period of a lane that stays as it is (1), bit `GAIN_BIT` + j says that counter j gains in every round.
 const GAIN_BIT: u64 = 40
+/// Only the first variables have a bit there: the rest are state like any other.
+const MOST_COUNTERS: u64 = 64 - GAIN_BIT
 const PERIOD_MASK: u64 = 0xff_ffff_ffff
 
 /// Native code for a loop. Stream: for each variable in order, the offset of its lanes (state: current and saved; counter:

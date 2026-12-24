@@ -8,3 +8,25 @@ test "code longer than a branch reaches is left to the interpreter" {
     let p = Program.compile_in(s, [0.0, 1.0, 0.0, 1.0], 3)?
     assert p.machine_code().len() < 1000
 }
+
+test "a counter among many variables is worked out like the rest" {
+    // Thirty operands under the counter, which gains one while the last operand, doubled each round, is small.
+    let s = "{ 0 exch "
+    for _ in 0..500u64 { s.push("dup 4 lt { exch 1 add exch 2 mul } if ") }
+    s.push("}")
+    let domain: Vec<f64> = []
+    let x: Vec<f64> = []
+    for _ in 0..30u64 { domain.push(0.0); domain.push(1.0); x.push(0.75) }
+    let p = Program.compile_in(s, domain, 2)?
+    assert p.longest_loop() > 200
+    let out: Vec<f64> = []
+    p.eval(x, mut out)
+    let want: Vec<f64> = []
+    run_as_written(s, x, 1, 2, mut want)?
+    assert out == want
+    x[29] = 0.0
+    out.clear()
+    p.eval(x, mut out)
+    run_as_written(s, x, 1, 2, mut want)?
+    assert out == want
+}
