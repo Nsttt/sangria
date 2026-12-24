@@ -1,0 +1,87 @@
+namespace rast
+
+/// The mean winding number of pixel (x, y), from the exact area to the right of every edge.
+fn mean_winding(l: [f32], x: f64, y: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..l.len / 4 {
+        let (x0, y0, x1, y1) = (l[i * 4].to_f64(), l[i * 4 + 1].to_f64(), l[i * 4 + 2].to_f64(), l[i * 4 + 3].to_f64())
+        if y0 == y1 { continue }
+        let a = std.f64.clamp((y - y0) / (y1 - y0), 0.0, 1.0)
+        let b = std.f64.clamp((y + 1.0 - y0) / (y1 - y0), 0.0, 1.0)
+        // Along the piece in this row, how much of the pixel lies to the right: its integral, cut at the pixel's sides.
+        let u = x + 1.0 - (x0 + a * (x1 - x0))
+        let v = x + 1.0 - (x0 + b * (x1 - x0))
+        sum += ramp_mean(u, v) * std.f64.abs(b - a) * (y1 - y0)
+    }
+    sum
+}
+/// The mean of `clamp(t, 0, 1)` for t from `u` to `v`.
+fn ramp_mean(u: f64, v: f64) -> f64 {
+    if std.f64.abs(v - u) < 1.0e-9 { return std.f64.clamp(u, 0.0, 1.0) }
+    (ramp_sum(v) - ramp_sum(u)) / (v - u)
+}
+fn ramp_sum(t: f64) -> f64 { if t <= 0.0 { 0.0 } else if t >= 1.0 { t - 0.5 } else { t * t * 0.5 } }
+
+test "areas of rows of tiles are exact" {
+    let s: u64 = 7
+    let l: Vec<f32> = []
+    for i in 0..300 {
+        let x0 = (rnd(mut s) * 1000.0).to_f32() + 4.0
+        let y0 = (rnd(mut s) * 300.0).to_f32()
+        let x1 = (rnd(mut s) * 1000.0).to_f32() + 4.0
+        let y1 = (rnd(mut s) * 300.0).to_f32()
+        // Half of them almost level.
+        if i % 2 == 0 { y0 = 130.0 + (rnd(mut s) * 14.0).to_f32(); y1 = 160.0 + (rnd(mut s) * 3.0).to_f32() }
+        for q in [x0, y0, x1, y1, x1, y1, x0 + 1.0, y0, x0 + 1.0, y0, x0, y0] { l.push(q) }
+    }
+    let sh = Sheet { x0: 0, y0: 144, w: 1008, h: 16, stride: 1010, words: 0 }
+    let d = Dense {}
+    d.count = Vec.filled(63, 0u32)
+    d.collect(l, 0, l.len() / 4, 144, 0, 63, sh)
+    assert d.whole.len() > 400
+    assert d.rest.len() > 100
+    let k = Scratch.new()
+    let t = Steady {}
+    t.survey(d.whole, d.rest, sh, mut k)
+    let worst: f64 = 0.0
+    for y in 0..16 {
+        for x in 0..1008 {
+            let e = std.f64.abs(t.area[y * 1008 + x].to_f64() - mean_winding(l, x.to_f64(), y.to_f64() + 144.0))
+            if e > worst { worst = e }
+        }
+    }
+    assert worst < 0.0002
+    for v in k.cells { assert v == 0.0 }
+    for v in t.bends { assert v == 0.0 }
+}
+
+/// Two fans of needles side by side, that hide one another a little. Far fewer lines than needles, and yet close.
+fn fans(turn: bool) -> geo.Path {
+    let p = geo.Path.new()
+    for i in 0..1500 {
+        let t = i.to_f64() / 1500.0
+        let ends: [(f64, f64, f64, f64); 2] = [(1.0 + t * 30.0, 1.0, 10.0 + t * 13.0, 31.0), (1.0, 31.0 - t * 29.0, 31.0, 20.0 - t * 10.0)]
+        for q in ends {
+            let (x0, y0, x1, y1) = q
+            let w = 0.006
+            if turn && i % 2 == 0 {
+                p.move_to(x1, y1); p.line_to(x0 + w, y0 + w); p.line_to(x0, y0); p.close()
+            } else {
+                p.move_to(x0, y0); p.line_to(x0 + w, y0 + w); p.line_to(x1, y1); p.close()
+            }
+        }
+    }
+    p
+}
+
+test "crowds of needles come out close to the truth" {
+    for rule in [Rule.NonZero, Rule.EvenOdd] {
+        for turn in [false, true] {
+            let e = flatten(fans(turn), geo.Mat.identity(), 0.05)
+            let got = banded(e, rule, 32, 32, 16)
+            let (top, mean) = worst(got, truth(e.lines, rule, 32, 32, 128))
+            assert mean < 0.8
+            assert top < 20.0 || turn || rule == .EvenOdd
+        }
+    }
+}

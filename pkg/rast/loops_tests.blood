@@ -1,0 +1,66 @@
+namespace rast
+
+fn whole_view() -> geo.IRect { geo.IRect { x0: 0, y0: 0, x1: 100, y1: 100 } }
+
+/// Triangles strung together by bridges that are walked both ways, the way back at the end.
+fn necklace(copies: u64, reverse_last: bool) -> geo.Path {
+    let p = geo.Path.new()
+    let home: Vec<(f64, f64)> = []
+    for i in 0..40 * copies {
+        let k = i % 40
+        let x = 5.0 + (k % 8).to_f64() * 9.0
+        let y = 5.0 + (k / 8).to_f64() * 9.0
+        if i == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
+        home.push((x, y))
+        // Copies begin at the same corner; the last one may turn the other way.
+        if reverse_last && i + 1 == 40 * copies {
+            p.line_to(x + 1.0, y + 8.0); p.line_to(x + 8.0, y + 1.0); p.line_to(x, y)
+        } else {
+            p.line_to(x + 8.0, y + 1.0); p.cubic_to(x + 8.0, y + 1.0, x + 1.0, y + 8.0, x + 1.0, y + 8.0); p.line_to(x, y)
+        }
+    }
+    let i = home.len() - 1
+    while i > 0 { i -= 1; p.line_to(home[i].0, home[i].1) }
+    p.close()
+    p
+}
+
+test "a necklace is only its beads" {
+    let l = loops_in(necklace(1, false), geo.Mat.identity(), 0.05, whole_view()) ?? Loops.new()
+    assert l.len() == 40
+    assert l.sense == 1
+    let e = l.edges([], whole_view())
+    assert e.lines.len() == 40 * 3 * 4
+    let a = banded(e, .NonZero, 100, 100, 16)
+    let b = banded(flatten(necklace(1, false), geo.Mat.identity(), 0.05), .NonZero, 100, 100, 16)
+    for i in 0..a.len() { assert std.num.max(a[i], b[i]) - std.num.min(a[i], b[i]) <= 1 }
+}
+
+test "copies are found wherever they are, and only when nothing turns the other way" {
+    let one = loops_in(necklace(1, false), geo.Mat.identity(), 0.05, whole_view()) ?? Loops.new()
+    let two = loops_in(necklace(2, false), geo.Mat.identity(), 0.05, whole_view()) ?? Loops.new()
+    let lists = [move one, move two]
+    let found: u64 = 0
+    for k in 0..TWIN_PARTS { found += twins(lists, k).len() }
+    assert found == 80
+    let odd = loops_in(necklace(2, true), geo.Mat.identity(), 0.05, whole_view()) ?? Loops.new()
+    assert odd.sense == 2
+}
+
+test "other paths are not loops" {
+    let p = geo.Path.new()
+    p.move_to(1.0, 1.0); p.line_to(50.0, 1.0); p.line_to(60.0, 30.0); p.line_to(30.0, 50.0); p.line_to(1.0, 30.0); p.close()
+    assert loops_in(p, geo.Mat.identity(), 0.05, whole_view()) is .None
+    // Crossed over itself.
+    let q = geo.Path.new()
+    q.move_to(1.0, 1.0); q.line_to(20.0, 20.0); q.line_to(20.0, 1.0); q.line_to(1.0, 20.0); q.close()
+    assert loops_in(q, geo.Mat.identity(), 0.05, whole_view()) is .None
+    // Partly out of view.
+    let r = geo.Path.new()
+    r.move_to(-5.0, 1.0); r.line_to(20.0, 20.0); r.line_to(20.0, 1.0); r.close()
+    assert loops_in(r, geo.Mat.identity(), 0.05, whole_view()) is .None
+    // Curved.
+    let c = geo.Path.new()
+    c.move_to(1.0, 1.0); c.cubic_to(10.0, 1.0, 20.0, 10.0, 20.0, 20.0); c.line_to(1.0, 20.0); c.close()
+    assert loops_in(c, geo.Mat.identity(), 0.05, whole_view()) is .None
+}

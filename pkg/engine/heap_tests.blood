@@ -1,0 +1,30 @@
+namespace engine
+
+/// Small triangles in one contour per piece, `copies` times over; `odd` turns one of them the other way.
+fn beads(copies: u64, odd: bool) -> geo.Path {
+    let p = geo.Path.new()
+    let x: u64 = 77
+    let all: Vec<(f64, f64, f64, f64)> = []
+    for _ in 0..30_000 { all.push((draw_lots(mut x, 600).to_f64() / 10.0, draw_lots(mut x, 600).to_f64() / 10.0, draw_lots(mut x, 30).to_f64() / 10.0 + 0.1, draw_lots(mut x, 30).to_f64() / 10.0 + 0.1)) }
+    for c in 0..copies {
+        for i in 0..all.len() {
+            let (a, b, w, h) = all[i]
+            p.move_to(a, b)
+            if odd && c == 0 && i % 2 == 0 { p.line_to(a, b + h); p.line_to(a + w, b) } else { p.line_to(a + w, b); p.line_to(a, b + h) }
+            p.close()
+        }
+    }
+    p
+}
+
+test "copies of loops are only dropped when that changes nothing" {
+    provide { std.tasks.PoolTasks } {
+        let view = geo.IRect { x0: -4, y0: -4, x1: 68, y1: 68 }
+        let one = flat_heap(beads(1, false), geo.Mat.identity(), view, true)
+        let two = flat_heap(beads(2, false), geo.Mat.identity(), view, true)
+        assert two.lines.len() == one.lines.len()
+        // By the even-odd rule a copy erases, and so does one that turns the other way.
+        assert flat_heap(beads(2, false), geo.Mat.identity(), view, false).lines.len() > one.lines.len()
+        assert flat_heap(beads(2, true), geo.Mat.identity(), view, true).lines.len() > one.lines.len()
+    }
+}

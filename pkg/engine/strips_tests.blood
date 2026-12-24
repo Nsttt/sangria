@@ -112,7 +112,7 @@ test "a path flattened in pieces covers what it covers whole" {
             if k % 3 == 0 { p.close() }
         }
         let view = geo.IRect { x0: -4, y0: -4, x1: 68, y1: 68 }
-        let a = flat_heap(p, geo.Mat.identity(), view)
+        let a = flat_heap(p, geo.Mat.identity(), view, true)
         let b = rast.flatten_in(p, geo.Mat.identity(), TOL, view)
         assert a.lines.len() == b.lines.len() && a.box == b.box && a.keys.len() * 4 == a.lines.len() && a.bins.len() > b.bins.len()
         let s = rast.Scratch.new()

@@ -15,6 +15,8 @@ const STEADY_POINTS: f32 = 512.0
 struct Steady {
     /// Mean winding numbers of the sheet, row by row.
     area: Vec<f32> = []
+    /// Where the slope of the running sums changes, for edges that cross many pixels of a row; all zero between calls.
+    bends: Vec<f64> = []
     /// Per pixel: points inside, windings above the mean, and the sums of their products (inside x inside, inside x above, above x above).
     sums: Vec<f32> = []
     /// Running totals along the row of the three spreads.
@@ -24,30 +26,93 @@ struct Steady {
 /// Points inside per line, and how far each line's sum of winding numbers is from the one asked about.
 @derive(Copy) struct Tally { inside: simd<i32, 4>, above: simd<i32, 4> }
 
-/// Fills `area` with the exact mean winding number of every pixel of `sh`.
+/// Fills `area` with the exact mean winding number of every pixel of `sh`. The edges of `whole` cross all its rows without
+/// leaving it, those of `rest` may not.
 @overflow(wrap)
-fn Steady.survey(mut t: Steady, e: Edges, sh: Sheet, mut s: Scratch) {
-    let y1 = sh.y0 + sh.h.to_i32()
+fn Steady.survey(mut t: Steady, whole: [f32], rest: [f32], sh: Sheet, mut s: Scratch) {
     let flat = Sheet { words: 0, ..sh }
     let n = sh.w * sh.h
     grow(mut s.cells, sh.stride * sh.h, 0.0f32)
     grow(mut t.area, n, 0.0f32)
     let acc = s.cells.slice_mut(0, sh.stride * sh.h)
     let none: [u64; 1] = [0]
-    for b in e.bins {
-        if b.y1 <= sh.y0 || b.y0 >= y1 { continue }
-        add_edges_plain(e.lines, b.from.to_u64(), b.to.to_u64(), flat, mut acc, mut none)
-    }
+    add_edges_plain(rest, 0, rest.len / 4, flat, mut acc, mut none)
+    grow(mut t.bends, sh.stride * sh.h, 0.0f64)
+    let bends = t.bends.slice_mut(0, sh.stride * sh.h)
+    steady_sweep(whole, sh, mut acc, mut bends)
     let area = t.area.slice_mut(0, n)
     for r in 0..sh.h {
-        let sum: f32 = 0.0
+        let sum: f64 = 0.0
+        let step: f64 = 0.0
         let o = r * sh.stride
         for i in 0..sh.w {
-            sum += acc[o + i]
-            area[r * sh.w + i] = sum
+            step += bends[o + i]
+            sum += acc[o + i].to_f64() + step
+            area[r * sh.w + i] = sum.to_f32()
         }
     }
     std.slice.fill(mut acc, 0.0f32)
+    std.slice.fill(mut bends, 0.0f64)
+}
+
+/// Adds the areas right of edges that cross every row of `sh` without leaving it. Where they cross is worked out in f64: with
+/// hundreds of edges in a pixel, what f32 rounds away adds up to something that shows.
+@overflow(wrap)
+priv fn steady_sweep(lines: [f32], sh: Sheet, mut acc: [f32], mut bends: [f64]) {
+    let left = sh.x0.to_f64()
+    let n = lines.len / 4
+    for i in 0..n {
+        let v = std.simd.f32x4.load_slice(lines, i * 4)
+        let (x0, y0) = (v.lane(0).to_f64(), v.lane(1).to_f64())
+        let (x1, y1) = (v.lane(2).to_f64(), v.lane(3).to_f64())
+        let sign: f32 = if y0 < y1 { 1.0 } else { -1.0 }
+        let m = (x1 - x0) / (y1 - y0)
+        let wide = std.f64.abs(m)
+        let lean = wide.to_f32()
+        let over = 1.0 / lean
+        // The lesser end in row 0.
+        let first = x0 - left - y0 * m + (if m < 0.0 { m } else { 0.0 })
+        let o: u64 = 0
+        for r in 0..sh.h {
+            // From the row's own number, so that bands cannot change it.
+            let lo = first + (sh.y0 + r.to_i32()).to_f64() * m
+            let k = lo.to_i32()
+            let f = (lo - k.to_f64()).to_f32()
+            if f + lean <= 1.0 {
+                let u = sign * (f + lean * 0.5)
+                acc[o + k.to_u64()] += sign - u
+                acc[o + k.to_u64() + 1] += u
+            } else {
+                // Rounded up, it would begin a column later.
+                if f >= 1.0 { f = 0.9999999 }
+                // As `add_wide`, but the part where every pixel gets the same is told by its two ends.
+                let g = f + lean
+                let j = g.to_i32()
+                let u = 1.0 - f
+                let e = g - j.to_f32()
+                let s = sign * over
+                let first = 0.5 * s * u * u
+                let tail = 0.5 * s * e * e
+                let at = o + k.to_u64()
+                let to = at + j.to_u64()
+                acc[at] += first
+                if j == 1 {
+                    acc[to] += sign - tail - first
+                } else {
+                    acc[at + 1] += s * (u + 0.5) - first
+                    if j < 6 {
+                        for c in at + 2..to { acc[c] += s }
+                    } else {
+                        bends[at + 2] += s.to_f64()
+                        bends[to] -= s.to_f64()
+                    }
+                    acc[to] += sign - tail - s * (j.to_f32() - 0.5 - f)
+                }
+                acc[to + 1] += tail
+            }
+            o += sh.stride
+        }
+    }
 }
 
 /// Forgets the lines of the row before.
@@ -57,7 +122,7 @@ fn Steady.start(mut t: Steady, w: u64) {
 }
 
 /// A winding number in points, as `measure_pixel` wants it.
-@inline(always) fn steady_base(area: f32) -> i32 { std.f32.floor(area * STEADY_POINTS + 0.5).to_i32() }
+@inline(always) fn steady_base(area: f32) -> i32 { std.f32.floor(std.f32.clamp(area, -4.0e6, 4.0e6) * STEADY_POINTS + 0.5).to_i32() }
 
 /// Adds 4 lines to a pixel.
 @inline(always)
@@ -73,21 +138,18 @@ fn steady_add(mut sums: [f32], i: u64, t: Tally) {
     sums[o + 4] += (v * v).reduce_add()
 }
 
-/// Turns the sums of `lines` lines into the coverage of the pixels of row `r`, in points, and answers how unsure they are:
-/// the squared error expected, in points, over the dense pixels and in the worst tile.
+/// Turns the sums of `lines` lines into the coverage of the pixels of row `r`, in points, and answers how unsure
+/// they are: the squared error to expect, over the pixels of dense tiles and in the worst tile. Only those pixels are worked out.
 @overflow(wrap)
 fn Steady.finish(mut t: Steady, r: u64, sh: Sheet, tx: i32, count: [u32], lines: u64, mut out: [f32]) -> (f32, f32) {
     let w = sh.w
-    let n = lines.to_f32()
     grow(mut t.totals, (w + 1) * 3, 0.0)
     let sums = t.sums.slice_mut(0, w * 5)
     let area = t.area.slice_mut(r * w, r * w + w)
     let tot = t.totals.slice_mut(0, (w + 1) * 3)
     let (a, b, c): (f64, f64, f64) = (0.0, 0.0, 0.0)
-    tot[0] = 0.0
-    tot[1] = 0.0
-    tot[2] = 0.0
-    let part = 1.0 / n
+    for k in 0..3 { tot[k] = 0.0 }
+    let part = 1.0 / lines.to_f32()
     for i in 0..w {
         let u = sums[i * 5]
         let v = sums[i * 5 + 1]
@@ -109,17 +171,16 @@ fn Steady.finish(mut t: Steady, r: u64, sh: Sheet, tx: i32, count: [u32], lines:
         if count[col] < DENSE { continue }
         let lo = if i > STEADY_REACH { i - STEADY_REACH } else { 0u64 }
         let hi = if i + STEADY_REACH + 1 < w { i + STEADY_REACH + 1 } else { w }
-        let uu = (tot[hi * 3] - tot[lo * 3]).to_f32()
         let uv = (tot[hi * 3 + 1] - tot[lo * 3 + 1]).to_f32()
         let vv = (tot[hi * 3 + 2] - tot[lo * 3 + 2]).to_f32()
         let slope = uv / (vv + 1.0)
         let u = sums[i * 5] * part
         // Lines that are all inside have nothing to be corrected.
         let off = sums[i * 5 + 1] * part + (steady_base(area[i]).to_f32() - area[i] * STEADY_POINTS)
-        out[i] = if u >= STEADY_POINTS { u } else { u - slope * off }
-        let rest = uu - uv * slope
+        out[i] = if u >= STEADY_POINTS { u } else { std.f32.clamp(u - slope * off, 0.0, STEADY_POINTS) }
+        let rest = (tot[hi * 3] - tot[lo * 3]).to_f32() - uv * slope
         if rest > 0.0 {
-            let e = rest * part / ((hi - lo).to_i32().to_f32() * (n - 1.0))
+            let e = rest * part / ((hi - lo).to_i32().to_f32() * (lines - 1).to_f32())
             all += e
             here += e
             if here > worst { worst = here }
