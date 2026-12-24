@@ -112,8 +112,10 @@ const DENSE: f32 = 0.25
 @inline(never)
 fn Scan.lengthen(mut m: Scan) {
     let w = m.s.pen()
-    let set = (m.s.set & S_WIDTH) != 0 && (m.s.set & S_DASH) != 0 || m.first
-    if (set && !(m.s.dash == 0 && w > 0.0 && w <= THIN)) || m.clipping || m.s.pen() == 0.0 && m.s.width != 0.0 { m.path = 2; return }
+    let pen = (m.s.set & S_WIDTH) != 0 || m.first
+    let dash = (m.s.set & S_DASH) != 0 || m.first
+    let set = pen && dash
+    if (pen && !(w > 0.0 && w <= THIN)) || (dash && m.s.dash != 0) || m.clipping || m.s.pen() == 0.0 && m.s.width != 0.0 { m.path = 2; return }
     m.outer = !set
     if m.web.lanes != 1 || m.web.index.is_empty() { m.web = m.grid(1) }
     m.path = 3
@@ -137,7 +139,7 @@ fn Scan.source(mut m: Scan, s: [u8], i: u64) {
 
 /// Paints the path the ordinary way.
 fn Scan.plain(mut m: Scan, s: [u8], i: u64) {
-    if !m.kept { m.bad = 8; return }
+    if !m.kept || m.opens { m.bad = 8; return }
     if m.path == 3 { m.web = Grid.none() }
     m.end_run(false)
     m.close_film()
@@ -452,6 +454,10 @@ fn Scan.stroke(mut m: Scan, s: [u8], i: u64) {
     if m.path == 1 && !m.clipping && m.n == 2 && m.breaks == 1 && m.dot() { m.path = 0; return }
     if m.clipping || m.path != 3 { m.plain(s, i); return }
     if m.outer {
+        if m.opens {
+            m.opens = false
+            if m.kept { m.opening = std.mem.take(mut m.raw); put_op(mut m.opening, s[m.raw_at..i]) }
+        }
         // The driver knows the pen.
         m.end_run(false)
         m.close_film()

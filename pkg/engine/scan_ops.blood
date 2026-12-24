@@ -76,7 +76,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
             if m.path != 0 { m.plain(s, i) }
             m.clipping = false
         },
-        .Clip | .EoClip => { if m.path == 3 && !m.kept { m.bad = 12 }; m.clipping = m.path != 0 },
+        .Clip | .EoClip => { if m.path == 3 && (!m.kept || m.opens) { m.bad = 12 }; m.clipping = m.path != 0 },
         .Save => {
             if m.text || m.path != 0 { m.bad = 13; return }
             if m.saved.len() >= MAX_STATES / 2 { m.bad = 14; return }

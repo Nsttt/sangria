@@ -92,6 +92,31 @@ test "a cut inside a long thin path" {
     same_picture(s, [4000, 8000, 12000], 16384)
 }
 
+/// The text of a scan, one blank between tokens.
+fn words(m: Scan) -> str {
+    let out = ""
+    for p in m.parts { if p is .Text(t) { for w in (std.text.from_utf8_slice(t) ?? "?").replace("\n", " ").split(" ") { if w.len() > 0 { out.push(w); out.push(" ") } } } }
+    out
+}
+
+test "a cut inside a long wide path gives the same text" {
+    let s: Vec<u8> = std.bytes.of_str("0 1 0 rg 1 1 2 2 re f 4 w 1 J 1 0 0 RG\n")
+    for i in 0..300u64 { let x = i % 22; let y = i / 22; s.push_str("${x * 2}.5 ${y * 2}.250 m ${x * 2 + 1}.7 ${y * 2}.25 l ${x * 2 + 1}.7 ${y * 2 + 1}.5 l h\n") }
+    s.push_str("S\n")
+    s.push_bytes(buildings(40))
+    let whole = scanned(s)
+    std.r#test.assert_eq("bad", whole.bad, 0)
+    let want = words(whole)
+    assert(want.len() > 10000)
+    let at: u64 = 20
+    while at < s.len() {
+        let m = in_stretches(s, [at], 1000)
+        std.r#test.assert_eq("bad ${m.bad} at $at", m.bad, 0)
+        assert(words(m) == want)
+        at += 173
+    }
+}
+
 test "strings, comments and hex are not operators" {
     let s = std.bytes.of_str("BT (f S \\) h f) Tj <41f 42> Tj ET 1 0 0 rg % f S\n1 1 2 2 re f\n")
     let m = scanned(s)
