@@ -90,6 +90,8 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, pla
     Drawn { rgb: rasterize(c.book, sc, wpx, hpx), faint: faint, items: 0 }
 }
 
+/// Pixels of shadings by long functions worked out ahead on one page, 16 bytes each; the rest are painted band by band.
+const MOST_AHEAD: u64 = 1 << 26
 /// Compiles long functions and bins meshes once, before the bands share them.
 fn ready_shadings(mut b: Book) needs { std.tasks.Tasks, color.Jit } {
     let boxes: Vec<geo.IRect> = Vec.filled(b.sources.len(), geo.IRect {})
@@ -100,8 +102,10 @@ fn ready_shadings(mut b: Book) needs { std.tasks.Tasks, color.Jit } {
             boxes[k] = if boxes[k].is_empty() { it.box } else { join_box(boxes[k], it.box) }
         }
     }
+    let ahead: u64 = 0
     for k in 0..boxes.len() {
         if boxes[k].is_empty() { continue }
+        if b.sources[k] is .Shade(u) { ahead += u.shading.pixels_ahead(u.fwd, boxes[k]); if ahead > MOST_AHEAD { continue } }
         if b.sources[k] is .Shade(_) {
             let s = std.mem.replace(mut b.sources[k], Source.Tile(TileUse { texture: 0, inv: geo.Mat.identity(), taps: 1 }))
             b.sources[k] = match move s { .Shade(u) => { u.shading.prepare(u.inv, u.fwd, boxes[k]); .Shade(move u) }, x => x }
