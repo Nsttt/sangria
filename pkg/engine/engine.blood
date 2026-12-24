@@ -54,17 +54,23 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64) -> 
     let s = State { ctm: m, clip_box: geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() } }
     c.base = m
     c.size = [wpx, hpx]
-    let src = contents(mut d, p.obj)
-    c.deadline = t0 + time_for(src.len())
-    c.most_edges = MOST_EDGES + src.len() * 24
+    let all = reels(mut d, p.obj)
+    let src: Vec<u8> = if all.is_empty() { contents(mut d, p.obj) } else { [] }
+    let size = src.len()
+    for t in all { size += t.nums.len() * 8 }
+    c.deadline = t0 + time_for(size)
+    c.most_edges = MOST_EDGES + size * 24
     c.book.deadline = t0 + MAX_DRAW_NS
     c.settle_by = t0 + MAX_DRAW_NS - 5_000_000_000
-    c.run(mut d, p.resources, src, s, 0)
+    if all.is_empty() { c.run(mut d, p.resources, src, s, 0) } else {
+        let f = Frame.new(s)
+        c.play_all(mut d, p.resources, [], mut f, move all, 0)
+    }
     c.hidden = 0
     annotations(mut c, mut d, p.obj, p.rotate.to_i64(), s)
     let sc = c.seal([])
     c.book.clear = c.blended
-    let faint = c.faint.len() > 1
+    let faint = c.loose > 1
     // The first pass only has to find out; the second one draws.
     let quick = !c.stopped && std.perf.now_ns() - t0 < MAX_NS / 4
     if faint && fine == 1 && quick && std.num.max(wpx, hpx) <= 2048 { return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
@@ -77,7 +83,7 @@ fn ready_shadings(mut b: Book) needs { std.tasks.Tasks, color.Jit } {
     let boxes: Vec<geo.IRect> = Vec.filled(b.sources.len(), geo.IRect {})
     for sc in b.scenes {
         for it in sc.items {
-            if it.source == NONE || it.op is .Skip || it.box.is_empty() { continue }
+            if it.source == NONE || it.op is .Skip | .Chain | .Strips || it.box.is_empty() { continue }
             let k = it.source.to_u64()
             boxes[k] = if boxes[k].is_empty() { it.box } else { join_box(boxes[k], it.box) }
         }

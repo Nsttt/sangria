@@ -1,0 +1,81 @@
+/// Fills of paths with hundreds of thousands of points, flattened by every worker at once.
+///
+/// A path is cut between contours, which close on their own, so each piece flattens as it would in the whole. Pieces keep their
+/// sorted bins, that a band looks at one by one in any order, and their keys stay apart because each piece's come after those of
+/// the one before.
+namespace engine
+
+/// Operators from which a path is cut, and about how many go in a piece.
+const HEAP_MIN: u64 = 65_536
+const HEAP_PIECE: u64 = 32_768
+
+struct Cut { ops: u64, pts: u64 }
+/// A flattened piece, how many keys it uses, and where its edges and keys begin in the whole.
+struct Heap { edges: rast.Edges, keys: u64, at: u64, key: u32 }
+
+fn flat_heap(p: geo.Path, m: geo.Mat, view: geo.IRect) -> rast.Edges needs { std.tasks.Tasks } {
+    let cuts: Vec<Cut> = [Cut { ops: 0, pts: 0 }]
+    let at: u64 = 0
+    let last: u64 = 0
+    let i: u64 = 0
+    for op in p.ops {
+        if op == geo.MOVE && i - last >= HEAP_PIECE { cuts.push(Cut { ops: i, pts: at }); last = i }
+        at += if op == geo.CUBIC { 6 } else if op == geo.CLOSE { 0 } else { 2 }
+        i += 1
+    }
+    if cuts.len() < 2 || at > p.pts.len() { return rast.flatten_in(p, m, TOL, view) }
+    cuts.push(Cut { ops: i, pts: at })
+    let idx: Vec<u64> = [k for k in 0..cuts.len() - 1]
+    let ends: [Cut] = cuts
+    let parts = std.tasks.par_map_dynamic(idx, 1) { k =>
+        let q = geo.Path { ops: p.ops.slice(ends[k].ops, ends[k + 1].ops), pts: p.pts.slice(ends[k].pts, ends[k + 1].pts) }
+        let e = rast.flatten_in(q, m, TOL, view)
+        let top: u32 = 0
+        for v in e.keys { top = std.num.max(top, v) }
+        Heap { edges: move e, keys: top.to_u64() + 1, at: 0, key: 0 }
+    }
+    let out = rast.Edges.new()
+    let n: u64 = 0
+    let key: u64 = 0
+    for z in 0..parts.len() {
+        parts[z].at = n
+        parts[z].key = key.to_u32()
+        let k = parts[z].edges.lines.len() / 4
+        // Without keys, or with too many to count, the whole is flattened the usual way.
+        if parts[z].edges.keys.len() != k || n + k > 0x3fff_ffff || key + parts[z].keys > 0x7fff_ffff { return rast.flatten_in(p, m, TOL, view) }
+        if k == 0 { continue }
+        let b = parts[z].edges.box
+        if parts[z].edges.bins.is_empty() { out.bins.push(rast.Bin { y0: b.y0, y1: b.y1, from: n.to_u32(), to: (n + k).to_u32() }) }
+        for q in parts[z].edges.bins { out.bins.push(rast.Bin { y0: q.y0, y1: q.y1, from: q.from + n.to_u32(), to: q.to + n.to_u32() }) }
+        out.box = if out.box.is_empty() { b } else { join_box(out.box, b) }
+        n += k
+        key += parts[z].keys
+    }
+    out.lines = Vec.filled(n * 4, 0.0f32)
+    out.keys = Vec.filled(n, 0u32)
+    let all: [Heap] = parts
+    let step: u64 = 65_536
+    std.tasks.par_for_chunks_mut(mut out.lines.view_of_mut(), step * 4) { k, mut dst =>
+        let i = k * step
+        let end = i + dst.len() / 4
+        let z = std.slice.partition_point(all) { q => q.at + q.edges.keys.len() <= i }
+        while i < end {
+            let c = std.num.min(all[z].at + all[z].edges.keys.len(), end) - i
+            let o = i - all[z].at
+            if c > 0 { let to = (i - k * step) * 4; let _ = std.slice.copy_from(mut dst[to..to + c * 4], all[z].edges.lines.view_of()[o * 4..(o + c) * 4]) }
+            i += c
+            z += 1
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut out.keys.view_of_mut(), step) { k, mut dst =>
+        let i = k * step
+        let end = i + dst.len()
+        let z = std.slice.partition_point(all) { q => q.at + q.edges.keys.len() <= i }
+        while i < end {
+            let e = std.num.min(all[z].at + all[z].edges.keys.len(), end)
+            while i < e { dst[i - k * step] = all[z].edges.keys[i - all[z].at] + all[z].key; i += 1 }
+            z += 1
+        }
+    }
+    out
+}

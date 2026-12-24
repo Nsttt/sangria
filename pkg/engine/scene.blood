@@ -4,7 +4,7 @@ namespace engine
 pub const NONE: u32 = 4294967295
 
 @derive(Copy, Eq)
-pub enum Op { Fill, Shade, Image, Dots, Polygons, Push, Pop, Skip }
+pub enum Op { Fill, Shade, Image, Dabs, Chain, Strips, Push, Pop, Skip }
 
 @derive(Copy, Eq)
 pub enum Blend { Normal, Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, Hard, Soft, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
@@ -40,6 +40,11 @@ pub struct Clip {
     pub box: geo.IRect,
     /// False when `box` says everything (pixel-aligned rectangles).
     pub masked: bool,
+    /// Something without a node of its own (a plain rectangle) made `box` smaller since the parent.
+    pub cut: bool = false,
+    /// Not a shape but the first `parts` parts of a chain: what all its clips leave.
+    pub chain: u32 = NONE,
+    pub parts: u64 = 0,
     /// In-place reuse: the only child that may consume this node's mask, once items pass `need`.
     pub heir: u32 = NONE,
     pub need: i64 = -1,
@@ -84,15 +89,18 @@ pub struct Book {
     pub sources: Vec<Source>,
     pub smasks: Vec<SoftMask>,
     pub tapes: Vec<Tape>,
-    pub dots: Vec<Dots>,
-    pub polygons: Vec<Polygons>,
+    pub dabs: Vec<Dabs>,
+    pub chains: Vec<Chain>,
+    pub strips: Vec<Strips>,
+    /// Shadings that more than one item paints with: a worker keeps the last pixels it made of them.
+    pub again: Set<u32>,
     /// The page is a group of its own (ISO 32000-1, 11.4.7): objects blend with one another but not with the paper, which only
     /// shows at the end. Pages that never blend are painted straight on white, which gives the same.
     pub clear: bool = false,
     /// Drawing ends here, finished or not (monotonic nanoseconds).
     pub deadline: u64 = 18446744073709551615,
 }
-pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dots: [], polygons: [] } }
+pub fn Book.new() -> Book { Book { scenes: [], edges: [], clips: [], sources: [], smasks: [], tapes: [], dabs: [], chains: [], strips: [], again: Set.new() } }
 
 /// Works out which clip masks can be updated in place: walking a chain of clips then costs one mask, not one per node.
 pub fn Book.plan_clips(mut b: Book, scene: u64) {

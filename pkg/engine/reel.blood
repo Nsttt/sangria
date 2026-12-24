@@ -1,0 +1,131 @@
+/// Big contents tokenized while they are being unpacked, so that their text never has to be stored whole.
+///
+/// The workers that unpack a Flate stream hand over stretches of it in any order. Each stretch begins its tapes after the first
+/// operator that paints, keeps what came before as `head`, and what is left at its end as `rest`. When two stretches are joined,
+/// the rest of one and the head of the next are tokenized together; the guess was right exactly when an operator ends where
+/// they do, because the tokenizer has no other state there. If one was wrong the whole reel is, and the content is read again
+/// the ordinary way.
+namespace engine
+
+/// Packed bytes from which this is worth it.
+const REEL_MIN: u64 = 1_500_000
+const REEL_ROW: i64 = 16384
+/// Bytes tokenized in one go, and how many are left for the next time: an operator longer than that waits for more bytes.
+const REEL_STEP: u64 = 131_072
+const REEL_MARGIN: u64 = 4096
+/// An operator longer than this is for the ordinary way.
+const REEL_MOST: u64 = 8_388_608
+
+struct Reel {
+    tapes: Vec<Tape> = [],
+    head: Vec<u8> = [],
+    rest: Vec<u8> = [],
+    /// `rest` begins just after an operator, or at the beginning of the content.
+    on: bool = false,
+    bad: bool = false,
+    /// Size of `rest` at which to look again, after nothing was found in less.
+    wait: u64 = 0,
+}
+
+impl codec.RowFold for Reel {
+    fn fresh(_proto: Self) -> Self { Reel {} }
+    fn row(mut s: Self, y: u64, data: [u8]) {
+        if s.bad { return }
+        if y == 0 { s.on = true }
+        s.rest.push_bytes(data)
+        if s.rest.len() >= std.num.max(REEL_STEP, s.wait) { s.wind() }
+    }
+    fn join(mut s: Self, move next: Self) {
+        if s.bad || next.bad { s.bad = true; return }
+        if !next.on { s.rest.push_bytes(next.rest); if s.rest.len() >= std.num.max(REEL_STEP * 2, s.wait) { s.wind() }; return }
+        if !s.on {
+            s.rest.push_bytes(next.head)
+            s.head = std.mem.take(mut s.rest)
+        } else {
+            s.rest.push_bytes(next.head)
+            let glue = std.mem.take(mut s.rest)
+            if glue.len() > 0 {
+                let t = Tape.at(0)
+                t.fill(glue, glue.len(), 0)
+                if !t.whole { s.bad = true; return }
+                s.keep(move t, glue)
+            }
+        }
+        s.on = true
+        s.tapes.append_move(std.mem.take(mut next.tapes))
+        s.rest = std.mem.take(mut next.rest)
+        s.wait = next.wait
+    }
+}
+
+/// Keeps a tape with its own copy of the text it still needs.
+fn Reel.keep(mut s: Reel, move t: Tape, text: [u8]) {
+    if t.inline { s.bad = true; return }
+    for i in 0..t.slow.len() {
+        let (a, b) = t.slow[i]
+        let at = t.text.len()
+        t.text.push_bytes(text[a..b])
+        t.text.push(32)
+        t.slow[i] = (at, at + b - a)
+    }
+    if !t.ops.is_empty() { s.tapes.push(move t) }
+}
+
+/// Tokenizes what there is but for the end.
+fn Reel.wind(mut s: Reel) {
+    let n = s.rest.len()
+    s.wait = n * 2
+    if n < REEL_MARGIN * 4 { return }
+    if !s.on {
+        let i = chunk_start(s.rest, 0)
+        if i + REEL_MARGIN * 4 > n { if n > REEL_MOST { s.bad = true }; return }
+        s.head = s.rest.slice(0, i)
+        s.rest.drop_front(i)
+        s.on = true
+        n -= i
+    }
+    let t = Tape.at(0)
+    t.fill(s.rest, chunk_start(s.rest, n - REEL_MARGIN * 2), LOOK)
+    // An operator that reaches the end may go on after it.
+    if !t.whole || t.end + 1 >= n { if n > REEL_MOST || t.inline { s.bad = true }; return }
+    let end = t.end
+    let all = std.mem.take(mut s.rest)
+    s.keep(move t, all)
+    all.drop_front(end)
+    s.wait = 0
+    s.rest = move all
+}
+
+/// The tapes of the page's content, or nothing when it has to be read the ordinary way.
+fn reels(mut d: cos.Doc, page: cos.Obj) -> Vec<Tape> needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() < 2 { return [] }
+    let o = d.get(page, "Contents")
+    let list: Vec<(u64, u64)> = []
+    let all: u64 = 0
+    let n = if o is .Stream(_) { 1u64 } else { d.arr_len(o) }
+    if n > 256 { return [] }
+    for i in 0..n {
+        let e = if o is .Stream(_) { o } else { d.at(o, i) }
+        if !(e is .Stream(_)) { continue }
+        let (from, len, plain) = d.stream_raw(e)
+        let p = d.get(e, "DecodeParms")
+        if !plain || !(p is .Null) || from > d.data.len() || len > d.data.len() - from { return [] }
+        list.push((from, len))
+        all += len
+    }
+    if all < REEL_MIN { return [] }
+    let out: Vec<Tape> = []
+    for (from, len) in list {
+        // The same trust in how much a stream unpacks to as `read`.
+        let rows = (67_108_864 + len * 64) / REEL_ROW.to_u64()
+        let (r, _, whole_) = codec.inflate_rows(d.data[from..from + len], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: REEL_ROW, rows: rows }, Reel {})
+        if !whole_ || r.bad || (!r.on && !r.rest.is_empty()) { return [] }
+        let rest = std.mem.take(mut r.rest)
+        let t = Tape.at(0)
+        t.fill(rest, rest.len(), 0)
+        r.keep(move t, rest)
+        if r.bad { return [] }
+        out.append_move(std.mem.take(mut r.tapes))
+    }
+    out
+}

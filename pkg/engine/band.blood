@@ -23,12 +23,15 @@ pub struct Worker {
     mask: rast.Mask,
     rows: Vec<f32>,
     smasks: Vec<ClipEntry>,
-    bits: Vec<u64>,
+    bits: Vec<u8>,
+    kept: Kept,
     ticks: u64 = 0,
     fs: Vec<f32> = [],
     op: Vec<f32> = [],
 }
-pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast.Mask.new(), rows: [], smasks: [], bits: [] } }
+/// The last pixels of a shading that is painted again.
+struct Kept { source: u32 = NONE, box: geo.IRect = geo.IRect {}, px: Vec<f32> = [] }
+pub fn Worker.new() -> Worker { Worker { scratch: rast.Scratch.new(), mask: rast.Mask.new(), rows: [], smasks: [], bits: [], kept: Kept {} } }
 
 @inline fn row_at(b: geo.IRect, x: i32, y: i32) -> u64 { (y - b.y0).to_u64() * b.w().to_u64() + (x - b.x0).to_u64() }
 
@@ -50,7 +53,8 @@ fn clip_mask(book: Book, c: u32, now: i64, box: geo.IRect, mut stack: Vec<ClipEn
         let id = todo[i]
         let n = book.clips[id.to_u64()]
         let m = rast.Mask.new()
-        rast.fill(book.edges[n.shape.to_u64()], if n.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box.meet(n.box), true, mut s, mut m)
+        if n.chain != NONE { let b = box.meet(n.box); if !b.is_empty() { chain_mask(book.chains[n.chain.to_u64()], n.parts, b, mut m) } }
+        else { rast.fill(book.edges[n.shape.to_u64()], if n.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box.meet(n.box), true, mut s, mut m) }
         let top = stack.len()
         if top > 0 {
             let p = book.clips[stack[top - 1].id.to_u64()]
@@ -119,16 +123,26 @@ fn texel(t: Texture, u: i64, v: i64, w: i64, h: i64) -> simd<f32, 4> {
 }
 
 /// Composites the coverage in `m` (already clipped) with the item's paint.
-fn paint(book: Book, it: Item, m: rast.Mask, form: rast.Mask, mut layer: Layer, mut rows: Vec<f32>, mut fs: Vec<f32>, mut op: Vec<f32>) {
+fn paint(book: Book, it: Item, m: rast.Mask, form: rast.Mask, mut layer: Layer, mut rows: Vec<f32>, mut fs: Vec<f32>, mut op: Vec<f32>, mut kept: Kept) {
     let slow = careful(layer)
     let b = m.box
     if b.is_empty() { return }
     let w = b.w().to_u64()
-    if it.source != NONE {
+    if it.op is .Strips && it.clip == NONE && it.smask == NONE && !layer.knockout && layer.alone.is_empty() {
+        for y in b.y0..b.y1 { let at = row_at(layer.box, b.x0, y) * 4; book.strips[it.shape.to_u64()].over(b.x0, y, mut layer.px.items.slice_mut(at, at + w * 4)) }
+        return
+    }
+    if it.op is .Chain { chain_rows(book.chains[it.shape.to_u64()], b, mut rows) } else if it.op is .Strips { strips_rows(book.strips[it.shape.to_u64()], b, mut rows) } else if it.source != NONE {
         match book.sources[it.source.to_u64()] {
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
             .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows) } else { rows.clear() },
-            .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
+            .Shade(s) => {
+                let again = book.again.contains(it.source)
+                if again && kept.source == it.source && kept.box == b { rows.clear(); rows.append_copy(kept.px) } else {
+                    s.shading.paint(s.inv, s.fwd, b, mut rows)
+                    if again { kept.source = it.source; kept.box = b; kept.px.clear(); kept.px.append_copy(rows) }
+                }
+            },
         }
         if rows.len() < area4(b) { return }
     } else if slow {
@@ -234,17 +248,16 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
         let box = it.box.meet(layers[top].box)
         match it.op {
             .Skip => {},
-            .Fill | .Shade | .Image | .Dots | .Polygons => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+            .Fill | .Shade | .Image | .Dabs | .Chain | .Strips => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
                 let m = std.mem.replace(mut w.mask, rast.Mask.new())
-                if it.op is .Dots { dots_mask(book, book.dots[it.shape.to_u64()], box, mut w.bits, mut m) }
-                else if it.op is .Polygons { polygons_mask(book, book.polygons[it.shape.to_u64()], box, mut w.bits, mut m) }
-                else if it.shape != NONE {
+                if it.op is .Dabs { dabs_mask(book, book.dabs[it.shape.to_u64()], box, mut w.bits, mut m) }
+                else if it.shape != NONE && !(it.op is .Chain | .Strips) {
                     rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
                 } else { solid_mask(box, mut m) }
                 let form = if careful(layers[top]) { shape_of(it, stack, m) } else { rast.Mask.new() }
                 limit(book, it, stack, band, mut m, mut w)
                 let rows = std.mem.take(mut w.rows)
-                paint(book, it, m, form, mut layers[top], mut rows, mut w.fs, mut w.op)
+                paint(book, it, m, form, mut layers[top], mut rows, mut w.fs, mut w.op, mut w.kept)
                 w.rows = move rows
                 w.mask = move m
             },

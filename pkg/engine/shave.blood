@@ -1,0 +1,679 @@
+/// The kernel of clip chains: rows of samples, eight at a time, that every clip makes shorter.
+namespace engine
+
+/// Sample rows per pixel.
+const SUB: u64 = 4
+const INF: f32 = 1.0e30
+
+/// Row `k` is alive on [lo, hi). Its outermost pixels at both ends are still being filled: their sums wait in `left` and
+/// `right` (red, green, blue, opacity; one block of rows each) until the end moves on to another pixel. `lo` can reach `stop`
+/// and `hi` can reach `start` without changing pixel. Rows with several intervals keep them in `more` and are dead here.
+struct Rows {
+    n: u64,
+    lo: Vec<f32>, hi: Vec<f32>,
+    stop: Vec<f32>, start: Vec<f32>,
+    left: Vec<f32>, right: Vec<f32>,
+    y: Vec<f32>,
+    more: Vec<Vec<f32>>,
+    slow: Vec<u64>,
+    // Per clip: winding at `lo`, borders found inside the row and the innermost ones.
+    // Bounds of the live fast rows, as `within` last saw them: least and greatest `lo`, least and greatest `hi`.
+    span: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    wind: Vec<f32>, ins: Vec<f32>, outs: Vec<f32>, from: Vec<f32>, to: Vec<f32>,
+}
+@inline fn at8(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+@inline fn put8(v: simd<f32, 8>, mut d: [f32], i: u64) { std.simd.f32x8.store_slice(v, mut d, i) }
+@inline fn all8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+fn Rows.new(rows: u64, w: f32, top: f32) -> Rows {
+    let live = rows * SUB
+    let n = (live + 7) / 8 * 8
+    let r = Rows {
+        n: n, lo: Vec.filled(n, 0.0f32), hi: Vec.filled(n, 0.0f32), stop: Vec.filled(n, 1.0f32), start: Vec.filled(n, w - 1.0f32),
+        left: Vec.filled(n * 4, 0.0f32), right: Vec.filled(n * 4, 0.0f32), y: Vec.filled(n, 0.0f32), more: [], slow: [],
+        wind: Vec.filled(n, 0.0f32), ins: Vec.filled(n, 0.0f32), outs: Vec.filled(n, 0.0f32), from: Vec.filled(n, 0.0f32), to: Vec.filled(n, 0.0f32),
+    }
+    for k in 0..n { r.y[k] = top + (k.to_f32() + 0.5f32) / SUB.to_f32(); if k < live { r.hi[k] = w } }
+    r
+}
+
+/// Adds `v` (color and opacity) times `k` to pixel `x` of a row of RGBA floats.
+@inline @overflow(wrap)
+fn drop4(mut row: [f32], x: u64, v: simd<f32, 4>) {
+    if x * 4 + 4 <= row.len() { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, x * 4) + v, mut row, x * 4) }
+}
+/// Adds `v` over [a, b) of a pixel row.
+@overflow(wrap)
+fn lay(mut row: [f32], a: f32, b: f32, v: simd<f32, 4>) {
+    if !(b > a) { return }
+    let x = a.to_u64()
+    let e = b.to_u64()
+    if x == e { drop4(mut row, x, v * std.simd.f32x4.splat(b - a)); return }
+    drop4(mut row, x, v * std.simd.f32x4.splat((x + 1).to_f32() - a))
+    x += 1
+    while x < e { drop4(mut row, x, v); x += 1 }
+    drop4(mut row, e, v * std.simd.f32x4.splat(b - e.to_f32()))
+}
+
+@inline @overflow(wrap)
+fn sum_at(s: [f32], n: u64, k: u64) -> simd<f32, 4> { std.simd.f32x4.from_array([s[k], s[n + k], s[n * 2 + k], s[n * 3 + k]]) }
+@inline @overflow(wrap)
+fn sum_set(mut s: [f32], n: u64, k: u64, v: simd<f32, 4>) { let a = std.simd.f32x4.to_array(v); s[k] = a[0]; s[n + k] = a[1]; s[n * 2 + k] = a[2]; s[n * 3 + k] = a[3] }
+
+/// Row `k` begins at `b` instead of `a`: what is in between gets `v`.
+@overflow(wrap)
+fn Rows.raise(mut r: Rows, k: u64, a: f32, b: f32, v: simd<f32, 4>, mut row: [f32]) {
+    if !(b > a) { return }
+    let edge = r.stop[k]
+    let s = sum_at(r.left, r.n, k)
+    if b < edge { sum_set(mut r.left, r.n, k, s + v * std.simd.f32x4.splat(b - a)); return }
+    drop4(mut row, edge.to_u64() - 1, s + v * std.simd.f32x4.splat(edge - a))
+    let e = b.to_u64()
+    let x = edge.to_u64()
+    while x < e { drop4(mut row, x, v); x += 1 }
+    sum_set(mut r.left, r.n, k, v * std.simd.f32x4.splat(b - e.to_f32()))
+    r.stop[k] = (e + 1).to_f32()
+}
+/// Row `k` ends at `b` instead of `a`.
+@overflow(wrap)
+fn Rows.lower(mut r: Rows, k: u64, a: f32, b: f32, v: simd<f32, 4>, mut row: [f32]) {
+    if !(b < a) { return }
+    let edge = r.start[k]
+    let s = sum_at(r.right, r.n, k)
+    if b > edge { sum_set(mut r.right, r.n, k, s + v * std.simd.f32x4.splat(a - b)); return }
+    drop4(mut row, edge.to_u64(), s + v * std.simd.f32x4.splat(a - edge))
+    let e = std.f32.ceil(b)
+    let x = e.to_u64()
+    while x < edge.to_u64() { drop4(mut row, x, v); x += 1 }
+    sum_set(mut r.right, r.n, k, v * std.simd.f32x4.splat(e - b))
+    r.start[k] = std.f32.max(e - 1.0f32, 0.0)
+}
+/// Writes what both ends of row `k` still hold.
+fn Rows.settle(mut r: Rows, k: u64, mut row: [f32]) {
+    drop4(mut row, r.stop[k].to_u64() - 1, sum_at(r.left, r.n, k))
+    drop4(mut row, r.start[k].to_u64(), sum_at(r.right, r.n, k))
+    let z = std.simd.f32x4.splat(0.0)
+    sum_set(mut r.left, r.n, k, z)
+    sum_set(mut r.right, r.n, k, z)
+}
+
+/// Shortens the rows of block `i` to [a, b], where lo <= a <= b <= hi.
+@inline
+fn Rows.trim(mut r: Rows, i: u64, lo: simd<f32, 8>, hi: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8>, s: Step, w: u64, mut out: [f32]) {
+    if !std.simd.boolx8.all(a == lo) { r.trim_left(i, lo, a, s, w, mut out) }
+    if !std.simd.boolx8.all(b == hi) { r.trim_right(i, hi, b, s, w, mut out) }
+}
+@overflow(wrap)
+fn Rows.trim_left(mut r: Rows, i: u64, lo: simd<f32, 8>, a: simd<f32, 8>, s: Step, w: u64, mut out: [f32]) {
+    put8(a, mut r.lo, i)
+    if !std.simd.boolx8.all(a < at8(r.stop, i)) { r.raise8(i, std.simd.f32x8.to_array(lo), std.simd.f32x8.to_array(a), s, w, mut out); return }
+    let d = a - lo
+    let n = r.n
+    put8(at8(r.left, i) + all8(s.rgb[0]) * d, mut r.left, i)
+    put8(at8(r.left, n + i) + all8(s.rgb[1]) * d, mut r.left, n + i)
+    put8(at8(r.left, n * 2 + i) + all8(s.rgb[2]) * d, mut r.left, n * 2 + i)
+    put8(at8(r.left, n * 3 + i) + all8(s.a) * d, mut r.left, n * 3 + i)
+}
+@overflow(wrap)
+fn Rows.trim_right(mut r: Rows, i: u64, hi: simd<f32, 8>, b: simd<f32, 8>, s: Step, w: u64, mut out: [f32]) {
+    put8(b, mut r.hi, i)
+    if !std.simd.boolx8.all(b > at8(r.start, i)) { r.lower8(i, std.simd.f32x8.to_array(hi), std.simd.f32x8.to_array(b), s, w, mut out); return }
+    let d = hi - b
+    let n = r.n
+    put8(at8(r.right, i) + all8(s.rgb[0]) * d, mut r.right, i)
+    put8(at8(r.right, n + i) + all8(s.rgb[1]) * d, mut r.right, n + i)
+    put8(at8(r.right, n * 2 + i) + all8(s.rgb[2]) * d, mut r.right, n * 2 + i)
+    put8(at8(r.right, n * 3 + i) + all8(s.a) * d, mut r.right, n * 3 + i)
+}
+@overflow(wrap)
+fn Rows.raise8(mut r: Rows, i: u64, lo: [f32; 8], a: [f32; 8], s: Step, w: u64, mut out: [f32]) {
+    let v = std.simd.f32x4.from_array([s.rgb[0], s.rgb[1], s.rgb[2], s.a])
+    for j in 0..8u64 { let y = (i + j) / SUB * w * 4; if y < out.len() { r.raise(i + j, lo[j], a[j], v, mut out[y..y + w * 4]) } }
+}
+@overflow(wrap)
+fn Rows.lower8(mut r: Rows, i: u64, hi: [f32; 8], b: [f32; 8], s: Step, w: u64, mut out: [f32]) {
+    let v = std.simd.f32x4.from_array([s.rgb[0], s.rgb[1], s.rgb[2], s.a])
+    for j in 0..8u64 { let y = (i + j) / SUB * w * 4; if y < out.len() { r.lower(i + j, hi[j], b[j], v, mut out[y..y + w * 4]) } }
+}
+
+/// Is everything still alive inside the disc?
+@overflow(wrap)
+fn Rows.within(mut r: Rows, x: f32, y: f32, rad: f32, b0: u64, b1: u64) -> bool {
+    let cx = all8(x)
+    let cy = all8(y)
+    let most = all8(if rad > 0.0 { rad * rad } else { -1.0f32 })
+    let far = all8(INF)
+    let near = all8(-INF)
+    let lo0 = far
+    let lo1 = near
+    let hi0 = far
+    let hi1 = near
+    let out = all8(0.0)
+    let one = all8(1.0)
+    let i = b0
+    while i < b1 {
+        let lo = at8(r.lo, i)
+        let hi = at8(r.hi, i)
+        let dy = at8(r.y, i) - cy
+        let dx = std.simd.f32x8.max(cx - lo, hi - cx)
+        // A dead row has lo = hi and does not count.
+        let dead = hi <= lo
+        out = std.simd.f32x8.select((dx * dx + dy * dy <= most) | dead, out, one)
+        lo0 = std.simd.f32x8.min(lo0, std.simd.f32x8.select(dead, far, lo))
+        lo1 = std.simd.f32x8.max(lo1, std.simd.f32x8.select(dead, near, lo))
+        hi0 = std.simd.f32x8.min(hi0, std.simd.f32x8.select(dead, far, hi))
+        hi1 = std.simd.f32x8.max(hi1, std.simd.f32x8.select(dead, near, hi))
+        i += 8
+    }
+    let all = !std.simd.boolx8.any(out == one)
+    let span = [std.simd.f32x8.reduce_min(lo0), std.simd.f32x8.reduce_max(lo1), std.simd.f32x8.reduce_min(hi0), std.simd.f32x8.reduce_max(hi1)]
+    for k in r.slow {
+        if r.more[k].is_empty() { continue }
+        let m = r.more[k].view_of()
+        let dy = r.y[k] - y
+        let dx = std.f32.max(x - m[0], m[m.len() - 1] - x)
+        if !(rad > 0.0) || !(dx * dx + dy * dy <= rad * rad) { all = false }
+        // The piece that holds `x` counts for the inner bounds, and the whole row for the outer ones.
+        let a = INF
+        let b = -INF
+        let i: u64 = 0
+        while i + 1 < m.len() { if m[i] < x && m[i + 1] > x { a = m[i]; b = m[i + 1] }; i += 2 }
+        span = [std.f32.min(span[0], m[0]), std.f32.max(span[1], a), std.f32.min(span[2], b), std.f32.max(span[3], m[m.len() - 1])]
+    }
+    r.span = span
+    all
+}
+
+@overflow(wrap)
+fn Rows.disc(mut r: Rows, q: Ring, s: Step, b0: u64, b1: u64, w: u64, mut out: [f32]) {
+    let cx = all8(q.x)
+    let cy = all8(q.y)
+    let rad = all8(q.r)
+    let zero = all8(0.0)
+    let i = b0
+    while i < b1 {
+        let lo = at8(r.lo, i)
+        let hi = at8(r.hi, i)
+        let dy = at8(r.y, i) - cy
+        let h = std.simd.f32x8.sqrt(std.simd.f32x8.max((rad - dy) * (rad + dy), zero))
+        let a = std.simd.f32x8.min(std.simd.f32x8.max(lo, cx - h), hi)
+        let b = std.simd.f32x8.max(std.simd.f32x8.min(hi, cx + h), a)
+        if !std.simd.boolx8.all((a == lo) & (b == hi)) { r.trim(i, lo, hi, a, b, s, w, mut out) }
+        i += 8
+    }
+}
+
+/// Does the vertical line through the center of `c` run inside its disc in every live row, and inside those rows?
+fn Rows.cored(r: Rows, c: Core, b0: u64, b1: u64) -> bool { r.y[b0] > c.y - c.r && r.y[b1 - 1] < c.y + c.r && r.span[1] < c.x && r.span[2] > c.x }
+
+/// Which sides of a group of stars can come into the live area: those of the first one, with room for the others.
+@overflow(wrap)
+fn Rows.sides(r: Rows, e: [f32], from: u64, drift: [f32], b0: u64, b1: u64, mut pick: Vec<u64>) {
+    pick.clear()
+    for j in 0..drift.len() {
+        let d = drift[j]
+        let ax = e[from + j * 4]
+        let ay = e[from + j * 4 + 1]
+        let bx = e[from + j * 4 + 2]
+        let by = e[from + j * 4 + 3]
+        let lo = r.span[0] - d
+        let hi = r.span[3] + d
+        if (ax <= lo && bx <= lo) || (ax >= hi && bx >= hi) { continue }
+        let y0 = r.y[b0] - d
+        let y1 = r.y[b1 - 1] + d
+        let lo_y = std.f32.min(ay, by)
+        let hi_y = std.f32.max(ay, by)
+        if hi_y <= y0 || lo_y >= y1 { continue }
+        if hi_y > lo_y {
+            let slope = (bx - ax) / (by - ay)
+            let xa = ax + (std.f32.max(lo_y, y0) - ay) * slope
+            let xb = ax + (std.f32.min(hi_y, y1) - ay) * slope
+            if (xa <= lo && xb <= lo) || (xa >= hi && xb >= hi) { continue }
+        }
+        pick.push(j * 4)
+    }
+}
+
+/// Bit `k` of the answer is set when that side of clip `k` of a group comes into the live area; `t` is its slice of the table.
+@overflow(wrap)
+fn Rows.reaches(r: Rows, t: [f32], ox: f32, b0: u64, b1: u64) -> u32 {
+    let y0 = all8(r.y[b0])
+    let y1 = all8(r.y[b1 - 1])
+    let lo = all8(r.span[0] + ox)
+    let hi = all8(r.span[3] + ox)
+    let out: u32 = 0
+    let k: u64 = 0
+    while k < GROUP {
+        let ax = at8(t, k)
+        let ay = at8(t, GROUP + k)
+        let bx = at8(t, GROUP * 2 + k)
+        let by = at8(t, GROUP * 3 + k)
+        let top = std.simd.f32x8.min(ay, by)
+        let end = std.simd.f32x8.max(ay, by)
+        let slope = (bx - ax) / (by - ay)
+        let xa = ax + (std.simd.f32x8.max(top, y0) - ay) * slope
+        let xb = ax + (std.simd.f32x8.min(end, y1) - ay) * slope
+        let on = (end > y0) & (top <= y1) & (top < end) & ((xa > lo) | (xb > lo)) & ((xa < hi) | (xb < hi))
+        out |= std.simd.boolx8.bitmask(on) << k.to_u32()
+        k += 8
+    }
+    out
+}
+
+/// Cuts along the sides `pick` of a star when every live row holds a point known to be inside, the one at `x`: then only edges
+/// that come into the live area matter.
+@overflow(wrap)
+fn Rows.star_core(mut r: Rows, q: Ring, x: f32, pick: [u64], e: [f32], s: Step, b0: u64, b1: u64, w: u64, mut out: [f32]) {
+    let y0 = r.y[b0]
+    let y1 = r.y[b1 - 1]
+    let lo0 = r.span[0]
+    let hi1 = r.span[3]
+    // The side towards `x` is the inside of an edge on its own. An entry beyond `x` or a way out before it means more than one
+    // piece, and then the windings have to be counted.
+    for turn in 0..2u64 {
+        for j in pick {
+            let k = q.from + j
+            let ax = e[k]
+            let ay = e[k + 1]
+            let bx = e[k + 2]
+            let by = e[k + 3]
+            if ay == by || (ax <= lo0 && bx <= lo0) || (ax >= hi1 && bx >= hi1) { continue }
+            let up = by < ay
+            let top = if up { by } else { ay }
+            let end = if up { ay } else { by }
+            if end <= y0 || top > y1 { continue }
+            let slope = (bx - ax) / (by - ay)
+            if turn == 1 { r.side(up, ax, ay, slope, top, end, s, b0, b1, w, mut out); continue }
+            let xa = ax + (std.f32.max(top, y0) - ay) * slope
+            let xb = ax + (std.f32.min(end, y1) - ay) * slope
+            if (xa <= lo0 && xb <= lo0) || (xa >= hi1 && xb >= hi1) { continue }
+            if if up { xa > x || xb > x } else { xa < x || xb < x } { r.star(q, e, s, b0, b1, w, mut out); return }
+        }
+    }
+}
+/// Cuts along x = `ax` + (y - `ay`) * `slope`, for `top_y` <= y < `end_y`.
+@overflow(wrap)
+fn Rows.side(mut r: Rows, up: bool, ax: f32, ay: f32, slope: f32, top_y: f32, end_y: f32, s: Step, b0: u64, b1: u64, w: u64, mut out: [f32]) {
+    let y0 = r.y[b0]
+    let i = b0 + (std.f32.max(0.0, (top_y - y0) * SUB.to_f32() - 1.0f32).to_u64() / 8) * 8
+    let z = std.num.min(b1, b0 + (std.f32.min(std.f32.max(0.0, (end_y - y0) * SUB.to_f32() + 1.0f32), (b1 - b0).to_f32()).to_u64() / 8 + 1) * 8)
+    let vx = all8(ax)
+    let vy = all8(ay)
+    let vs = all8(slope)
+    let top = all8(top_y)
+    let end = all8(end_y)
+    while i < z {
+        let y = at8(r.y, i)
+        let lo = at8(r.lo, i)
+        let hi = at8(r.hi, i)
+        let x = vx + (y - vy) * vs
+        let mid = (y >= top) & (y < end) & (x > lo) & (x < hi)
+        if std.simd.boolx8.any(mid) {
+            if up { r.trim_left(i, lo, std.simd.f32x8.select(mid, x, lo), s, w, mut out) } else { r.trim_right(i, hi, std.simd.f32x8.select(mid, x, hi), s, w, mut out) }
+        }
+        i += 8
+    }
+}
+
+/// Cuts along the edges of a star. A row needs its winding at `lo` and the borders between `lo` and `hi`; those with the inside
+/// on their right (edges going up) can only be a new `lo`, the others a new `hi`. Rows cut in two leave the fast form.
+@overflow(wrap)
+fn Rows.star(mut r: Rows, q: Ring, e: [f32], s: Step, b0: u64, b1: u64, w: u64, mut out: [f32]) {
+    let i = b0
+    while i < b1 { put8(all8(0.0), mut r.wind, i); put8(all8(0.0), mut r.ins, i); put8(all8(0.0), mut r.outs, i); put8(all8(-INF), mut r.from, i); put8(all8(INF), mut r.to, i); i += 8 }
+    let y0 = r.y[b0]
+    let y1 = r.y[b1 - 1]
+    let one = all8(1.0)
+    let zero = all8(0.0)
+    let k = q.from
+    while k + 3 < q.to {
+        let ay = e[k + 1]
+        let by = e[k + 3]
+        let ax = e[k]
+        let up = by < ay
+        let lo_y = if up { by } else { ay }
+        let hi_y = if up { ay } else { by }
+        let slope = (e[k + 2] - ax) / (by - ay)
+        k += 4
+        // A row belongs to the edge when lo_y <= y < hi_y.
+        if hi_y <= y0 || lo_y > y1 || lo_y == hi_y { continue }
+        i = b0 + (std.f32.max(0.0, (lo_y - y0) * SUB.to_f32() - 1.0f32).to_u64() / 8) * 8
+        let vx = all8(ax)
+        let vy = all8(ay)
+        let vs = all8(slope)
+        let ylo = all8(lo_y)
+        let yhi = all8(hi_y)
+        while i < b1 {
+            let y = at8(r.y, i)
+            if r.y[i] >= hi_y { break }
+            let on = (y >= ylo) & (y < yhi)
+            let x = vx + (y - vy) * vs
+            let lo = at8(r.lo, i)
+            let before = on & (x <= lo)
+            let mid = on & (x > lo) & (x < at8(r.hi, i))
+            let wd = at8(r.wind, i)
+            if up {
+                put8(std.simd.f32x8.select(before, wd + one, wd), mut r.wind, i)
+                put8(at8(r.ins, i) + std.simd.f32x8.select(mid, one, zero), mut r.ins, i)
+                put8(std.simd.f32x8.max(at8(r.from, i), std.simd.f32x8.select(mid, x, all8(-INF))), mut r.from, i)
+            } else {
+                put8(std.simd.f32x8.select(before, wd - one, wd), mut r.wind, i)
+                put8(at8(r.outs, i) + std.simd.f32x8.select(mid, one, zero), mut r.outs, i)
+                put8(std.simd.f32x8.min(at8(r.to, i), std.simd.f32x8.select(mid, x, all8(INF))), mut r.to, i)
+            }
+            i += 8
+        }
+    }
+    i = b0
+    while i < b1 {
+        let lo = at8(r.lo, i)
+        let hi = at8(r.hi, i)
+        let wd = at8(r.wind, i)
+        let n = at8(r.ins, i)
+        let m = at8(r.outs, i)
+        let from = at8(r.from, i)
+        let to = at8(r.to, i)
+        let dead = hi <= lo
+        if std.simd.boolx8.all(dead | ((wd == one) & (n == zero) & (m == zero))) { i += 8; continue }
+        // One interval is left: inside at lo and at most one way out, or one way in and then at most one out.
+        let whole = (n + wd == one) & (m <= one) & (from <= to)
+        let gone = (n + wd == zero) & (m == zero)
+        if !std.simd.boolx8.all(dead | whole | gone) { r.split(q, e, s, i, w, mut out); i += 8; continue }
+        let a = std.simd.f32x8.select(dead, lo, std.simd.f32x8.select(gone, hi, std.simd.f32x8.max(lo, from)))
+        let b = std.simd.f32x8.select(dead | gone, hi, std.simd.f32x8.min(hi, to))
+        r.trim(i, lo, hi, a, b, s, w, mut out)
+        i += 8
+    }
+}
+
+/// Block `i` has a row that a clip cuts in several pieces: its rows go to the slow form and are cut there.
+fn Rows.split(mut r: Rows, q: Ring, e: [f32], s: Step, i: u64, w: u64, mut out: [f32]) {
+    let xs: Vec<(f32, i32)> = []
+    let keep: Vec<f32> = []
+    let tmp: Vec<f32> = []
+    let v = std.simd.f32x4.from_array([s.rgb[0], s.rgb[1], s.rgb[2], s.a])
+    for k in i..i + 8 {
+        if r.lo[k] >= r.hi[k] { continue }
+        crossings(e[q.from..q.to], r.y[k], mut xs)
+        inner(mut xs, q.even_odd, w.to_f32(), mut keep)
+        r.shave(k, keep, v, w, mut tmp, mut out)
+    }
+}
+
+/// Where the edges cross the row at `y`, and which way.
+@overflow(wrap)
+fn crossings(e: [f32], y: f32, mut xs: Vec<(f32, i32)>) {
+    xs.clear()
+    let i: u64 = 0
+    while i + 3 < e.len() {
+        let y0 = e[i + 1]
+        let y1 = e[i + 3]
+        if (y0 <= y) != (y1 <= y) { xs.push((e[i] + (y - y0) * ((e[i + 2] - e[i]) / (y1 - y0)), if y1 > y0 { 1i32 } else { -1i32 })) }
+        i += 4
+    }
+}
+
+/// Inside intervals from the crossings of a row, within [0, w].
+fn inner(mut xs: Vec<(f32, i32)>, even_odd: bool, w: f32, mut out: Vec<f32>) {
+    out.clear()
+    if xs.len() > 1 { xs.sort_by { (a: (f32, i32), b: (f32, i32)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } } }
+    let wind: i32 = 0
+    let from = 0.0f32
+    for (x, d) in xs {
+        let was = if even_odd { wind % 2 != 0 } else { wind != 0 }
+        wind += d
+        let now = if even_odd { wind % 2 != 0 } else { wind != 0 }
+        if !was && now { from = x }
+        if was && !now {
+            let a = std.f32.clamp(from, 0.0, w)
+            let b = std.f32.clamp(x, 0.0, w)
+            // Touching intervals are one.
+            if b > a { if out.len() > 0 && out[out.len() - 1] >= a { out[out.len() - 1] = b } else { out.push(a); out.push(b) } }
+        }
+    }
+}
+
+/// Intersects row `k` with `keep`, laying what falls out in `v`.
+fn Rows.shave(mut r: Rows, k: u64, keep: [f32], v: simd<f32, 4>, w: u64, mut tmp: Vec<f32>, mut out: [f32]) {
+    let at = k / SUB * w * 4
+    if at < out.len() { r.shave_row(k, keep, v, mut tmp, mut out[at..at + w * 4]) }
+}
+fn Rows.shave_row(mut r: Rows, k: u64, keep: [f32], v: simd<f32, 4>, mut tmp: Vec<f32>, mut row: [f32]) {
+    let fast = r.lo[k] < r.hi[k]
+    let live = std.mem.take(mut r.more[k])
+    if fast { live.push(r.lo[k]); live.push(r.hi[k]) }
+    tmp.clear()
+    let i: u64 = 0
+    let first: u64 = 0
+    while i + 1 < live.len() {
+        let a = live[i]
+        let b = live[i + 1]
+        let at_ = a
+        while first + 1 < keep.len() && keep[first + 1] <= a { first += 2 }
+        let j = first
+        while j + 1 < keep.len() && keep[j] < b {
+            let p = std.f32.max(a, keep[j])
+            let q = std.f32.min(b, keep[j + 1])
+            if q > p {
+                if !fast { lay(mut row, at_, p, v) } else if i == 0 && tmp.is_empty() { r.raise(k, a, p, v, mut row) } else { lay(mut row, at_, p, v) }
+                tmp.push(p)
+                tmp.push(q)
+                at_ = q
+            }
+            j += 2
+        }
+        if fast && !tmp.is_empty() { r.lower(k, b, at_, v, mut row) } else { lay(mut row, at_, b, v) }
+        i += 2
+    }
+    if tmp.len() == 2 {
+        // Back to the fast form, or still in it.
+        if !fast { r.stop[k] = (tmp[0].to_u64() + 1).to_f32(); r.start[k] = std.f32.max(std.f32.ceil(tmp[1]) - 1.0f32, 0.0) }
+        r.lo[k] = tmp[0]
+        r.hi[k] = tmp[1]
+        live.clear()
+        r.more[k] = move live
+        return
+    }
+    if fast { r.settle(k, mut row) }
+    r.lo[k] = 0.0
+    r.hi[k] = 0.0
+    std.mem.swap(mut live, mut tmp)
+    if fast && live.len() > 0 { r.slow.push(k) }
+    r.more[k] = move live
+}
+
+/// Cuts every row by a shape nothing is known about: all its crossings, row by row.
+@overflow(wrap)
+fn Rows.any(mut r: Rows, q: Ring, e: [f32], s: Step, w: u64, mut lists: Vec<Vec<(f32, i32)>>, mut out: [f32]) {
+    while lists.len() < r.n { lists.push([]) }
+    let v = std.simd.f32x4.from_array([s.rgb[0], s.rgb[1], s.rgb[2], s.a])
+    let top = r.y[0]
+    let k = q.from
+    let last = r.n.to_f32()
+    while k + 3 < q.to {
+        let ay = e[k + 1]
+        let by = e[k + 3]
+        let ax = e[k]
+        let slope = (e[k + 2] - ax) / (by - ay)
+        k += 4
+        let lo = (std.f32.min(ay, by) - top) * SUB.to_f32()
+        let hi = (std.f32.max(ay, by) - top) * SUB.to_f32()
+        if !(hi >= 0.0) || !(lo < last) || ay == by { continue }
+        let i = std.f32.max(lo - 1.0f32, 0.0).to_u64()
+        let j = std.num.min(r.n, std.f32.min(hi + 2.0f32, last).to_u64())
+        while i < j {
+            let y = r.y[i]
+            if (ay <= y) != (by <= y) { lists[i].push((ax + (y - ay) * slope, if by > ay { 1i32 } else { -1i32 })) }
+            i += 1
+        }
+    }
+    let keep: Vec<f32> = []
+    let tmp: Vec<f32> = []
+    for i in 0..r.n {
+        if r.lo[i] < r.hi[i] || !r.more[i].is_empty() { inner(mut lists[i], q.even_odd, w.to_f32(), mut keep); r.shave(i, keep, v, w, mut tmp, mut out) }
+        lists[i].clear()
+    }
+}
+
+/// Rows already in pieces, against a disc or a star.
+fn Rows.pieces(mut r: Rows, q: Ring, e: [f32], s: Step, w: u64, mut out: [f32]) {
+    let xs: Vec<(f32, i32)> = []
+    let keep: Vec<f32> = []
+    let tmp: Vec<f32> = []
+    let v = std.simd.f32x4.from_array([s.rgb[0], s.rgb[1], s.rgb[2], s.a])
+    let all = std.mem.take(mut r.slow)
+    for k in all {
+        if r.more[k].is_empty() { continue }
+        if q.kind is .Disc {
+            let dy = r.y[k] - q.y
+            let h = std.f32.max((q.r - dy) * (q.r + dy), 0.0).sqrt()
+            keep.clear()
+            let a = std.f32.clamp(q.x - h, 0.0, w.to_f32())
+            let b = std.f32.clamp(q.x + h, 0.0, w.to_f32())
+            if b > a { keep.push(a); keep.push(b) }
+        } else {
+            crossings(e[q.from..q.to], r.y[k], mut xs)
+            inner(mut xs, q.even_odd, w.to_f32(), mut keep)
+        }
+        r.shave(k, keep, v, w, mut tmp, mut out)
+        if !r.more[k].is_empty() { r.slow.push(k) }
+    }
+}
+
+/// `n` zeros.
+fn fill_floats(mut v: Vec<f32>, n: u64) {
+    if v.len() != n { v = Vec.filled(n, 0.0f32) } else { std.slice.fill(mut v.view_of_mut(), 0.0f32) }
+}
+
+/// The whole chain over the pixels of `box`, premultiplied RGBA, in `out`.
+@overflow(wrap)
+fn chain_rows(q: Chain, box: geo.IRect, mut out: Vec<f32>) { rows_of(q, q.parts.len(), false, box, mut out) }
+
+/// Coverage of what the clips of the first `parts` parts leave.
+fn chain_mask(q: Chain, parts: u64, box: geo.IRect, mut out: rast.Mask) {
+    let px: Vec<f32> = []
+    rows_of(q, std.num.min(parts, q.parts.len()), true, box, mut px)
+    out.box = box
+    out.data.clear()
+    let i: u64 = 3
+    while i < px.len() { out.data.push(std.f32.clamp(px[i] * 255.0f32 + 0.5f32, 0.0, 255.0).to_u8()); i += 4 }
+}
+
+/// With `bare`, only what is left at the end is painted.
+@overflow(wrap)
+fn rows_of(q: Chain, parts: u64, bare: bool, box: geo.IRect, mut out: Vec<f32>) {
+    let w = box.w().to_u64()
+    let h = box.h().to_u64()
+    fill_floats(mut out, w * h * 4)
+    let r = Rows.new(h, w.to_f32(), box.y0.to_f32())
+    for _ in 0..r.n { r.more.push([]) }
+    let lists: Vec<Vec<(f32, i32)>> = []
+    let ox = box.x0.to_f32()
+    let e: Vec<f32> = []
+    let pick: Vec<u64> = []
+    let whole: Vec<u64> = []
+    let few: Vec<u64> = []
+    let masks: Vec<u32> = []
+    let b0: u64 = 0
+    let b1 = r.n
+    let share = 1.0f32 / SUB.to_f32()
+    let moved: u64 = MISSING_PART
+    for p in 0..parts {
+        let part: view Part = q.parts[p]
+        for g in 0..part.cores.len() {
+            // Rows in pieces can come back to the fast form in blocks that look dead.
+            while b0 < b1 && r.slow.is_empty() && r.idle(b0) { b0 += 8 }
+            while b1 > b0 && r.slow.is_empty() && r.idle(b1 - 8) { b1 -= 8 }
+            if b0 >= b1 && r.slow.is_empty() { r.finish(q.last, share, w, mut out); return }
+            if !r.slow.is_empty() && std.perf.now_ns() > q.deadline { r.finish(q.last, share, w, mut out); return }
+            let c = part.cores[g]
+            if r.within(c.x - ox, c.y, c.r, b0, b1) { continue }
+            if ox != 0.0 && moved != p {
+                e.clear()
+                for i in 0..part.edges.len() { e.push(if i % 2 == 0 { part.edges[i] - ox } else { part.edges[i] }) }
+                moved = p
+            }
+            let l = if ox != 0.0 { e.view_of() } else { part.edges.view_of() }
+            c.x = c.x - ox
+            if c.sides > 0 && b0 < b1 && r.cored(c, b0, b1) {
+                let from = g * GROUP
+                r.sides(l, part.rings[from].from, part.drift.view_of()[c.at..c.at + c.sides], b0, b1, mut pick)
+                // Which clips have a side in the live area: the rest leave it whole.
+                masks.clear()
+                let some: u32 = 0
+                for j in pick { let m = r.reaches(part.tables.view_of()[c.table + j * GROUP..c.table + (j + 4) * GROUP], ox, b0, b1); masks.push(m); some |= m }
+                while some != 0 {
+                    let k = some.trailing_zeros().to_u64()
+                    some = some & (some - 1)
+                    // The last group of a part may be short, and its table has copies of the last clip.
+                    if from + k >= part.rings.len() { break }
+                    few.clear()
+                    for j in 0..pick.len() { if ((masks[j] >> k.to_u32()) & 1) != 0 { few.push(pick[j]) } }
+                    let s = shared(part.steps[from + k], share, bare)
+                    let t = part.rings[from + k]
+                    t.x = t.x - ox
+                    if !r.slow.is_empty() { r.pieces(t, l, s, w, mut out) }
+                    r.star_core(t, c.x, few, l, s, b0, b1, w, mut out)
+                }
+                continue
+            }
+            for k in g * GROUP..std.num.min(part.rings.len(), (g + 1) * GROUP) {
+                let s = shared(part.steps[k], share, bare)
+                let t = part.rings[k]
+                t.x = t.x - ox
+                let cut = part.cuts[k]
+                if !cut.is_empty() { r.box(cut, box, s, w, mut out) }
+                if !(t.kind is .Disc) && r.within(t.x, t.y, t.r, b0, b1) { continue }
+                if t.kind is .Any { r.any(t, l, s, w, mut lists, mut out); r.recount(); continue }
+                if !r.slow.is_empty() { r.pieces(t, l, s, w, mut out) }
+                if b0 >= b1 { continue }
+                if t.kind is .Disc { r.disc(t, s, b0, b1, w, mut out) }
+                else if r.cored(Core { x: t.x, y: t.y, r: t.r }, b0, b1) {
+                    while whole.len() * 4 < t.to - t.from { whole.push(whole.len() * 4) }
+                    r.star_core(t, t.x, whole.view_of()[0..(t.to - t.from) / 4], l, s, b0, b1, w, mut out)
+                } else { r.star(t, l, s, b0, b1, w, mut out) }
+            }
+        }
+    }
+    r.finish(q.last, share, w, mut out)
+}
+
+/// The color of a step with the weight of one sample row.
+@inline fn shared(s: Step, k: f32, bare: bool) -> Step { if bare { Step { clip: NONE, rgb: [0.0, 0.0, 0.0], a: 0.0 } } else { Step { clip: NONE, rgb: [s.rgb[0] * k, s.rgb[1] * k, s.rgb[2] * k], a: s.a * k } } }
+const MISSING_PART: u64 = 18446744073709551615
+
+/// No row of the block is alive in the fast form.
+@inline fn Rows.idle(r: Rows, i: u64) -> bool { std.simd.boolx8.all(at8(r.hi, i) <= at8(r.lo, i)) }
+
+/// Rows can come back from pieces in blocks that were skipped, so the list is made again.
+fn Rows.recount(mut r: Rows) {
+    r.slow.clear()
+    for k in 0..r.n { if !r.more[k].is_empty() { r.slow.push(k) } }
+}
+
+/// Cuts by a plain rectangle.
+fn Rows.box(mut r: Rows, cut: geo.IRect, box: geo.IRect, s: Step, w: u64, mut out: [f32]) {
+    let v = std.simd.f32x4.from_array([s.rgb[0], s.rgb[1], s.rgb[2], s.a])
+    let a = std.f32.clamp((cut.x0 - box.x0).to_f32(), 0.0, w.to_f32())
+    let b = std.f32.clamp((cut.x1 - box.x0).to_f32(), 0.0, w.to_f32())
+    let tmp: Vec<f32> = []
+    for k in 0..r.n {
+        if r.lo[k] >= r.hi[k] && r.more[k].is_empty() { continue }
+        let y = box.y0 + (k / SUB).to_i32()
+        if y >= cut.y0 && y < cut.y1 && b > a { r.shave(k, [a, b], v, w, mut tmp, mut out) } else { r.shave(k, [], v, w, mut tmp, mut out) }
+    }
+    r.recount()
+}
+
+/// What no clip took away has the last color.
+fn Rows.finish(mut r: Rows, last: [f32; 3], share: f32, w: u64, mut out: [f32]) {
+    let v = std.simd.f32x4.from_array([last[0] * share, last[1] * share, last[2] * share, share])
+    for k in 0..r.n {
+        let at = k / SUB * w * 4
+        if at >= out.len() { break }
+        if r.lo[k] < r.hi[k] { lay(mut out[at..at + w * 4], r.lo[k], r.hi[k], v) }
+        r.settle(k, mut out[at..at + w * 4])
+        let i: u64 = 0
+        while i + 1 < r.more[k].len() { lay(mut out[at..at + w * 4], r.more[k][i], r.more[k][i + 1], v); i += 2 }
+    }
+}

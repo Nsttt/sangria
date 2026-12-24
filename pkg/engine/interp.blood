@@ -51,6 +51,10 @@ pub struct Ctx {
     pending: Vec<Pending> = [],
     /// Shapes whose coverage is a share of what their edges say.
     faint: Map<u32, f32>,
+    /// The source made for a shading painted with `sh`, by identity, and the matrix it was for.
+    shades: Map<u64, (u32, geo.Mat)>,
+    /// How many of them are not in a run of [[Strips]].
+    loose: u64 = 0,
     dashes: Vec<Vec<f64>> = [],
     spaces: Vec<color.Space>,
     space_ids: Map<u64, u32>,
@@ -82,11 +86,14 @@ pub struct Ctx {
     /// Memory the flattened shapes take.
     edge_bytes: u64 = 0,
     most_edges: u64 = MOST_EDGES,
+    /// Visible box of the open pile of dabs, and how many piles already have their boxes.
+    pile_box: geo.IRect = geo.IRect {},
+    measured: u64 = 0,
 }
 fn Ctx.new() -> Ctx {
     Ctx {
         book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
-        faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
+        faint: Map.new(), shades: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
 
@@ -134,14 +141,16 @@ fn Ctx.paint_shape(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move q: P
 fn Ctx.clip_path(mut c: Ctx, mut s: State, move p: geo.Path, m: geo.Mat, even_odd: bool) {
     let q = Pending { at: 0, path: move p, m: m, view: roomy(s.clip_box) }
     if q.path.ops.len() <= 12 && q.path.pts.len() <= 24 { let e = flat(q.path, q); c.add_clip(mut s, move e, even_odd); return }
+    let was = s.clip_box
     s.clip_box = s.clip_box.meet(reach(q.path, m, .None))
     if s.clip_box.is_empty() { return }
     let shape = c.later(move q)
-    c.clip_node(mut s, shape, even_odd)
+    c.clip_node(mut s, shape, even_odd, was)
 }
-fn Ctx.clip_node(mut c: Ctx, mut s: State, shape: u32, even_odd: bool) {
+/// `was` is the visible box before this clip.
+fn Ctx.clip_node(mut c: Ctx, mut s: State, shape: u32, even_odd: bool, was: geo.IRect) {
     let depth = if s.clip == NONE { 0u32 } else { c.book.clips[s.clip.to_u64()].depth + 1 }
-    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true })
+    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true, cut: s.clip != NONE && c.book.clips[s.clip.to_u64()].box != was })
     s.clip = (c.book.clips.len() - 1).to_u32()
 }
 
@@ -155,6 +164,7 @@ fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
         let i: u64 = 0
         while i + 3 < l { if e.lines[i] != e.lines[i + 2] && e.lines[i + 1] != e.lines[i + 3] { plain = false }; i += 4 }
     }
+    let was = s.clip_box
     s.clip_box = s.clip_box.meet(e.box)
     if plain || s.clip_box.is_empty() { return }
     match relate(e, even_odd, s.clip_box) {
@@ -163,7 +173,7 @@ fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
         .Crosses => {},
     }
     let shape = c.shape(move e)
-    c.clip_node(mut s, shape, even_odd)
+    c.clip_node(mut s, shape, even_odd, was)
 }
 
 const TOL: f64 = 0.05
@@ -303,10 +313,14 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
 
 /// Stores the items built so far as a scene and puts `saved` back.
 fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
-    c.settle()
     let mine = std.mem.replace(mut c.items, move saved)
-    if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
-    if mine.len() >= CHAIN_MIN { c.bake_chains(mut mine, c.size[0], c.size[1]) }
+    if mine.len() >= CHAIN_MIN || c.book.chains.len() > 0 { c.find_chains(mut mine) }
+    c.settle()
+    c.measure_dabs()
+    if c.faint.len() > 0 {
+        for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } }
+        c.loose += c.find_strips(mut mine, c.size[0], c.size[1])
+    }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1
     c.book.plan_clips(k)
@@ -842,20 +856,27 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
         let at: u64 = 0
         while c.step(mut d, res, src, mut f, mut at, depth) {}
     } else {
-        let all = tapes(src, 131_072)
-        let i: u64 = 0
-        let on = true
-        while i < all.len() && on {
-            // The tape is kept: runs of dots are drawn from it.
-            let t = std.mem.replace(mut all[i], Tape.at(0))
-            let id = c.book.tapes.len()
-            c.book.tapes.push(Tape.at(0))
-            on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth)
-            if !t.runs.is_empty() { c.book.tapes[id] = move t }
-            i += 1
-        }
+        c.play_all(mut d, res, src, mut f, tapes(src, 131_072), depth)
     }
     c.hidden = hidden0
+}
+fn Ctx.play_all(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, move all: Vec<Tape>, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
+    let i: u64 = 0
+    let on = true
+    while i < all.len() && on {
+        // The tape is kept: runs of dots are drawn from it.
+        let t = std.mem.replace(mut all[i], Tape.at(0))
+        let id = c.book.tapes.len()
+        c.book.tapes.push(Tape.at(0))
+        if t.text.is_empty() { on = c.play(mut d, res, src, mut f, t, id.to_u32(), depth) } else {
+            // A name read from another text means nothing in this one.
+            f.name = (0, 0)
+            on = c.play(mut d, res, t.text, mut f, t, id.to_u32(), depth)
+            f.name = (0, 0)
+        }
+        if !t.runs.is_empty() || !t.marches.is_empty() || !t.peels.is_empty() { t.text = []; c.book.tapes[id] = move t }
+        i += 1
+    }
 }
 
 /// Runs a tape; false when the page has to stop.
@@ -863,10 +884,26 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
     let k: u64 = 0
     let slow: u64 = 0
     let run: u64 = 0
+    let march: u64 = 0
+    let peel: u64 = 0
     let size: u64 = 0
     let v = t.nums.view_of()
-    for op in t.ops {
-        if op == T_LINE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; if f.path.is_empty() { f.start = [x, y]; f.path.move_to(x, y) } else { f.path.line_to(x, y) } }
+    let oi: u64 = 0
+    while oi < t.ops.len() {
+        let op = t.ops[oi]
+        oi += 1
+        if op == T_LINE && !f.path.is_empty() {
+            // Long stretches of lines go in together.
+            let e = oi
+            while e < t.ops.len() && t.ops[e] == T_LINE { e += 1 }
+            let n = e - oi + 1
+            for _ in 0..n { f.path.ops.push(geo.LINE) }
+            for q in v[k..k + n * 2] { f.path.pts.push(q) }
+            k += n * 2
+            f.cur = [v[k - 2], v[k - 1]]
+            oi = e
+        }
+        else if op == T_LINE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; if f.path.is_empty() { f.start = [x, y]; f.path.move_to(x, y) } else { f.path.line_to(x, y) } }
         else if op == T_MOVE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; f.start = [x, y]; f.path.move_to(x, y) }
         else if op == T_CURVE {
             if f.path.is_empty() { f.start = [v[k], v[k + 1]]; f.path.move_to(v[k], v[k + 1]) }
@@ -884,30 +921,64 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
         }
         else if op == T_STROKE || op == T_FILL { c.exec(mut d, res, src, mut f, if op == T_FILL { .Fill } else { .Stroke }, 0, depth); if !c.tick() { return false } }
         else if op == T_SEGMENTS {
-            let (_, w) = t.runs[run]
-            let n = w / 4
+            let (n, w) = t.runs[run]
+            let q = Figures { tape: id, march: false, points: 2, at: k, n: n, bounds: t.bounds[run] }
             run += 1
-            if !c.dot_run(f, id, k, n, v[k..k + n * 4]) { c.segments(mut d, res, mut f, v[k..k + n * 4], depth) }
-            k += n * 4
+            if !c.dot_run(f, q) { c.segments(mut d, res, mut f, v[k..k + w], depth) }
+            k += w
             if !c.tick() { return false }
         }
         else if op == T_POLYGONS {
             let (n, w) = t.runs[run]
+            let q = Figures { tape: id, march: false, points: 0, at: k, size: size, n: n, bounds: t.bounds[run] }
             run += 1
-            if !c.polygon_run(f, t, id, k, n, size) {
-                let i = k
-                for z in size..size + n {
-                    let e = i + t.sizes[z].to_u64() * 2
-                    f.path.move_to(v[i], v[i + 1])
-                    i += 2
-                    while i < e { f.path.line_to(v[i], v[i + 1]); i += 2 }
-                    f.path.close()
-                    c.exec(mut d, res, src, mut f, .Fill, 0, depth)
+            if !c.polygon_run(f, q, t.sizes) { if !c.polygons(mut d, res, mut f, v[k..k + w], t.sizes.view_of()[size..size + n], depth) { return false } }
+            size += n
+            k += w
+            if !c.tick() { return false }
+        }
+        else if op == T_MARCH {
+            let m = t.marches[march]
+            march += 1
+            let w = m.points * 2
+            if !c.march(f, m, v[k..k + w + 2], id, k) {
+                let i: u64 = 0
+                while i < m.n {
+                    let n = std.num.min(m.n - i, 1024)
+                    let u = unroll(m, v[k..k + w + 2], i, n)
+                    let sizes: Vec<u8> = Vec.filled(n, m.points.to_u8())
+                    if m.fill { if !c.polygons(mut d, res, mut f, u, sizes, depth) { return false } }
+                    else { c.segments(mut d, res, mut f, u, depth) }
+                    if !c.tick() { return false }
+                    i += n
+                }
+            }
+            k += w + 2
+            if !c.tick() { return false }
+        }
+        else if op == T_PEELS {
+            let r = t.peel_runs[peel]
+            peel += 1
+            if !c.peel_run(mut f, t, r, id) {
+                let p = geo.Path.new()
+                for i in r.from..r.from + r.n {
+                    let q = t.peels[i]
+                    q.path(t, mut p)
+                    c.peel_once(mut d, res, mut f, p, q, depth)
                     if !c.tick() { return false }
                 }
             }
-            size += n
+            k += r.w
+            if !c.tick() { return false }
+        }
+        else if op >= T_CLIP {
+            f.num.clear()
+            let w = SIMPLE[(op - T_CLIP).to_u64()]
+            for i in k..k + w { f.num.push(v[i]) }
             k += w
+            let z: Verb = if op == T_CLIP { .Clip } else if op == T_EOCLIP { .EoClip } else if op == T_END { .EndPath } else if op == T_EOFILL { .EoFill } else if op == T_SAVE { .Save } else if op == T_RESTORE { .Restore }
+                else if op == T_RGB { .FillRgb } else if op == T_GRAY { .FillGray } else if op == T_CMYK { .FillCmyk } else if op == T_SPACE { .FillSpace } else { .FillColor }
+            if op == T_SPACE { if !c.locked { f.s.fill = c.ink_in(v[k - 1].to_u32()) } } else { c.exec(mut d, res, src, mut f, z, 0, depth) }
             if !c.tick() { return false }
         }
         else {
@@ -916,6 +987,21 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
             let at = a
             while at < b { if !c.step(mut d, res, src, mut f, mut at, depth) { if c.stopped { return false }; break } }
         }
+    }
+    true
+}
+
+/// Each polygon filled on its own.
+fn Ctx.polygons(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, v: [f64], sizes: [u8], depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let i: u64 = 0
+    for z in sizes {
+        let e = i + z.to_u64() * 2
+        f.path.move_to(v[i], v[i + 1])
+        i += 2
+        while i < e { f.path.line_to(v[i], v[i + 1]); i += 2 }
+        f.path.close()
+        c.exec(mut d, res, [], mut f, .Fill, 0, depth)
+        if !c.tick() { return false }
     }
     true
 }
@@ -1036,14 +1122,21 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() && !c.late() {
             let sh = d.get(res, "Shading")
             let o = d.get(sh, cos.name_text(src[f.name.0..f.name.1]))
-            if f.s.ctm.invert() is .Some(inv) {
-                if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
-                    let q = g.clone()
-                    q.background = .None
-                    c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: f.s.ctm }))
-                    c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: f.s.clip_box })
+            let id = ref_key(o)
+            let at = NONE
+            // The same one at the same place, as in a page and in the soft mask made of it, is read only once.
+            if id != 0 { if c.shades.get_cloned(id) is .Some((k, m)) { if m == f.s.ctm { at = k; let _ = c.book.again.insert(k) } } }
+            if at == NONE {
+                if f.s.ctm.invert() is .Some(inv) {
+                    if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
+                        g.background = .None
+                        c.book.sources.push(.Shade(ShadeUse { shading: move g, inv: inv, fwd: f.s.ctm }))
+                        at = (c.book.sources.len() - 1).to_u32()
+                        if id != 0 { c.shades.insert(id, (at, f.s.ctm)) }
+                    }
                 }
             }
+            if at != NONE { c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: at, box: f.s.clip_box }) }
         },
         .FillGray => if n >= 1 && !c.locked { f.s.fill = device_ink(c, 0, f.num[n - 1..n]) },
         .StrokeGray => if n >= 1 && !c.locked { f.s.line = device_ink(c, 0, f.num[n - 1..n]) },

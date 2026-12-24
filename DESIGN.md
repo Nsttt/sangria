@@ -29,8 +29,24 @@ Device space: pixels, y down, pixel (i, j) covers [i, i+1) x [j, j+1).
 6. pkg/image, pkg/svg and std in ../blood-src show working, idiomatic, fast Blood.
 
 ## State after the first round
-engine: interp.blood (operators), lex/tape (tokenizers), lazy (parallel flattening), scene/band/blend (display list, bands,
-compositing), knock (knockout groups: shape apart from opacity), pen (what one stroke may cost, dashes of closed paths), chain (clip chains), dots (runs of tiny strokes and polygons), relate (shape against box), image, text, res, engine.
+engine: interp.blood (operators), lex/tape (tokenizers), reel (big contents tokenized while they are unpacked), lazy and heap
+(parallel flattening), scene/band/blend (display list, bands, compositing), relate (shape against box), image, text, res, engine.
+
+Geometry kernels. Each one checks something that makes it exact and leaves the rest to the general code:
+- march + dots: figures (`x y m x y l S`, small `re f`, small polygons) that repeat at a constant whole step are compared as text
+  with the one before and kept as first figure, step and count. All the runs of one color that follow one another are one item
+  (`Dabs`), drawn into 8 x 8 bits per pixel, so overlaps count once. Only opaque plain color, round pens under a similarity,
+  segments shorter than an eighth of a sample, polygons up to 6 pixels.
+- peel, chain, ring, shave: `path W n color rectangle f` again and again. The tokenizer folds the repeats (peel), chain joins them
+  with those of the display list, ring proves that an outline is a disc within 0.01 pixels (Bernstein bounds of the squared
+  distance to its center) or a star (every edge turns the same way around the center, once), and shave cuts 8 sample rows at a
+  time, skipping groups of 32 clips whose common inner disc holds all that is left. Anything else goes by windings.
+- strips: shapes whose only edges in view are parallel lines, side by side, become one item whose color depends on the position
+  along the normal; each pixel gets the exact area of each strip. Used for lines of unseen dashes; when what is left out would
+  show (runs or clips with contrast that cross) the page is still drawn with 64 samples per pixel.
+- knock: knockout groups, with shape apart from opacity. pen: what one stroke may cost, and dashes of closed paths.
+- Shadings painted twice in the same place (page and soft mask) are read, prepared and painted once.
+Tests that break every assumption: chain_tests, march_tests, strips_tests, tape_tests.
 Scoring: ../tools/score.py (--sets everyday real conformance stability; add --case NAME), ../tools/mon.sh BINARY "babel 1" ... (time
 and mean difference with the reference), ../tools/cmp.py and show.py (pictures), ../tools/prof.sh (profile), ../tools/dump.py (PDF).
 
