@@ -8,7 +8,7 @@ const MAX_STATES: u64 = 65_536
 /// byte, gets more time, up to twice as much.
 const MAX_NS: u64 = 15_000_000_000
 /// Drawing what was interpreted stops this long after the page began.
-const MAX_DRAW_NS: u64 = 38_000_000_000
+const MAX_DRAW_NS: u64 = 35_000_000_000
 fn time_for(content: u64) -> u64 { MAX_NS + std.num.min(MAX_NS, content * 50) }
 
 @derive(Copy)
@@ -171,7 +171,7 @@ fn roomy(b: geo.IRect) -> geo.IRect { geo.IRect { x0: b.x0 - 4, y0: b.y0 - 4, x1
 const MAX_DIRECT: u64 = 6000
 
 fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Item, ink: Ink, alpha: f32, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
-    if depth > MAX_DEPTH { return }
+    if depth > MAX_DEPTH || c.late() { return }
     let p = ink.pattern
     let m = matrix_of(mut d, p, "Matrix").then(c.base)
     if int_of(mut d, p, "PatternType", 0) == 2 {
@@ -511,7 +511,7 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
 
 /// Draws form XObject `f` (Matrix, BBox and Group applied) with state `s`.
 fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, depth: u32, bare: bool) needs { std.tasks.Tasks, std.sys.Fs } {
-    if depth > MAX_DEPTH || c.stopped { return }
+    if depth > MAX_DEPTH || c.late() { return }
     let gk = d.get(f, "Group")
     let gs = d.get(gk, "S")
     let opaque = outer.fill_alpha >= 1.0 && (outer.blend is .Normal) && outer.smask == NONE
@@ -576,7 +576,7 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     p.rect(0.0, 0.0, 1.0, 1.0)
     let e = rast.flatten_in(p, s.ctm, TOL, roomy(s.clip_box))
     let box = e.box.meet(s.clip_box)
-    if box.is_empty() || c.hidden > 0 { return }
+    if box.is_empty() || c.hidden > 0 || c.late() { return }
     let m = s.ctm
     let dw = (m.a * m.a + m.b * m.b).sqrt()
     let dh = (m.c * m.c + m.d * m.d).sqrt()
@@ -647,6 +647,9 @@ fn Ctx.font_of(mut c: Ctx, mut d: cos.Doc, raw: cos.Obj) -> u32 needs { std.task
     if k != 0 { c.font_ids.insert(k, v) }
     v
 }
+
+/// Coordinates one text clip may have: twelve million edges.
+const MOST_CLIP: u64 = 50_000_000
 
 struct TextState { tm: geo.Mat, lm: geo.Mat, clip: Vec<f32>, clip_box: geo.IRect, clipping: bool }
 
@@ -734,6 +737,10 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
         c.stroke_path(mut d, res, s, move p, depth)
     }
     if mode >= 4 && mode <= 7 {
+        t.clipping = true
+        // What falls out of sight clips nothing in, and there is an end to how much text one clip can take.
+        let near = (c.fonts[fi].paths[k].bounds(m) ?? geo.Rect {}).cover().meet(roomy(s.clip_box))
+        if near.is_empty() || t.clip.len() > MOST_CLIP { return }
         let e = rast.flatten(c.fonts[fi].paths[k], m, TOL)
         t.clip_box = if t.clip.is_empty() { e.box } else { join_box(t.clip_box, e.box) }
         for v in e.lines { t.clip.push(v) }
@@ -912,6 +919,9 @@ fn Ctx.tick(mut c: Ctx) -> bool {
     !c.stopped
 }
 
+/// Looks at the clock before something that may take long; true when it is too late to begin.
+fn Ctx.late(mut c: Ctx) -> bool { if std.perf.now_ns() > c.deadline { c.stopped = true }; c.stopped }
+
 /// `m l S` once per four numbers.
 fn Ctx.segments(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, mut f: Frame, v: [f64], depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
     let i: u64 = 0
@@ -1015,7 +1025,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
             f.pending = 0
             f.path.clear()
         },
-        .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() {
+        .Shade => if c.hidden == 0 && !f.s.clip_box.is_empty() && !c.late() {
             let sh = d.get(res, "Shading")
             let o = d.get(sh, cos.name_text(src[f.name.0..f.name.1]))
             if f.s.ctm.invert() is .Some(inv) {
@@ -1041,10 +1051,13 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
         .StrokeColor => if !c.locked { f.s.line = c.set_color(mut d, res, f.s.line, f.num, cos.name_text(src[f.name.0..f.name.1])) },
         .Do => c.xobject(mut d, res, cos.name_text(src[f.name.0..f.name.1]), f.s, depth),
         .Inline => {},
-        .BeginText => { f.t.tm = geo.Mat.identity(); f.t.lm = geo.Mat.identity(); f.t.clip.clear() },
-        .EndText => if !f.t.clip.is_empty() {
-            let e = rast.Edges { lines: std.mem.take(mut f.t.clip), box: f.t.clip_box }
-            c.add_clip(mut f.s, move e, false)
+        .BeginText => { f.t.tm = geo.Mat.identity(); f.t.lm = geo.Mat.identity(); f.t.clip.clear(); f.t.clipping = false },
+        .EndText => if f.t.clipping {
+            f.t.clipping = false
+            if f.t.clip.is_empty() { f.s.clip_box = geo.IRect {} } else {
+                let e = rast.Edges { lines: std.mem.take(mut f.t.clip), box: f.t.clip_box }
+                c.add_clip(mut f.s, move e, false)
+            }
         },
         .CharSpace => if n >= 1 { f.s.char_space = f.num[n - 1] },
         .WordSpace => if n >= 1 { f.s.word_space = f.num[n - 1] },

@@ -95,6 +95,6 @@ fn weight(p: geo.Path, q: Pending) -> u64 {
     n
 }
 /// Flattened shapes of one page may take this much memory; those that do not fit stay out.
-const MOST_EDGES: u64 = 4_000_000_000
+const MOST_EDGES: u64 = 3_000_000_000
 /// And this much is worked out before looking at what it took.
 const EDGE_STEP: u64 = 700_000_000

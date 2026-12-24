@@ -228,7 +228,7 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
         at += 1
         if i < skip { if !some { at = skip }; continue }
         w.ticks += 1
-        if (w.ticks & 7) == 0 && std.perf.now_ns() > book.deadline { break }
+        if ((w.ticks & 7) == 0 || it_is_slow(book, scene, i)) && std.perf.now_ns() > book.deadline { break }
         let it = book.scenes[scene.to_u64()].items[i]
         let top = layers.len() - 1
         let box = it.box.meet(layers[top].box)
@@ -365,3 +365,6 @@ pub fn rasterize_rgba(book: Book, scene: u32, w: u32, h: u32) -> Vec<f32> {
     replay(book, scene, [], mut layer, mut wk)
     std.mem.take(mut layer.px)
 }
+
+/// Items whose every pixel may take a program to work out.
+@inline fn it_is_slow(book: Book, scene: u32, i: u64) -> bool { book.scenes[scene.to_u64()].items[i].source != NONE }
