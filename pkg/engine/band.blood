@@ -122,6 +122,7 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
         match book.sources[it.source.to_u64()] {
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
             .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows) } else { rows.clear() },
+            .Cell(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample_cell(t, u.inv, m, mut rows) } else { rows.clear() },
             .Shade(s) => s.shading.paint(s.inv, s.fwd, b, mut rows),
         }
         if rows.len() < area4(b) { return }
@@ -326,9 +327,22 @@ pub fn rasterize(book: Book, scene: u32, w: u32, h: u32) -> Vec<u8> needs { std.
 }
 
 /// A scene on a transparent background, as premultiplied floats (pattern cells and form tiles).
-pub fn rasterize_rgba(book: Book, scene: u32, w: u32, h: u32) -> Vec<f32> {
-    let layer = Layer.clear(geo.IRect { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() })
-    let wk = Worker.new()
-    replay(book, scene, [], mut layer, mut wk)
-    std.mem.take(mut layer.px)
+pub fn rasterize_rgba(book: Book, scene: u32, w: u32, h: u32) -> Vec<f32> needs { std.tasks.Tasks } {
+    if w.to_u64() * h.to_u64() <= 16_384 {
+        let layer = Layer.clear(geo.IRect { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() })
+        let wk = Worker.new()
+        replay(book, scene, [], mut layer, mut wk)
+        return std.mem.take(mut layer.px)
+    }
+    let out: Vec<f32> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0.0f32)
+    let rows = std.num.clamp(65_536 / w, 8, 64)
+    let wide = w.to_u64() * 4
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), wide * rows.to_u64()) { k, mut part =>
+        let y0 = (k * rows.to_u64()).to_i32()
+        let layer = Layer.clear(geo.IRect { x0: 0, y0: y0, x1: w.to_i32(), y1: y0 + (part.len() / wide).to_i32() })
+        let wk = Worker.new()
+        replay(book, scene, [], mut layer, mut wk)
+        let _ = part.copy_from(layer.px)
+    }
+    out
 }

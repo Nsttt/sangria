@@ -63,7 +63,7 @@ pub struct ShadeUse { pub shading: color.Shading, pub inv: geo.Mat, pub fwd: geo
 @derive(Copy)
 pub struct TileUse { pub texture: u32, pub inv: geo.Mat, pub taps: u32, pub bilinear: bool = false }
 
-pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse) }
+pub enum Source { Texture(Texture), Shade(ShadeUse), Tile(TileUse), Cell(TileUse) }
 
 pub struct SoftMask {
     pub scene: u32,

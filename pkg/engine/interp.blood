@@ -52,7 +52,12 @@ pub struct Ctx {
     space_ids: Map<u64, u32>,
     fonts: Vec<Font>,
     font_ids: Map<u64, u32>,
-    cells: Map<u64, u32>,
+    /// Pattern cells: (pattern, texels, color of an uncolored one) to a texture source, and those averaged for a certain pixel.
+    cells: Map<(u64, u64, u64), u32>,
+    softened: Map<(u32, u64), u32>,
+    cell_px: u64 = 0,
+    /// Page pixels to a pixel of the surface being drawn: less than one inside textures.
+    grain: f64 = 1.0,
     /// Decoded images: (image, reduction, stencil color) to a texture source.
     rasters: Map<(u64, u64, u64), u32>,
     /// What is known of each form XObject, by identity.
@@ -74,7 +79,7 @@ pub struct Ctx {
 }
 fn Ctx.new() -> Ctx {
     Ctx {
-        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), softened: Map.new(), rasters: Map.new(), forms: Map.new(), tiles: Map.new(),
         faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
@@ -200,7 +205,14 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
     let dw = (wx * wx + wy * wy).sqrt()
     let dh = (hx * hx + hy * hy).sqrt()
     // Cells inside cells multiply, so nested patterns only get a handful of direct tiles each.
-    let few = if c.nest == 0 { count * (st.data.len() + 64).to_f64() < 4.0e5 } else { count <= 30.0 }
+    let few = if c.nest == 0 { count * (st.data.len() + 64).to_f64() < 4.0e5 } else if count > 400.0 || dw < 128.0 || dh < 128.0 { false } else {
+        // The count is of a box around the area, which turned patterns fill badly.
+        let seen: u32 = 0
+        for j in 0..(j1 - j0 + 1.0).to_u64() { for i in 0..(i1 - i0 + 1.0).to_u64() {
+            if !cell.transform(geo.Mat.translate((i0 + i.to_f64()) * xs, (j0 + j.to_f64()) * ys).then(m)).cover().meet(it.box).is_empty() { seen += 1 }
+        } }
+        seen <= if dw >= 256.0 && dh >= 256.0 { 64 } else { 30 }
+    }
     if few && c.direct < MAX_DIRECT && dw >= 3.0 && dh >= 3.0 {
         c.direct += count.to_u64()
         // Few enough: run the cell once per tile, exactly where it goes.
@@ -219,54 +231,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         if group { c.close_group(g) }
         return
     }
-    // One cell drawn once, close to device resolution, then repeated.
-    let tiny = dw < 1.0 && dh < 1.0
-    let tw = tile_side(dw)
-    let th = tile_side(dh)
-    let key = ref_key(ink_ref(ink)) ^ (tw.to_u64() << 20) ^ (th.to_u64() << 34) ^ if tiny { 1u64 << 50 } else { 0 }
-    let k: u32 = NONE
-    let to_cell = geo.Mat { a: tw.to_f64() / xs, d: th.to_f64() / ys, e: -cell.x0 * tw.to_f64() / xs, f: -cell.y0 * th.to_f64() / ys }
-    let texels = m_inverse_to(inv, to_cell)
-    if colored && ref_key(ink_ref(ink)) != 0 { if c.cells.get_cloned(key) is .Some(v) { k = v } }
-    let px: Vec<f32> = []
-    if k == NONE {
-        let saved = std.mem.take(mut c.items)
-        let blended = c.blended
-        let box = geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() }
-        let q = State { ctm: to_cell, clip_box: box }
-        // A cell bigger than its step spills over its neighbours.
-        let nx = std.f64.clamp(std.f64.ceil((cell.x1 - cell.x0) / xs - 1.0e-9), 1.0, 4.0).to_i32()
-        let ny = std.f64.clamp(std.f64.ceil((cell.y1 - cell.y0) / ys - 1.0e-9), 1.0, 4.0).to_i32()
-        for j in 0..ny { for i in 0..nx {
-            let t = geo.Mat.translate(-(i.to_f64()) * xs, -(j.to_f64()) * ys).then(to_cell)
-            c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
-        } }
-        let size = c.size
-        c.size = [tw, th]
-        let sc = c.seal(move saved)
-        c.size = size
-        c.blended = blended
-        px = rasterize_rgba(c.book, sc, tw, th)
-        if tiny { px = mean(px) }
-    } else if c.book.sources[k.to_u64()] is .Texture(t) { px = t.px.clone() }
-    let flat = px.len() == 4
-    c.book.sources.push(.Texture(Texture {
-        w: if flat { 1 } else { tw }, h: if flat { 1 } else { th }, px: move px, inv: texels, wrap: true, taps: if flat { 1 } else { 4 },
-    }))
-    let at = (c.book.sources.len() - 1).to_u32()
-    if k == NONE && colored && ref_key(ink_ref(ink)) != 0 { c.cells.insert(key, at) }
-    c.push(Item { source: at, ..it })
-}
-fn ink_ref(i: Ink) -> cos.Obj { i.pattern }
-fn m_inverse_to(inv: geo.Mat, to: geo.Mat) -> geo.Mat { inv.then(to) }
-/// Texels for a step of `v` pixels: exact multiples up close, a fixed 64 once cells are smaller than that.
-fn tile_side(v: f64) -> u32 { std.f64.clamp(std.f64.ceil(if v < 32.0 { 64.0 } else { v * 2.0 }), 1.0, 2048.0).to_u32() }
-fn mean(px: [f32]) -> Vec<f32> {
-    let s: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let i: u64 = 0
-    while i + 3 < px.len() { for k in 0..4u64 { s[k] += px[i + k].to_f64() }; i += 4 }
-    let n = std.f64.max(1.0, (px.len() / 4).to_f64())
-    [(s[0] / n).to_f32(), (s[1] / n).to_f32(), (s[2] / n).to_f32(), (s[3] / n).to_f32()]
+    c.repeat(mut d, it, Motif { data: st.data, res: r, cell: cell, xs: xs, ys: ys, ink: ink, colored: colored, depth: depth }, inv, dw, dh)
 }
 
 fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat, cell: geo.Rect, q: State, ink: Ink, colored: bool, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
