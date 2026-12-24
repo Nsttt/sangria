@@ -149,9 +149,14 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
     }
 }
 
-/// Coverage of soft mask `id` over `box`, from the worker's cache.
-fn soft_mask(book: Book, id: u32, box: geo.IRect, mut w: Worker) -> u64 {
-    for i in 0..w.smasks.len() { if w.smasks[i].id == id { return i } }
+/// Coverage of soft mask `id` over `part` of `band` at least, from the worker's cache. Asked for more the second time, it is
+/// worked out for the whole band.
+fn soft_mask(book: Book, id: u32, band: geo.IRect, part: geo.IRect, mut w: Worker) -> u64 {
+    let box = part
+    let old = MISSING_MASK
+    for i in 0..w.smasks.len() {
+        if w.smasks[i].id == id { if holds(w.smasks[i].mask.box, part) { return i }; old = i; box = band }
+    }
     let sm = book.smasks[id.to_u64()]
     let out = if sm.step > 1 {
         let low = coarse_box(box, sm.step)
@@ -159,25 +164,40 @@ fn soft_mask(book: Book, id: u32, box: geo.IRect, mut w: Worker) -> u64 {
     } else { mask_values(book, sm, box, mut w) }
     let m = rast.Mask { box: box, data: move out }
     if sm.parent != NONE {
-        let k = soft_mask(book, sm.parent, box, mut w)
+        let k = soft_mask(book, sm.parent, band, box, mut w)
         m.intersect(w.smasks[k].mask)
     }
+    if old != MISSING_MASK { w.smasks[old] = ClipEntry { id: id, mask: move m }; return old }
     w.smasks.push(ClipEntry { id: id, mask: move m })
     w.smasks.len() - 1
 }
+
+const MISSING_MASK: u64 = std.u64.MAX
+fn holds(a: geo.IRect, b: geo.IRect) -> bool { b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1 }
 
 /// The pixels `step` times as big that interpolating over `b` takes.
 fn coarse_box(b: geo.IRect, step: i32) -> geo.IRect {
     geo.IRect { x0: std.num.max(0, b.x0 / step - 1), y0: std.num.max(0, b.y0 / step - 1), x1: b.x1 / step + 2, y1: b.y1 / step + 2 }
 }
-/// Values at `low` taken linearly to `step` times the scale.
+/// Values at `low` taken linearly to `step` times the scale, `step` being a power of two.
 @overflow(wrap)
 fn enlarge(v: [u8], low: geo.IRect, box: geo.IRect, step: i32) -> Vec<u8> {
     let out: Vec<u8> = Vec.zeroed_u8(area4(box) / 4)
     let n = low.w().to_u64()
     let line: Vec<i32> = Vec.filled(n, 0)
     let two = 2 * step
+    let shift = 2 * (31 - two.to_u32().leading_zeros().to_i32())
     let at: u64 = 0
+    // Where each pixel falls between two big ones, the same in every row.
+    let cols: Vec<(u32, i32)> = []
+    let last = (n - 1).to_u32()
+    for x in box.x0..box.x1 {
+        let tx = 2 * x + 1 - step
+        let i = if tx < 0 { -1 } else { tx / two }
+        let k = i - low.x0
+        if k < 0 { cols.push((0, 0)) } else if k.to_u32() >= last { cols.push((last, 0)) } else { cols.push((k.to_u32(), tx - i * two)) }
+    }
+    line.push(0)
     for y in box.y0..box.y1 {
         // Twice the distances between centers, in small pixels, so that they are whole.
         let ty = 2 * y + 1 - step
@@ -186,13 +206,10 @@ fn enlarge(v: [u8], low: geo.IRect, box: geo.IRect, step: i32) -> Vec<u8> {
         let a = (std.num.clamp(j, low.y0, low.y1 - 1) - low.y0).to_u64() * n
         let b = (std.num.clamp(j + 1, low.y0, low.y1 - 1) - low.y0).to_u64() * n
         for i in 0..n { line[i] = v[a + i].to_i32() * (two - wy) + v[b + i].to_i32() * wy }
-        for x in box.x0..box.x1 {
-            let tx = 2 * x + 1 - step
-            let i = if tx < 0 { -1 } else { tx / two }
-            let wx = tx - i * two
-            let p = line[(std.num.clamp(i, low.x0, low.x1 - 1) - low.x0).to_u64()]
-            let q = line[(std.num.clamp(i + 1, low.x0, low.x1 - 1) - low.x0).to_u64()]
-            out[at] = ((p * (two - wx) + q * wx + two * two / 2) / (two * two)).to_u8()
+        let half = two * two / 2
+        for c in cols {
+            let p = line[c.0.to_u64()]
+            out[at] = ((p * two + (line[c.0.to_u64() + 1] - p) * c.1 + half) >> shift).to_u8()
             at += 1
         }
     }
@@ -233,8 +250,8 @@ fn outside(sm: SoftMask) -> u8 {
 /// `m` limited to the clip on top of `stack` and to soft mask `sm`.
 fn limit(book: Book, it: Item, stack: Vec<ClipEntry>, band: geo.IRect, mut m: rast.Mask, mut w: Worker) {
     if it.clip != NONE && stack.len() > 0 { m.intersect(stack[stack.len() - 1].mask) }
-    if it.smask != NONE {
-        let k = soft_mask(book, it.smask, band, mut w)
+    if it.smask != NONE && !m.box.is_empty() {
+        let k = soft_mask(book, it.smask, band, m.box, mut w)
         m.intersect(w.smasks[k].mask)
     }
 }

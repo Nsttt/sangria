@@ -243,7 +243,7 @@ const FRACTION_STEP: f32 = 2.3283064365386963e-10
 @inline fn inside(v: i64, top: f64) -> bool { v >= 0 && (v >> FRACTION).to_f64() < top }
 
 /// Pixels composed at a time: few enough for all their samples to stay in cache.
-const FINE_W: i32 = 64
+const FINE_W: i32 = 256
 const FINE_H: i32 = 16
 
 /// The mean over each pixel of `box` of the scene behind `u`.
