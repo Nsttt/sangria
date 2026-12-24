@@ -96,6 +96,7 @@ enum Part {
 
 /// Slots for state operators that are only written out when something needs them.
 const SLOTS: u64 = 8
+const SLOT: u64 = 64
 
 struct Scan {
     plan: Plan,
@@ -111,7 +112,9 @@ struct Scan {
     /// Text that is sure to be needed, and state changes that may still be undone by a `Q`.
     out: Vec<u8> = [],
     soft: Vec<u8> = [],
-    slots: Vec<Vec<u8>>,
+    /// `SLOT` bytes each.
+    slots: [u8; 512],
+    slot_len: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
     /// How much of a color slot is the operator that picks the space.
     space_len: [u64; 2] = [0, 0],
     s: Known,
@@ -147,6 +150,10 @@ struct Scan {
     tm: geo.Mat,
     lm: geo.Mat,
     specks: Vec<f32> = [],
+    // Scratch: points and window of a small polygon (all clear between two of them), where tokens start.
+    q: [f32; 128],
+    acc: [f32; 128],
+    marks: Vec<u32>,
     persist: Vec<u8> = [],
     film: Grid,
     film_on: bool = false,
@@ -159,10 +166,8 @@ const FILM_MAX: u64 = 134_217_728
 const FILMS_MAX: u64 = 1_610_612_736
 
 fn Scan.new(plan: Plan) -> Scan {
-    let slots: Vec<Vec<u8>> = []
-    for _ in 0..SLOTS { slots.push([]) }
     Scan { plan: Plan { w: plan.w, h: plan.h, top: plan.top, lead: plan.lead, start: plan.start, saved: plan.saved.clone(), names: plan.names.clone(), fonts: plan.fonts.clone() },
-        slots: move slots, s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
+        slots: [0u8; 512], q: [0.0f32; 128], acc: [0.0f32; 128], marks: Vec.filled(WINDOW_BYTES + 64, 0u32), s: Known { set: 0, fill_ok: false, line_ok: false, fill_space: 9, line_space: 9, ..plan.start }, pts: [0.0; 128], web: Grid.none(), film: Grid.none(), tm: geo.Mat.identity(), lm: geo.Mat.identity() }
 }
 
 /// Begins at the top of the page, with nothing to suppose.
@@ -184,7 +189,7 @@ impl codec.RowFold for Scan {
 fn put_op(mut v: Vec<u8>, s: [u8]) { v.push_bytes(s); v.push(32) }
 /// Moves the waiting state operators to `soft`.
 fn Scan.settle(mut m: Scan) {
-    for k in 0..SLOTS { if m.slots[k].len() > 0 { m.soft.push_bytes(m.slots[k]); m.slots[k].clear() } }
+    for k in 0..SLOTS { let n = m.slot_len[k]; if n > 0 { m.soft.push_bytes(m.slots[k * SLOT..k * SLOT + n]); m.slot_len[k] = 0 } }
     m.space_len = [0, 0]
 }
 /// Everything said so far becomes sure text.
@@ -320,6 +325,42 @@ fn digits(t: u64, d: u64) -> u64 {
 }
 const TENS: [u64; 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
 
+/// Bytes looked at in one go for the starts of tokens.
+const WINDOW_BYTES: u64 = 16384
+// Classes by nibble: 1 and 2 white space, the others delimiters. A byte is in a class when both nibbles have its bit.
+const LOW: [u8; 16] = [3, 0, 0, 0, 0, 4, 0, 0, 4, 5, 1, 16, 9, 17, 8, 4]
+const HIGH: [u8; 16] = [1, 0, 6, 8, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Lists where tokens start in `s[from..to]`, and every delimiter. What comes before `from` is a separator or has been read.
+@overflow(wrap)
+fn find_tokens(s: [u8], from: u64, to: u64, mut out: Vec<u32>) -> u64 {
+    let low = std.simd.u8x16.from_array(LOW)
+    let high = std.simd.u8x16.from_array(HIGH)
+    let nib = std.simd.u8x16.splat(15)
+    let hard = std.simd.u8x16.splat(28)
+    let zero = std.simd.u8x16.splat(0)
+    // Nothing is known of the byte before, so the first one may be in the middle of a token: the caller skips it if so.
+    let prev = std.simd.u8x16.splat(1)
+    let n: u64 = 0
+    let i = from
+    let room = out.len()
+    let dst = out.items.slice_mut(0, room)
+    while i < to {
+        let v = if i + 16 <= s.len() { std.simd.u8x16.load(s, i) } else { std.simd.u8x16.load_tail(s, i, 32) }
+        let k = std.simd.u8x16.swizzle(low, v & nib) & std.simd.u8x16.swizzle(high, (v >> std.simd.u8x16.splat(4)) & nib)
+        let start = std.simd.u8x16.select(k == zero, std.simd.u8x16.alignr(prev, k, 15), k & hard)
+        prev = k
+        let bits = (start != zero).bitmask().to_u64()
+        if n + 16 > room { break }
+        let c = bits.popcount()
+        for q in 0..4u64 { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 }
+        if c > 4 { for q in 4..c { dst[n + q] = (i + bits.trailing_zeros()).to_u32(); bits &= bits - 1 } }
+        n += c
+        i += 16
+    }
+    n
+}
+
 /// Runs whole operators until one ends at or after `stop`; answers where the last whole one ends.
 @overflow(wrap)
 fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
@@ -331,7 +372,30 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
     let have: u64 = 0
     let name: [u64; 2] = [0, 0]
     m.raw_at = 0
-    while i < n {
+    let base: u64 = 0
+    let k_: u64 = 0
+    let marks: u64 = 0
+    // The token at `i` starts right after a number: it is not in the list.
+    let glued = false
+    loop {
+        // The next place where a token starts, past what has been read.
+        if glued {
+        } else if k_ >= marks {
+            if base >= n { i = n; break }
+            let end = std.num.min(n, base + WINDOW_BYTES)
+            marks = find_tokens(s, base, end, mut m.marks)
+            k_ = 0
+            base = end
+            continue
+        }
+        if !glued {
+            let at = m.marks[k_].to_u64()
+            k_ += 1
+            if at < i { continue }
+            i = at
+        }
+        glued = false
+        if i >= n { break }
         let c = s[i]
         let k = CLASS[c.to_u64()]
         if k == 4 {
@@ -356,11 +420,11 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
                             ok = true
                         }
                     } else { x = v.to_f64(); ok = true }
-                    if ok && CLASS[s[e].to_u64()] != 4 {
+                    // A number glued to something else is read byte by byte.
+                    if ok && (CLASS[s[e].to_u64()] & 3) != 0 {
                         num[have & 15] = if c == '-' { -x } else { x }
                         have += 1
                         i = e
-                        if s[i] == 32 { i += 1 }
                         continue
                     }
                 }
@@ -368,9 +432,10 @@ fn Scan.scan(mut m: Scan, s: [u8], stop: u64) -> u64 {
             let v = number(s, mut i)
             num[have & 15] = v
             have += 1
+            if i >= n { break }
+            glued = (CLASS[s[i].to_u64()] & 3) == 0
             continue
         }
-        if k == 1 { i += 1; continue }
         if k == 2 {
             if c == '/' { i += 1; name[0] = i; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; name[1] = i; continue }
             if c == '(' { i = skip_group(s, i); continue }
@@ -591,22 +656,21 @@ fn Scan.fill_small(mut m: Scan) -> bool {
     if x1 <= 0.0 || y1 <= 0.0 || x0 >= m.plan.w || y0 >= m.plan.h { return true }
     let ox = std.f64.floor(x0)
     let oy = std.f64.floor(y0)
-    let q: [f32; 128] = [0.0f32; 128]
     for k in 0..n {
-        q[(k * 2) & 127] = (m.pts[(k * 2) & 127] - ox).to_f32()
-        q[(k * 2 + 1) & 127] = (m.pts[(k * 2 + 1) & 127] - oy).to_f32()
+        m.q[(k * 2) & 127] = (m.pts[(k * 2) & 127] - ox).to_f32()
+        m.q[(k * 2 + 1) & 127] = (m.pts[(k * 2 + 1) & 127] - oy).to_f32()
     }
     let cx = (sx / n.to_f64() - ox).to_f32()
     let cy = (sy / n.to_f64() - oy).to_f32()
     // Seen from the middle, does the outline turn once and always the same way? Then its signed area is its area.
-    let px = q[((n - 1) * 2) & 127] - cx
-    let py = q[((n - 1) * 2 + 1) & 127] - cy
+    let px = m.q[((n - 1) * 2) & 127] - cx
+    let py = m.q[((n - 1) * 2 + 1) & 127] - cy
     let most: f32 = 0.0
     let least: f32 = 0.0
     let turns: u64 = 0
     for k in 0..n {
-        let x = q[(k * 2) & 127] - cx
-        let y = q[(k * 2 + 1) & 127] - cy
+        let x = m.q[(k * 2) & 127] - cx
+        let y = m.q[(k * 2 + 1) & 127] - cy
         let z = px * y - py * x
         if z > most { most = z }
         if z < least { least = z }
@@ -617,23 +681,22 @@ fn Scan.fill_small(mut m: Scan) -> bool {
     let big = if most > -least { most } else { -least }
     if big == 0.0 { return true }
     if turns > 2 || (most > big * 0.0001 && least < -big * 0.0001) { return false }
-    let acc: [f32; 128] = [0.0f32; 128]
-    let ax = q[((n - 1) * 2) & 127]
-    let ay = q[((n - 1) * 2 + 1) & 127]
+    let ax = m.q[((n - 1) * 2) & 127]
+    let ay = m.q[((n - 1) * 2 + 1) & 127]
     for k in 0..n {
-        let bx = q[(k * 2) & 127]
-        let by = q[(k * 2 + 1) & 127]
-        cover_edge(mut acc, ax, ay, bx, by)
+        let bx = m.q[(k * 2) & 127]
+        let by = m.q[(k * 2 + 1) & 127]
+        cover_edge(mut m.acc, ax, ay, bx, by)
         ax = bx
         ay = by
     }
-    m.lay(acc, ox, oy, x1, y1, false)
+    m.lay(ox, oy, x1, y1, false)
     true
 }
 
 /// Puts the window's coverage on the film in the fill or stroke color.
 @overflow(wrap)
-fn Scan.lay(mut m: Scan, acc: [f32; 128], ox: f64, oy: f64, x1: f64, y1: f64, stroke: bool) {
+fn Scan.lay(mut m: Scan, ox: f64, oy: f64, x1: f64, y1: f64, stroke: bool) {
     let ok = if stroke { m.s.line_ok } else { m.s.fill_ok }
     m.want_film(if ok { 0 } else if stroke { 2 } else { 1 })
     let ink = if ok { ink4(if stroke { m.s.line } else { m.s.fill }) } else { ink4([0.0, 0.0, 0.0]) }
@@ -641,19 +704,24 @@ fn Scan.lay(mut m: Scan, acc: [f32; 128], ox: f64, oy: f64, x1: f64, y1: f64, st
     let by = oy.to_i64()
     let w = m.plan.w.to_i64()
     let h = m.plan.h.to_i64()
-    let cols = (std.f64.floor(x1) - ox).to_u64() + 1
-    let rows = (std.f64.floor(y1) - oy).to_u64() + 1
+    let cols = (x1 - ox).to_u64() + 1
+    let rows = (y1 - oy).to_u64() + 1
     for r in 0..rows {
         let y = by + r.to_i64()
-        if y < 0 || y >= h { continue }
         let sum: f32 = 0.0
-        for c in 0..cols {
-            sum += acc[(r * PITCH + c) & 127]
+        for c in 0..cols + 1 {
+            let k = (r * PITCH + c) & 127
+            sum += m.acc[k]
+            m.acc[k] = 0.0
             let a = std.f32.min(std.f32.abs(sum), 1.0)
             let x = bx + c.to_i64()
-            if a > 0.00001 && x >= 0 && x < w { m.film.blend(x.to_u64(), y.to_u64(), ink, a) }
+            if a > 0.00001 && x >= 0 && x < w && y >= 0 && y < h { m.film.blend(x.to_u64(), y.to_u64(), ink, a) }
         }
+        // An edge on the right border leaves nothing past it but this.
+        m.acc[(r * PITCH + cols + 1) & 127] = 0.0
     }
+    let last = rows * PITCH
+    for c in 0..PITCH { m.acc[(last + c) & 127] = 0.0 }
 }
 
 /// Lays a finished web that is all here on the film.
@@ -708,13 +776,24 @@ fn is_word(s: [u8], n: [u64; 2], w: str) -> bool {
     true
 }
 
-/// A state operator that may never matter: keeps its source in a slot.
-fn Scan.hold(mut m: Scan, slot: u64, s: [u8]) { m.slots[slot].clear(); put_op(mut m.slots[slot], s) }
+/// A state operator that may never matter: keeps its source, `s[from..to]`, in a slot, after the first `after` bytes of it.
+@overflow(wrap)
+fn Scan.hold(mut m: Scan, slot: u64, s: [u8], from: u64, to: u64, after: u64) {
+    let n = to - from
+    let at = (slot & 7) * SLOT + after
+    if after + n + 1 > SLOT || after > SLOT { m.slot_len[slot & 7] = after; m.settle(); put_op(mut m.soft, s[from..to]); return }
+    if after == 0 && s.len() >= SLOT && from <= s.len() - SLOT {
+        let k: u64 = 0
+        while k < n { std.simd.u8x32.store(std.simd.u8x32.load(s, from + k), mut m.slots, at + k); k += 32 }
+    } else { for k in 0..n { m.slots[at + k] = s[from + k] } }
+    m.slots[at + n] = 32
+    m.slot_len[slot & 7] = after + n + 1
+}
 
 /// `op` is the operator's bytes, little-endian; `s[from..i]` its operands and itself, which begins at `a`.
 @overflow(wrap)
 fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f64; 16], have: u64, name: [u64; 2]) {
-    let v = verb(op)
+    let v = if op < 65536 && (op & 0x8080) == 0 { VERBS[((op & 127) | ((op >> 1) & 0x3f80)).to_u64()] } else { verb(op) }
     if have > 16 && !(v is .ShowArray | .ShowText) { m.bad = 9; return }
     let g = m.s.ctm
     let src = s[from..i]
@@ -791,7 +870,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
             }
             if k.mark != GONE {
                 m.soft.truncate(k.mark)
-                for q in 0..SLOTS { m.slots[q].clear() }
+                for q in 0..SLOTS { m.slot_len[q] = 0 }
                 m.space_len = [0, 0]
             } else {
                 // The clip may change.
@@ -819,10 +898,10 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
                 m.s.set |= S_DASH
             }
             if m.text { m.text_ok = false; return }
-            m.hold(if v is .Width { 3 } else if v is .Dash { 4 } else if v is .Cap { 5 } else if v is .Join { 6 } else { 7 }, src)
+            m.hold(if v is .Width { 3 } else if v is .Dash { 4 } else if v is .Cap { 5 } else if v is .Join { 6 } else { 7 }, s, from, i, 0)
         },
-        .FillGray | .FillRgb | .FillCmyk | .FillSpace | .FillColor => m.set_ink(v, false, s, src, num, have, name),
-        .StrokeGray | .StrokeRgb | .StrokeCmyk | .StrokeSpace | .StrokeColor => m.set_ink(v, true, s, src, num, have, name),
+        .FillGray | .FillRgb | .FillCmyk | .FillSpace | .FillColor => m.set_ink(v, false, s, from, i, num, have, name),
+        .StrokeGray | .StrokeRgb | .StrokeCmyk | .StrokeSpace | .StrokeColor => m.set_ink(v, true, s, from, i, num, have, name),
         .BeginText => {
             if m.path != 0 { m.bad = 13; return }
             if m.text { m.text_ok = false } else {
@@ -849,7 +928,7 @@ fn Scan.other(mut m: Scan, op: u32, s: [u8], from: u64, a: u64, i: u64, num: [f6
             }
             if have >= 1 { m.s.size = num[(have - 1) & 15] }
             m.s.set |= S_FONT
-            if !m.text || m.text_ok { m.hold(2, src) }
+            if !m.text || m.text_ok { m.hold(2, s, from, i, 0) }
         },
         .CharSpace | .WordSpace | .Scale | .Rise | .TextMode | .Leading => {
             if have < 1 { return }
@@ -910,7 +989,7 @@ fn Scan.next_line(mut m: Scan) {
     m.tm = m.lm
 }
 
-fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], src: [u8], num: [f64; 16], have: u64, name: [u64; 2]) {
+fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], from: u64, i: u64, num: [f64; 16], have: u64, name: [u64; 2]) {
     let k: u64 = if stroke { 1 } else { 0 }
     let space: u8 = if stroke { m.s.line_space } else { m.s.fill_space }
     let ok = if stroke { m.s.line_ok } else { m.s.fill_ok }
@@ -944,9 +1023,9 @@ fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], src: [u8], num: [f6
         if !m.text_ok { return }
         if m.film_on && m.tint == (if stroke { 2 } else { 1 }) { m.close_film() }
     }
-    if sets { m.slots[k].truncate(m.space_len[k]); put_op(mut m.slots[k], src); return }
-    m.hold(k, src)
-    m.space_len[k] = if picks { m.slots[k].len() } else { 0 }
+    if sets { m.hold(k, s, from, i, m.space_len[k]); return }
+    m.hold(k, s, from, i, 0)
+    m.space_len[k] = if picks { m.slot_len[k] } else { 0 }
 }
 
 // ---- text ----
@@ -986,9 +1065,13 @@ fn Scan.show(mut m: Scan, s: [u8], array: bool) {
                     if ink < 0.0 { m.text_ok = false; return }
                     let gx = x + t[q + 2].to_f64() * wide
                     let gy = t[q + 3].to_f64() * k.size + k.rise
-                    m.specks.push((u.a * gx + u.c * gy + u.e).to_f32())
-                    m.specks.push((u.b * gx + u.d * gy + u.f).to_f32())
-                    m.specks.push((ink * area).to_f32())
+                    let sx = std.f64.floor(u.a * gx + u.c * gy + u.e).to_f32()
+                    let sy = std.f64.floor(u.b * gx + u.d * gy + u.f).to_f32()
+                    let a = (ink * area).to_f32()
+                    let z = m.specks.len()
+                    // Letters of one color in one pixel, one after the other, are the same as this.
+                    if z >= 3 && m.specks[z - 3] == sx && m.specks[z - 2] == sy { let o = m.specks[z - 1]; m.specks[z - 1] = o + a - o * a }
+                    else { m.specks.push(sx); m.specks.push(sy); m.specks.push(a) }
                 }
                 x += (t[q].to_f64() * k.size + k.char_space + (if b == 32 { k.word_space } else { 0.0 })) * k.scale
             }
@@ -1118,4 +1201,12 @@ fn Scan.finish(mut m: Scan) {
     m.harden()
     if m.text { m.out.push_bytes(m.raw) }
     m.spill()
+}
+
+/// [[verb]] for one or two ASCII bytes, seven bits each.
+const VERBS: [Verb; 16384] = build_verbs()
+fn build_verbs() -> [Verb; 16384] {
+    let t: [Verb; 16384] = [Verb.Unknown; 16384]
+    for b in 0u64..128 { for a in 1u64..128 { t[a | (b << 7)] = verb((a | (b << 8)).to_u32()) } }
+    t
 }

@@ -16,6 +16,8 @@ struct Grid {
     /// For every tile of the page, 0 or one more than its place in `px`.
     index: Vec<u32>,
     px: Vec<f32>,
+    /// A clear tile.
+    clear: Vec<f32> = [],
     /// Tiles touched, as a box.
     x0: u64, y0: u64, x1: u64, y1: u64,
 }
@@ -38,8 +40,8 @@ fn Grid.open(mut g: Grid, k: u64) -> u64 {
     let n = TILE * TILE * g.lanes
     let old = g.px.len()
     if g.px.cap() < old + n { g.px.reserve(std.num.max(old, n * 16)) }
-    let zero = std.simd.f32x4.splat(0.0)
-    for _ in 0..n { g.px.push(0.0) }
+    if g.clear.is_empty() { g.clear = Vec.filled(n, 0.0f32) }
+    g.px.append_copy(g.clear)
     let t = (old / n + 1).to_u32()
     g.index[k] = t
     let x = k % g.cols
@@ -48,7 +50,6 @@ fn Grid.open(mut g: Grid, k: u64) -> u64 {
     if y < g.y0 { g.y0 = y }
     if x + 1 > g.x1 { g.x1 = x + 1 }
     if y + 1 > g.y1 { g.y1 = y + 1 }
-    let _ = zero
     t.to_u64()
 }
 
