@@ -438,7 +438,8 @@ priv fn run_stage<S: Stage + std.Portable + std.Storable + std.Shareable>(input:
     if cut.piece == 0 && chunk < CHUNK_MIN { chunk = CHUNK_MIN }
     if chunk > CHUNK_MAX { chunk = CHUNK_MAX }
     let chunks = if width < 2 { 0u64 } else { input.len() / chunk }
-    let slots = if chunks == 0 { 2u64 } else { width * 2 + 4 }
+    // Small pieces asked for: more of them, so that a slow one holds nobody up.
+    let slots = if chunks == 0 { 2u64 } else if cut.piece >= CHUNK_MIN && cut.piece < CHUNK_MAX { width * 4 } else { width * 2 + 4 }
     let h = Hub<S> {
         free: [], waiting: [], done: [], total: [Stage.fresh(proto)], window: [], z: [flate_new(MAIN_BITS)],
         chunk, chunks, next: 1, front: 1, at: from, max, most: slots,

@@ -182,6 +182,13 @@ pub fn inflate_rows<T: RowFold + std.Portable + std.Storable + std.Shareable>(in
     rows_in_pieces(input, plan, Cut {}, fold)
 }
 
+/// The same in pieces of about `piece` packed bytes, for folds that work much longer on their rows than it takes to unpack them:
+/// the smaller the pieces, the less there is to wait for at the end.
+@overflow(wrap)
+pub fn inflate_rows_by<T: RowFold + std.Portable + std.Storable + std.Shareable>(input: [u8], plan: RowPlan, piece: u64, fold: T) -> (T, u64, bool) needs { std.tasks.Tasks } {
+    rows_in_pieces(input, plan, Cut { piece: if piece * 8 > input.len() { 0u64 } else if piece < CHUNK_MIN { CHUNK_MIN } else { piece } }, fold)
+}
+
 @overflow(wrap)
 priv fn rows_in_pieces<T: RowFold + std.Portable + std.Storable + std.Shareable>(input: [u8], plan: RowPlan, cut: Cut, fold: T) -> (T, u64, bool) needs { std.tasks.Tasks } {
     let png = plan.predictor >= 10 && plan.predictor <= 15
