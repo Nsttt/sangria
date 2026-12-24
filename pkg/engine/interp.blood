@@ -40,6 +40,9 @@ struct State {
 pub struct Ctx {
     book: Book,
     items: Vec<Item>,
+    /// Pixels of the surface being drawn.
+    size: [u32; 2] = [0, 0],
+    pending: Vec<Pending> = [],
     spaces: Vec<color.Space>,
     space_ids: Map<u64, u32>,
     fonts: Vec<Font>,
@@ -96,6 +99,34 @@ fn Ctx.paint_edges(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move e: r
     c.paint_pattern(mut d, res, s, it, ink, alpha, depth)
 }
 
+/// Paints a shape that is flattened later. Patterns need its edges at once.
+fn Ctx.paint_shape(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move q: Pending, bounds: geo.IRect, even_odd: bool, ink: Ink, alpha: f32, depth: u32) needs { std.tasks.Tasks } {
+    let box = bounds.meet(s.clip_box)
+    if box.is_empty() || ink.none || c.hidden > 0 { return }
+    if !(ink.pattern is .Null) {
+        let e = if q.font == NONE { flat(q.path, q) } else { flat(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }
+        c.paint_edges(mut d, res, s, move e, even_odd, ink, alpha, depth)
+        return
+    }
+    let shape = c.later(move q)
+    c.push(Item { op: .Fill, blend: s.blend, even_odd: even_odd, shape: shape, clip: s.clip, smask: s.smask, alpha: alpha, rgb: ink.rgb, box: box })
+}
+
+/// Clips to a path; curved or long ones are flattened later.
+fn Ctx.clip_path(mut c: Ctx, mut s: State, move p: geo.Path, m: geo.Mat, even_odd: bool) {
+    let q = Pending { at: 0, path: move p, m: m, view: roomy(s.clip_box) }
+    if q.path.ops.len() <= 12 && q.path.pts.len() <= 24 { let e = flat(q.path, q); c.add_clip(mut s, move e, even_odd); return }
+    s.clip_box = s.clip_box.meet(reach(q.path, m, .None))
+    if s.clip_box.is_empty() { return }
+    let shape = c.later(move q)
+    c.clip_node(mut s, shape, even_odd)
+}
+fn Ctx.clip_node(mut c: Ctx, mut s: State, shape: u32, even_odd: bool) {
+    let depth = if s.clip == NONE { 0u32 } else { c.book.clips[s.clip.to_u64()].depth + 1 }
+    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true })
+    s.clip = (c.book.clips.len() - 1).to_u32()
+}
+
 fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
     let plain = false
     let l = e.lines.len()
@@ -114,9 +145,7 @@ fn Ctx.add_clip(mut c: Ctx, mut s: State, move e: rast.Edges, even_odd: bool) {
         .Crosses => {},
     }
     let shape = c.shape(move e)
-    let depth = if s.clip == NONE { 0u32 } else { c.book.clips[s.clip.to_u64()].depth + 1 }
-    c.book.clips.push(Clip { parent: s.clip, shape: shape, even_odd: even_odd, depth: depth, box: s.clip_box, masked: true })
-    s.clip = (c.book.clips.len() - 1).to_u32()
+    c.clip_node(mut s, shape, even_odd)
 }
 
 const TOL: f64 = 0.05
@@ -205,7 +234,10 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
             let t = geo.Mat.translate(-(i.to_f64()) * xs, -(j.to_f64()) * ys).then(to_cell)
             c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
         } }
+        let size = c.size
+        c.size = [tw, th]
         let sc = c.seal(move saved)
+        c.size = size
         c.blended = blended
         px = rasterize_rgba(c.book, sc, tw, th)
         if tiny { px = mean(px) }
@@ -249,8 +281,10 @@ fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat
 }
 
 /// Stores the items built so far as a scene and puts `saved` back.
-fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 {
+fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks } {
+    c.settle()
     let mine = std.mem.replace(mut c.items, move saved)
+    if mine.len() >= CHAIN_MIN { c.bake_chains(mut mine, c.size[0], c.size[1]) }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1
     c.book.plan_clips(k)
@@ -422,7 +456,10 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         q.blend = .Normal
         q.smask = NONE
         c.form_body(mut d, res, f, q, depth)
+        let size = c.size
+        c.size = [side, side]
         let sc = c.seal(move saved)
+        c.size = size
         c.blended = blended
         c.book.sources.push(.Texture(Texture { w: side, h: side, px: rasterize_rgba(c.book, sc, side, side), inv: geo.Mat.identity() }))
         at = (c.book.sources.len() - 1).to_u32()
@@ -622,11 +659,14 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
     let lines = mode == 1 || mode == 2 || mode == 5 || mode == 6
     let bold = c.fonts[fi].bold
     if fills {
-        let e = rast.flatten(c.fonts[fi].paths[k], m, TOL)
-        c.paint_edges(mut d, res, s, move e, false, s.fill, s.fill_alpha, depth)
+        let v = roomy(s.clip_box)
+        let g = c.fonts[fi].paths[k].bounds(m) ?? geo.Rect {}
+        let q = Pending { at: 0, path: geo.Path.new(), font: fi.to_u32(), glyph: k.to_u32(), m: m, view: v }
+        c.paint_shape(mut d, res, s, move q, g.cover(), false, s.fill, s.fill_alpha, depth)
         if bold {
-            let b = rast.stroke(c.fonts[fi].paths[k], rast.Stroke { width: 0.03, join: .Round }, m, TOL, 0.0)
-            c.paint_edges(mut d, res, s, move b, false, s.fill, s.fill_alpha, depth)
+            let pen: Option<rast.Stroke> = .Some(rast.Stroke { width: 0.03, join: .Round })
+            let b = reach(c.fonts[fi].paths[k], m, pen)
+            c.paint_shape(mut d, res, s, Pending { at: 0, path: geo.Path.new(), font: fi.to_u32(), glyph: k.to_u32(), m: m, view: v, pen: move pen }, b, false, s.fill, s.fill_alpha, depth)
         }
     }
     if lines {
@@ -635,7 +675,7 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
         let p = geo.Path { ops: c.fonts[fi].paths[k].ops.clone(), pts: [] }
         let i: u64 = 0
         while i + 1 < c.fonts[fi].paths[k].pts.len() { let (x, y) = g.apply(c.fonts[fi].paths[k].pts[i], c.fonts[fi].paths[k].pts[i + 1]); p.pts.push(x); p.pts.push(y); i += 2 }
-        c.stroke_path(mut d, res, s, p, depth)
+        c.stroke_path(mut d, res, s, move p, depth)
     }
     if mode >= 4 && mode <= 7 {
         let e = rast.flatten(c.fonts[fi].paths[k], m, TOL)
@@ -644,10 +684,10 @@ fn Ctx.draw_glyph(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, mut t: Tex
     }
 }
 
-fn Ctx.stroke_path(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, p: geo.Path, depth: u32) needs { std.tasks.Tasks } {
-    let k = rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: s.dash.clone(), phase: s.phase }
-    let e = rast.stroke(p, k, s.ctm, TOL, 1.0)
-    c.paint_edges(mut d, res, s, move e, false, s.line, s.line_alpha, depth)
+fn Ctx.stroke_path(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, move p: geo.Path, depth: u32) needs { std.tasks.Tasks } {
+    let pen: Option<rast.Stroke> = .Some(rast.Stroke { width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: s.dash.clone(), phase: s.phase })
+    let b = reach(p, s.ctm, pen)
+    c.paint_shape(mut d, res, s, Pending { at: 0, path: move p, m: s.ctm, view: roomy(s.clip_box), pen: move pen }, b, false, s.line, s.line_alpha, depth)
 }
 
 // ---- the operator loop ----
@@ -870,11 +910,21 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
                         q.smask = NONE
                         q.clip = NONE
                     }
-                    if fills { c.paint_edges(mut d, res, q, rast.flatten_in(f.path, q.ctm, TOL, roomy(q.clip_box)), eo, q.fill, q.fill_alpha, depth) }
-                    if lines { c.stroke_path(mut d, res, q, f.path, depth) }
+                    let last = f.pending == 0
+                    if fills {
+                        let b = reach(f.path, q.ctm, .None)
+                        if !b.meet(q.clip_box).is_empty() {
+                            let p = if last && !lines { std.mem.replace(mut f.path, geo.Path.new()) } else { f.path.clone() }
+                            c.paint_shape(mut d, res, q, Pending { at: 0, path: move p, m: q.ctm, view: roomy(q.clip_box) }, b, eo, q.fill, q.fill_alpha, depth)
+                        }
+                    }
+                    if lines {
+                        let p = if last { std.mem.replace(mut f.path, geo.Path.new()) } else { f.path.clone() }
+                        c.stroke_path(mut d, res, q, move p, depth)
+                    }
                     if both { c.close_group(g) }
                 }
-                if f.pending != 0 { c.add_clip(mut f.s, rast.flatten_in(f.path, f.s.ctm, TOL, roomy(f.s.clip_box)), f.pending == 2) }
+                if f.pending != 0 { let m = f.s.ctm; c.clip_path(mut f.s, std.mem.replace(mut f.path, geo.Path.new()), m, f.pending == 2) }
             }
             f.pending = 0
             f.path.clear()

@@ -1,0 +1,58 @@
+/// Shapes are noted down while the content runs and flattened by every worker just before drawing.
+namespace engine
+
+/// A shape still to be flattened into `edges[at]`. `glyph` points into the fonts instead of carrying a path.
+struct Pending {
+    at: u32,
+    path: geo.Path,
+    font: u32 = NONE,
+    glyph: u32 = 0,
+    m: geo.Mat,
+    view: geo.IRect,
+    pen: Option<rast.Stroke> = .None,
+}
+
+/// Pixel box that surely holds the shape: control points, plus the reach of the pen.
+fn reach(p: geo.Path, m: geo.Mat, pen: Option<rast.Stroke>) -> geo.IRect {
+    let .Some(b) = p.bounds(m) else { return geo.IRect {} }
+    let grow = 0.0
+    if pen is .Some(k) {
+        // Half the width in the direction the matrix stretches most, times what a miter or a square cap can stick out.
+        let far = std.f64.max((m.a * m.a + m.b * m.b).sqrt() + (m.c * m.c + m.d * m.d).sqrt(), 0.0)
+        grow = k.width * 0.5 * far * (if k.join is .Miter { std.f64.clamp(k.miter, 1.5, 1.0e6) } else { 1.5 }) + 1.0
+    }
+    geo.Rect { x0: b.x0 - grow, y0: b.y0 - grow, x1: b.x1 + grow, y1: b.y1 + grow }.cover()
+}
+
+fn flat(p: geo.Path, q: Pending) -> rast.Edges {
+    if q.pen is .Some(k) { rast.stroke(p, k, q.m, TOL, 1.0) } else { rast.flatten_in(p, q.m, TOL, q.view) }
+}
+
+/// Fewer shapes than this are not worth waking the workers for.
+const LAZY_MIN: u64 = 48
+
+fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
+    let todo = std.mem.take(mut c.pending)
+    if todo.is_empty() { return }
+    let work: u64 = 0
+    for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }
+    if todo.len() < LAZY_MIN && work < 4096 {
+        for q in todo { c.book.edges[q.at.to_u64()] = if q.font == NONE { flat(q.path, q) } else { flat(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) } }
+        return
+    }
+    let fonts = c.fonts.view_of()
+    let done = std.tasks.par_map_dynamic(todo, std.num.clamp(todo.len() / 256, 1, 64)) { q =>
+        if q.font == NONE { flat(q.path, q) } else { flat(fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }
+    }
+    let i: u64 = 0
+    for e in move done { c.book.edges[todo[i].at.to_u64()] = move e; i += 1 }
+}
+
+/// Notes a shape down; answers its index. The box is only an upper bound until [[Ctx.settle]].
+fn Ctx.later(mut c: Ctx, move q: Pending) -> u32 {
+    c.book.edges.push(rast.Edges { lines: [], box: geo.IRect {} })
+    q.at = (c.book.edges.len() - 1).to_u32()
+    let at = q.at
+    c.pending.push(move q)
+    at
+}

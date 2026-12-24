@@ -31,6 +31,7 @@ pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.
     let box = geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() }
     let s = State { ctm: m, clip_box: box }
     c.base = m
+    c.size = [wpx, hpx]
     let src = contents(mut d, p.obj)
     c.run(mut d, p.resources, src, s, 0)
     c.hidden = 0
