@@ -16,10 +16,11 @@ const PART: u64 = 512
 @derive(Copy) struct Step { clip: u32, rgb: [f32; 3], a: f32 }
 
 /// A disc inside every clip of a group. What falls in it is not touched by any of them. When all are stars of `sides` sides,
+/// `table` is where their sides are once more, side by side: for each one x0, y0, x1 and y1 of every clip, `GROUP` of each. And
 /// `drift[at + j]` bounds how far side `j` of any of them is from the same side of the first.
-@derive(Copy) struct Core { x: f32, y: f32, r: f32, sides: u64 = 0, at: u64 = 0 }
+@derive(Copy) struct Core { x: f32, y: f32, r: f32, sides: u64 = 0, at: u64 = 0, table: u64 = 0 }
 
-struct Part { rings: Vec<Ring>, steps: Vec<Step>, edges: Vec<f32>, cores: Vec<Core>, drift: Vec<f32>, cuts: Vec<geo.IRect> }
+struct Part { rings: Vec<Ring>, steps: Vec<Step>, edges: Vec<f32>, cores: Vec<Core>, drift: Vec<f32>, tables: Vec<f32>, cuts: Vec<geo.IRect> }
 /// `flow` is the run of the tape it comes from, until it is prepared.
 struct Chain { flow: Option<Flow>, parts: Vec<Part>, last: [f32; 3] }
 @derive(Copy) struct Flow { tape: u32, from: u64, n: u64, m: geo.Mat }
@@ -172,7 +173,7 @@ fn Ctx.hang(mut c: Ctx, pieces: [Piece], parent: u32) {
 /// Clips `at..at + PART` of run `w`.
 fn part_of_flow(book: Book, w: Flow, at: u64, before: Option<[f32; 3]>) -> Part {
     let t: view Tape = book.tapes[w.tape.to_u64()]
-    let out = Part { rings: Vec.with_capacity(PART), steps: Vec.with_capacity(PART), edges: [], cores: [], drift: [], cuts: Vec.with_capacity(PART) }
+    let out = Part { rings: Vec.with_capacity(PART), steps: Vec.with_capacity(PART), edges: [], cores: [], drift: [], tables: [], cuts: Vec.with_capacity(PART) }
     let p = geo.Path.new()
     let s = Step { clip: NONE, rgb: [0.0, 0.0, 0.0], a: 0.0 }
     if at > 0 { s = Step { clip: NONE, rgb: t.floods[w.from + at - 1].rgb(), a: 1.0 } } else if before is .Some(b) { s = Step { clip: NONE, rgb: b, a: 1.0 } }
@@ -219,7 +220,7 @@ fn Ctx.tidy(mut c: Ctx, mut items: Vec<Item>) {
 }
 
 fn part_of(book: Book, pending: [Pending], steps: [Step]) -> Part {
-    let out = Part { rings: Vec.with_capacity(steps.len()), steps: Vec.with_capacity(steps.len()), edges: [], cores: [], drift: [], cuts: [] }
+    let out = Part { rings: Vec.with_capacity(steps.len()), steps: Vec.with_capacity(steps.len()), edges: [], cores: [], drift: [], tables: [], cuts: [] }
     for s in steps {
         let cl = book.clips[s.clip.to_u64()]
         let k = waiting(pending, cl.shape)
@@ -251,7 +252,7 @@ fn Part.gather(mut out: Part) {
             if !(r > 0.0) { break }
         }
         // A hair less, for the rounding of all this.
-        let c = Core { x: x, y: y, r: std.f32.max(0.0, r - 0.004f32), at: out.drift.len() }
+        let c = Core { x: x, y: y, r: std.f32.max(0.0, r - 0.004f32), at: out.drift.len(), table: out.tables.len() }
         let first = out.rings[i]
         let n = first.to - first.from
         let same = c.r > 0.0 && n <= 128
@@ -260,6 +261,7 @@ fn Part.gather(mut out: Part) {
             c.sides = n / 4
             let j: u64 = 0
             while j < n {
+                for z in 0..4u64 { for k in i..i + GROUP { out.tables.push(out.edges[out.rings[std.num.min(k, e - 1)].from + j + z]) } }
                 let far = 0.0f32
                 for k in i + 1..e {
                     let o = out.rings[k].from + j

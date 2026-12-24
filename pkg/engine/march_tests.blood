@@ -11,6 +11,7 @@ fn figures(v: Vec<Tape>) -> (Vec<u64>, Vec<f64>, u64) {
         let z: u64 = 0
         let s: u64 = 0
         for o in t.ops {
+            if o == T_GRAY { sizes.push(1); k += 1; continue }
             assert o == T_SEGMENTS || o == T_POLYGONS || o == T_MARCH || o == T_SLOW
             if o == T_SLOW { sizes.push(1); continue }
             if o == T_MARCH {
@@ -112,7 +113,7 @@ test "a row stops where the text stops being the same figure" {
         s.push_str("57 40 2 2 re f*\n60 40 2 2 re fx")
         let v = tapes(s, 1_000_000)
         assert v[0].marches.len() == 1 && v[0].marches[0].n == 9
-        assert v[0].slow.len() == 3
+        assert v[0].slow.len() == 1 && v[0].ops[v[0].ops.len() - 2] == T_RECT
         // Letters where digits were expected, and digits that spell another number.
         for (bad, n) in [("5a 40 2 2 re f\n", 9u64), ("58 40 2 2 re f\n", 9u64), ("57 40 2 3 re f\n", 9u64), ("57 40 2 2 re f\n", 10u64)] {
             let q = std.bytes.Bytes.new()
