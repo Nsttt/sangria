@@ -586,21 +586,22 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     let source = NONE
     if at == NONE { source = c.exact_image(mut d, res, o, data, m, box, ink, id) }
     if source == NONE {
-    if at == NONE {
-        let big: Option<Raster> = if data is .None { area_blocks(mut d, res, o, dw, dh, ink, stencil) } else { .None }
-        let done = if big is .Some(_) { move big } else { load_raster(mut d, res, o, if data is .Some(x) { x.clone() } else { image_data(mut d, o) }, dw, dh, ink) }
-        let .Some(r) = move done else { return }
-        c.book.sources.push(.Texture(Texture { w: r.w.to_u32(), h: r.h.to_u32(), px: std.mem.take(mut r.px), inv: geo.Mat.identity(), bilinear: r.smooth }))
-        at = (c.book.sources.len() - 1).to_u32()
-        if id != 0 { c.rasters.insert(key, at) }
-    }
-    let tw: u64 = 1
-    let th: u64 = 1
-    let smooth = false
-    if c.book.sources[at.to_u64()] is .Texture(t) { tw = t.w.to_u64(); th = t.h.to_u64(); smooth = t.bilinear }
-    let ratio = std.f64.max(tw.to_f64() / std.f64.max(1.0, dw), th.to_f64() / std.f64.max(1.0, dh))
-    c.book.sources.push(.Tile(TileUse { texture: at, inv: texels(m, tw, th), taps: taps_for(ratio), bilinear: smooth && ratio < 1.0 }))
-    source = (c.book.sources.len() - 1).to_u32()
+        if at == NONE {
+            let big: Option<Raster> = if data is .None { area_blocks(mut d, res, o, dw, dh, ink, stencil) } else { .None }
+            let done = if big is .Some(_) { move big } else { load_raster(mut d, res, o, if data is .Some(x) { x.clone() } else { image_data(mut d, o) }, dw, dh, ink) }
+            let .Some(r) = move done else { return }
+            c.book.sources.push(.Texture(Texture { w: r.w.to_u32(), h: r.h.to_u32(), px: std.mem.take(mut r.px), inv: geo.Mat.identity(), bilinear: r.smooth, real: r.real }))
+            at = (c.book.sources.len() - 1).to_u32()
+            if id != 0 { c.rasters.insert(key, at) }
+        }
+        let tw: u64 = 1
+        let th: u64 = 1
+        let smooth = false
+        let real = [1.0f64, 1.0]
+        if c.book.sources[at.to_u64()] is .Texture(t) { tw = t.w.to_u64(); th = t.h.to_u64(); smooth = t.bilinear; real = if t.real[0] > 0.0 && t.real[1] > 0.0 { t.real } else { [tw.to_f64(), th.to_f64()] } }
+        let ratio = std.f64.max(tw.to_f64() / std.f64.max(1.0, dw), th.to_f64() / std.f64.max(1.0, dh))
+        c.book.sources.push(.Tile(TileUse { texture: at, inv: texels(m, real[0], real[1]), taps: taps_for(ratio), bilinear: smooth && ratio < 1.0 }))
+        source = (c.book.sources.len() - 1).to_u32()
     }
     let shape = c.shape(move e)
     // An image's own soft mask takes the place of the one in the graphics state (ISO 32000-1, 11.6.5.3).
