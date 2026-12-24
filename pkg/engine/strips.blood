@@ -186,34 +186,50 @@ fn below(u: f64, a: f64, b: f64) -> f64 {
 }
 
 /// The mean color of every pixel of `box`, premultiplied.
-@overflow(wrap)
 fn strips_rows(q: Strips, box: geo.IRect, mut out: Vec<f32>) {
     let w = box.w().to_u64()
-    let h = box.h().to_u64()
-    fill_floats(mut out, w * h * 4)
+    fill_floats(mut out, w * box.h().to_u64() * 4)
+    for y in 0..box.h().to_u64() { q.over(box.x0, box.y0 + y.to_i32(), mut out.items.slice_mut(y * w * 4, (y + 1) * w * 4)) }
+}
+
+/// Paints the strips over a row of premultiplied pixels that begins at (x0, y).
+@overflow(wrap)
+fn Strips.over(q: Strips, x0: i32, y: i32, mut px: [f32]) {
+    let w = px.len() / 4
     let a = std.f64.max(std.f64.abs(q.nx), std.f64.abs(q.ny))
     let b = std.f64.max(std.f64.min(std.f64.abs(q.nx), std.f64.abs(q.ny)), 1.0e-6)
     let half = (a + b) * 0.5
     let cut = q.cut.view_of()
     let n = cut.len()
     let val = q.value.view_of()
-    let px = out.view_of_mut()
-    for y in 0..h {
-        // `s` never goes back along a row, as nx >= 0.
-        let s0 = (box.x0.to_f64() + 0.5) * q.nx + (box.y0.to_f64() + y.to_f64() + 0.5) * q.ny
-        let k = std.slice.partition_point(cut) { c => c <= s0 - half }
-        let at = y * w * 4
-        for x in 0..w {
-            let s = s0 + x.to_f64() * q.nx
-            while k < n && cut[k] <= s - half { k += 1 }
-            let v = std.simd.f32x4.load_slice(val, k * 4)
-            let j = k
-            while j < n && cut[j] < s + half {
-                let next_ = std.simd.f32x4.load_slice(val, j * 4 + 4)
-                v = v + (next_ - std.simd.f32x4.load_slice(val, j * 4)) * std.simd.f32x4.splat(below(s - cut[j], a, b).to_f32())
-                j += 1
+    let one = std.simd.f32x4.splat(1.0)
+    // The position of each pixel's center never goes back along a row, as nx >= 0.
+    let s0 = (x0.to_f64() + 0.5) * q.nx + (y.to_f64() + 0.5) * q.ny
+    let k = std.slice.partition_point(cut) { c => c <= s0 - half }
+    let x: u64 = 0
+    while x < w {
+        let s = s0 + x.to_f64() * q.nx
+        while k < n && cut[k] <= s - half { k += 1 }
+        let v = std.simd.f32x4.load_slice(val, k * 4)
+        if k >= n || cut[k] >= s + half {
+            // Whole pixels up to the one the next line comes into.
+            let e = w
+            if k < n { let far = (cut[k] - half - s0) / std.f64.max(q.nx, 1.0e-12); if far < w.to_f64() { e = std.num.max(x + 1, std.f64.ceil(far).to_u64()) } }
+            let t = val[k * 4 + 3]
+            if t > 0.0 {
+                let keep = one - std.simd.f32x4.splat(t)
+                while x < e { std.simd.f32x4.store_slice(v + std.simd.f32x4.load_slice(px, x * 4) * keep, mut px, x * 4); x += 1 }
             }
-            std.simd.f32x4.store_slice(v, mut px, at + x * 4)
+            x = e
+            continue
         }
+        let j = k
+        while j < n && cut[j] < s + half {
+            v = v + (std.simd.f32x4.load_slice(val, j * 4 + 4) - std.simd.f32x4.load_slice(val, j * 4)) * std.simd.f32x4.splat(below(s - cut[j], a, b).to_f32())
+            j += 1
+        }
+        let keep = one - std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))
+        std.simd.f32x4.store_slice(v + std.simd.f32x4.load_slice(px, x * 4) * keep, mut px, x * 4)
+        x += 1
     }
 }

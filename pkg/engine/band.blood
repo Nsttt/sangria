@@ -119,6 +119,10 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
     let b = m.box
     if b.is_empty() { return }
     let w = b.w().to_u64()
+    if it.op is .Strips && it.clip == NONE && it.smask == NONE && !layer.knockout && layer.alone.is_empty() {
+        for y in b.y0..b.y1 { let at = row_at(layer.box, b.x0, y) * 4; book.strips[it.shape.to_u64()].over(b.x0, y, mut layer.px.items.slice_mut(at, at + w * 4)) }
+        return
+    }
     if it.op is .Chain { chain_rows(book.chains[it.shape.to_u64()], b, mut rows) } else if it.op is .Strips { strips_rows(book.strips[it.shape.to_u64()], b, mut rows) } else if it.source != NONE {
         match book.sources[it.source.to_u64()] {
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
