@@ -68,7 +68,9 @@ at 35 s (`Book.deadline`, looked at by every band). Whatever may take long asks 
   (`Source.Fine`), with inner groups as mipmapped textures (`Ctx.grouped`) and soft masks worked out at page resolution (`SoftMask.step`).
   Blending is not linear, so mixing means is not the mean of the mix. Knockout groups never become textures.
 - Small forms used often (`Ctx.tile`) are read with four linear look-ups per pixel (`Source.Quad`).
-- Known gap: two cells run in place that meet inside a pixel let the backdrop through (thin lines along big turned cells).
+- seam.blood: cells run in place leave alone the pixels they do not fill; those are worked out apart, each cell on its own as if the
+  pixel ended where the cell does (coverages divided by the cell's share of the pixel), and added by the share each one has. Not
+  for cells that overlap or blend, nor more than three patterns deep. Two shapes of the same cell that touch still show what is behind.
 
 ## Huge contents
 Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) first; if it says no, the ordinary path starts over.
@@ -85,3 +87,14 @@ Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) f
 - Everything else stays as text, with only the state operators it needs, and `Ctx.follow` runs it through the ordinary interpreter in
   its place between the films.
 - To check a change: small abysses (`generar.py abismo --niveles 8`) at 252 px, and random contents, against SANGRIA_PLAIN.
+
+## Crowds of edges
+- rast/dense + steady: tiles with about a hundred edges in every pixel are measured along 4 to 32 lines per row. The exact mean
+  winding number of each pixel is known too, so what the lines saw of it says how unlucky they were; the regression of coverage on
+  windings over the 15 pixels around, from the lines themselves, takes that error away (a control variate). Lines on a grid of 512
+  points; areas have to be summed from f64 crossings, or hundreds of f32 roundings show.
+- rast/loops + engine/heap: huge paths whose contours are only triangles and convex quadrilaterals strung together are taken apart.
+  Bridges walked both ways vanish and, by the nonzero rule with every loop turning one way, so do copies.
+- How far the arena's references are from much denser answers (mean difference, seed 88117): ovillo 0.14, babel 0.5, oraculo 0.35 (a point sample
+  of chaos: another order of the same sums changes as much), infinito 0.53 to 0.60, fractal 0.46, cebolla 0.03. We are at 0.29,
+  0.45 and 0.7 (page 2), 0.37, 0.37 to 0.55, 0.46 and 0.03: only ovillo and page 2 of babel have something left, and both cost time.

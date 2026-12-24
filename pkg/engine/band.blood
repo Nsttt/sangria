@@ -30,6 +30,7 @@ pub struct Worker {
     op: Vec<f32> = [],
     /// Cells of patterns whose seams are being drawn, one inside another.
     shares: Vec<Share> = [],
+    needle: Needle = Needle {},
 }
 /// The last pixels of a shading that is painted again.
 struct Kept { source: u32 = NONE, box: geo.IRect = geo.IRect {}, px: Vec<f32> = [] }

@@ -17,7 +17,7 @@ pub struct Share { scene: u32, owner: u32, mask: rast.Mask }
 /// Patterns inside patterns whose seams are drawn apart: where they meet, each level multiplies the work.
 const SEAMS_DEEP: u32 = 3
 /// Columns looked at together, to draw no more than what is near a seam.
-const SEAM_WIDE: u64 = 32
+const SEAM_WIDE: i32 = 32
 
 /// Whether more than one of the cells `r` (first and last column and row) of a pattern under `m` reaches `box`.
 fn many_seen(cell: geo.Rect, xs: f64, ys: f64, r: [f64; 4], m: geo.Mat, box: geo.IRect) -> bool {
@@ -88,67 +88,85 @@ fn divide(mut m: rast.Mask, by: rast.Mask) {
     }
 }
 
+/// What is kept from one band to the next: sums of colors, all zero in between, and which columns of each row have some.
+struct Needle { sum: Vec<f32> = [], from: Vec<u64> = [], to: Vec<u64> = [], spans: rast.Spans = rast.Spans.new() }
+
 /// Paints the pixels of `box` that no cell fills.
 @overflow(wrap)
 fn sew_rows(book: Book, scene: u32, it: Item, box: geo.IRect, mut layer: Layer, mut w: Worker) {
-    let sum: Vec<f32> = Vec.filled(area4(box), 0.0f32)
-    let any = false
+    let t = std.mem.replace(mut w.needle, Needle {})
+    let n = box.w().to_u64()
+    let h = box.h().to_u64()
+    while t.sum.len() < area4(box) { t.sum.push(0.0) }
+    t.from.clear()
+    t.to.clear()
+    for _ in 0..h { t.from.push(n); t.to.push(0) }
     for q in book.seams[it.shape.to_u64()].cells {
-        let m = rast.Mask.new()
-        rast.fill(book.edges[q.shape.to_u64()], .NonZero, box, true, mut w.scratch, mut m)
-        let n = m.box.w().to_u64()
-        let x: u64 = 0
-        while x < n {
+        rast.fill_spans(book.edges[q.shape.to_u64()], .NonZero, box, true, mut w.scratch, mut t.spans)
+        let b = t.spans.box
+        if b.is_empty() { continue }
+        let x = b.x0
+        while x < b.x1 {
             // The box of the shared pixels of these columns.
-            let to = std.num.min(n, x + SEAM_WIDE)
-            let (x0, x1, y0, y1): (u64, u64, i32, i32) = (to, x, m.box.y1, m.box.y0)
-            for y in m.box.y0..m.box.y1 {
-                let r = (y - m.box.y0).to_u64() * n
-                for i in x..to {
-                    let v = m.data[r + i]
-                    if v == 0 || v == 255 { continue }
-                    if i < x0 { x0 = i }
-                    if i >= x1 { x1 = i + 1 }
-                    if y < y0 { y0 = y }
-                    if y >= y1 { y1 = y + 1 }
+            let end = std.num.min(b.x1, x + SEAM_WIDE)
+            let part = geo.IRect { x0: end, y0: b.y1, x1: x, y1: b.y0 }
+            for y in b.y0..b.y1 {
+                let r = (y - b.y0).to_u64()
+                for k in t.spans.rows[r]..t.spans.rows[r + 1] {
+                    let g = t.spans.runs[k.to_u64()]
+                    if g.kind is .Solid { continue }
+                    for i in std.num.max(x, g.x)..std.num.min(end, g.x + g.n.to_i32()) {
+                        let v = run_at(t.spans, g, i)
+                        if v == 0 || v == 255 { continue }
+                        part = geo.IRect { x0: std.num.min(part.x0, i), y0: std.num.min(part.y0, y), x1: std.num.max(part.x1, i + 1), y1: std.num.max(part.y1, y + 1) }
+                    }
                 }
             }
-            x = to
-            if x0 >= x1 || y0 >= y1 { continue }
-            any = true
-            let part = geo.IRect { x0: m.box.x0 + x0.to_i32(), y0: y0, x1: m.box.x0 + x1.to_i32(), y1: y1 }
+            x = end
+            if part.x0 >= part.x1 || part.y0 >= part.y1 { continue }
             let wide = part.w().to_u64()
-            let share = rast.Mask { box: part, data: [] }
-            for y in y0..y1 {
-                let r = row_at(m.box, part.x0, y)
-                for i in 0..wide { let v = m.data[r + i]; share.data.push(v) }
+            let share = rast.Mask { box: part, data: Vec.zeroed_u8(wide * part.h().to_u64()) }
+            for y in part.y0..part.y1 {
+                let r = (y - b.y0).to_u64()
+                for k in t.spans.rows[r]..t.spans.rows[r + 1] {
+                    let g = t.spans.runs[k.to_u64()]
+                    for i in std.num.max(part.x0, g.x)..std.num.min(part.x1, g.x + g.n.to_i32()) { share.data[row_at(part, i, y)] = run_at(t.spans, g, i) }
+                }
             }
             w.shares.push(Share { scene: scene, owner: q.clip, mask: move share })
             let order: Vec<u32> = [i for i in q.from..q.to]
             let l = Layer.clear(part)
             replay(book, scene, order, mut l, mut w)
-            let _ = w.shares.try_pop()
-            for y in y0..y1 {
-                let s = row_at(m.box, part.x0, y)
-                let a = row_at(part, part.x0, y) * 4
-                let d = row_at(box, part.x0, y) * 4
+            let .Some(own) = w.shares.try_pop() else { break }
+            for y in part.y0..part.y1 {
+                let r = (y - box.y0).to_u64()
+                let a = row_at(part, part.x0, y)
+                let d = row_at(box, part.x0, y)
                 for i in 0..wide {
-                    let v = m.data[s + i]
+                    let v = own.mask.data[a + i]
                     if v == 0 || v == 255 { continue }
                     let k = v.to_f32() / 255.0f32
-                    for j in 0..4u64 { sum[d + i * 4 + j] += l.px[a + i * 4 + j] * k }
+                    for j in 0..4u64 { t.sum[(d + i) * 4 + j] += l.px[(a + i) * 4 + j] * k }
                 }
+                let c = (part.x0 - box.x0).to_u64()
+                t.from[r] = std.num.min(t.from[r], c)
+                t.to[r] = std.num.max(t.to[r], c + wide)
             }
         }
     }
-    if !any { return }
-    let n = box.w().to_u64()
-    for y in box.y0..box.y1 {
-        let r = row_at(box, box.x0, y) * 4
-        let at = row_at(layer.box, box.x0, y) * 4
-        let src = sum.view_of()[r..r + n * 4]
-        row_source(mut layer.px.items.slice_mut(at, at + n * 4), src, [], 1.0, .Normal)
-        if !layer.alone.is_empty() { row_source(mut layer.alone.items.slice_mut(at, at + n * 4), src, [], 1.0, .Normal) }
-        if !layer.form.is_empty() { for i in 0..n { let f = layer.form[at / 4 + i]; layer.form[at / 4 + i] = f + src[i * 4 + 3] * (1.0f32 - f) } }
+    for r in 0..h {
+        if t.from[r] >= t.to[r] { continue }
+        let len = (t.to[r] - t.from[r]) * 4
+        let a = (r * n + t.from[r]) * 4
+        let at = (row_at(layer.box, box.x0, box.y0 + r.to_i32()) + t.from[r]) * 4
+        let src = t.sum.slice_mut(a, a + len)
+        row_source(mut layer.px.items.slice_mut(at, at + len), src, [], 1.0, .Normal)
+        if !layer.alone.is_empty() { row_source(mut layer.alone.items.slice_mut(at, at + len), src, [], 1.0, .Normal) }
+        if !layer.form.is_empty() { for i in 0..len / 4 { let f = layer.form[at / 4 + i]; layer.form[at / 4 + i] = f + src[i * 4 + 3] * (1.0f32 - f) } }
+        std.slice.fill(mut src, 0.0f32)
     }
+    w.needle = move t
 }
+
+/// Coverage of column `x` in run `g`.
+@inline fn run_at(s: rast.Spans, g: rast.Run, x: i32) -> u8 { if g.kind is .Mixed { s.data[g.at.to_u64() + (x - g.x).to_u64()] } else { g.alpha } }
