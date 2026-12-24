@@ -390,8 +390,8 @@ pub fn Program.follow(p: Program, from: u64, n: u64, mut ws: Work) {
 }
 
 /// Reusable memory for running programs; one per thread.
-pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv stay: Vec<u32>, priv done: Vec<u32>, priv keys: Vec<Cycle>, priv open: Vec<u32>, priv point: Vec<f64> }
-pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], stay: [], done: [], keys: [], open: [], point: [] } }
+pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv stay: Vec<u32>, priv done: Vec<u32>, priv keys: Vec<Cycle>, priv open: Vec<u32>, priv spots: Vec<u32>, priv mid: Vec<f32>, priv rgb: Vec<f32>, priv point: Vec<f64> }
+pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], stay: [], done: [], keys: [], open: [], spots: [], mid: [], rgb: [], point: [] } }
 
 /// Is this program run by native code, at least in part?
 pub fn Program.is_native(p: Program) -> bool { p.native != 0 }
@@ -449,7 +449,7 @@ pub fn Program.run(p: Program, xs: [f64], n: u64, mut ws: Work, mut out: Vec<f64
     p.collect(n, ws, mut out)
 }
 /// Runs steps from..to over `n` lanes.
-priv fn Program.walk(p: Program, from: u64, to: u64, n: u64, mut ws: Work) needs { Jit } {
+pub fn Program.walk(p: Program, from: u64, to: u64, n: u64, mut ws: Work) needs { Jit } {
     for i in from..to {
         let s = p.steps[i]
         match s.op {
@@ -463,7 +463,7 @@ priv fn Program.walk(p: Program, from: u64, to: u64, n: u64, mut ws: Work) needs
     }
 }
 /// Runs the loop of step `s` for `total` rounds, or `limit` or a few more: see [[Program.spin]].
-priv fn Program.loop_step(p: Program, s: Step, total: u64, limit: u64, n: u64, mut ws: Work) -> u64 needs { Jit } {
+pub fn Program.loop_step(p: Program, s: Step, total: u64, limit: u64, n: u64, mut ws: Work) -> u64 needs { Jit } {
     let l = p.loops.get_view(s.a.to_u64())
     let .Some(l) = l else { return 0 }
     p.spin(l, p.binds[s.b.to_u64()..], total, limit, n, mut ws)

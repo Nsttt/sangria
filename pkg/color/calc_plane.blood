@@ -1,0 +1,200 @@
+/// Type 1 shadings of long calculators: the pixels of a job straight from their coordinates to their colors, without lists in
+/// between, and the points that go on for much longer than their neighbors gathered into jobs of their own.
+namespace color
+
+/// Points that go on for long, per job.
+const PL_POOL: u64 = 240
+
+/// Where the pixels are: `k` takes pixel centers of `box` to the domain `d`, and `limits` is the /Domain of the function.
+pub struct Field { k: geo.Mat, box: geo.IRect, d: [f64; 4], limits: Vec<f64>, range: Vec<f64>, plain: bool }
+
+/// Points whose loop was left halfway: their pixels, `regs` values each, and the rounds that all of them have left.
+pub struct Strays { pixels: Vec<u32>, lanes: Vec<f64>, left: u64 }
+
+/// Puts the coordinates of pixels first..first + n that lie in the domain in the first two places of the program. `ws.spots`
+/// gets which they are, unless it is all of them.
+@overflow(wrap) priv fn Program.place_field(p: Program, f: Field, first: u64, n: u64, mut ws: Work) -> u64 {
+    if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
+    let w = f.box.w().to_u64()
+    let ax = offset_of(0).to_u64()
+    let ay = offset_of(1).to_u64()
+    let i: u64 = 0
+    let good = true
+    while i < n {
+        let q = first + i
+        let col = q % w
+        let len = std.num.min(w - col, n - i)
+        let y = f.box.y0.to_f64() + (q / w).to_f64() + 0.5
+        let x0 = f.box.x0.to_f64()
+        let cy = f.k.c * y
+        let dy = f.k.d * y
+        for j in 0..len {
+            let x = x0 + (col + j).to_f64() + 0.5
+            let u = f.k.a * x + cy + f.k.e
+            let v = f.k.b * x + dy + f.k.f
+            ws.mem[ax + i + j] = u
+            ws.mem[ay + i + j] = v
+            if !(u >= f.d[0] && u <= f.d[1] && v >= f.d[2] && v <= f.d[3]) { good = false }
+        }
+        i += len
+    }
+    ws.spots.clear()
+    let m = n
+    if !good {
+        m = 0
+        for j in 0..n {
+            let u = ws.mem[ax + j]
+            let v = ws.mem[ay + j]
+            if u >= f.d[0] && u <= f.d[1] && v >= f.d[2] && v <= f.d[3] {
+                ws.mem[ax + m] = u
+                ws.mem[ay + m] = v
+                ws.spots.push(j.to_u32())
+                m += 1
+            }
+        }
+    }
+    if !f.plain {
+        for j in 0..m {
+            ws.mem[ax + j] = bound(ws.mem[ax + j], f.limits, 0)
+            ws.mem[ay + j] = bound(ws.mem[ay + j], f.limits, 1)
+        }
+    }
+    m
+}
+/// Is the domain of the shading inside that of the function? Then no coordinate needs clamping.
+pub fn Field.of(k: geo.Mat, box: geo.IRect, d: [f64; 4], limits: [f64], range: [f64]) -> Field {
+    let plain = limits.len() >= 4 && limits[0] <= d[0] && limits[1] >= d[1] && limits[2] <= d[2] && limits[3] >= d[3]
+    Field { k: k, box: box, d: d, limits: limits.to_vec(), range: range.to_vec(), plain: plain }
+}
+
+/// Turns the results of the `m` lanes into colors, 4 floats per pixel. Lane j is pixel `ws.spots[j]`, or j without a list.
+@overflow(wrap) priv fn Program.color_lanes(p: Program, f: Field, space: Space, m: u64, mut ws: Work, mut out: [f32]) {
+    if m == 0 { return }
+    let outputs = p.results.len()
+    ws.mid.clear()
+    for j in 0..outputs {
+        let r = p.results[j]
+        let at = offset_of(if r.v == NONE { 0 } else { r.v }).to_u64()
+        // The same as `bound` with its limits, but for a range that means nothing.
+        let known = 2 * j + 1 < f.range.len() && f.range[2 * j] <= f.range[2 * j + 1]
+        if r.v == NONE {
+            let v = bound(r.k, f.range, j).to_f32()
+            for _ in 0..m { ws.mid.push(v) }
+        } else if known {
+            let lo = f.range[2 * j]
+            let hi = f.range[2 * j + 1]
+            for v in ws.mem.view_of()[at..at + m] {
+                let x = v + 0.0
+                ws.mid.push((if x > lo { if x < hi { x } else { hi } } else { lo }).to_f32())
+            }
+        } else {
+            for i in 0..m { ws.mid.push(bound(ws.mem[at + i] + 0.0, f.range, j).to_f32()) }
+        }
+    }
+    pad_zeros(mut ws.mid, space.comps().to_u64() * m)
+    space.rgb_many(ws.mid, m, mut ws.rgb)
+    let all = ws.spots.is_empty()
+    let r = ws.rgb.view_of()[0..m]
+    let g = ws.rgb.view_of()[m..2 * m]
+    let b = ws.rgb.view_of()[2 * m..3 * m]
+    for j in 0..m {
+        let i = (if all { j } else { ws.spots[j].to_u64() }) * 4
+        std.simd.f32x4.from_array([r[j], g[j], b[j], 1.0]).store_slice(mut out, i)
+    }
+}
+
+/// The step with the last loop of a program, if it is long and nothing after it needs time.
+pub fn Program.long_loop(p: Program) -> Option<u64> {
+    let i = p.steps.len()
+    while i > 0 {
+        i -= 1
+        if p.steps[i].op == S_LOOP { return if p.steps[i].c.to_u64() >= 4 * SP_PATIENCE { .Some(i) } else { .None } }
+        if p.steps[i].op == S_KERNEL || p.steps[i].op == S_SHAPE { return .None }
+    }
+    .None
+}
+
+/// Colors of pixels first..first + out.len() / 4 of the field; `strays` takes the points that need many more rounds.
+pub fn Program.paint_field(p: Program, f: Field, space: Space, first: u64, mut ws: Work, mut out: [f32], mut strays: Strays) needs { Jit } {
+    let n = out.len() / 4
+    if n == 0 || n > BATCH || p.inputs != 2 { return }
+    let m = p.place_field(f, first, n, mut ws)
+    if m == 0 { return }
+    ws.fast = p.native != 0 && Jit.on()
+    if p.long_loop() is .Some(at) {
+        p.walk(0, at, m, mut ws)
+        let left = p.loop_step(p.steps[at], p.steps[at].c.to_u64(), SP_PATIENCE, m, mut ws)
+        strays.left = std.num.max(strays.left, left)
+        for i in ws.open {
+            strays.pixels.push((first + (if ws.spots.is_empty() { i.to_u64() } else { ws.spots[i.to_u64()].to_u64() })).to_u32())
+            for v in 0..p.regs { strays.lanes.push(ws.mem[offset_of(v).to_u64() + i.to_u64()]) }
+        }
+        p.walk(at + 1, p.steps.len(), m, mut ws)
+    } else {
+        p.walk(0, p.steps.len(), m, mut ws)
+    }
+    p.color_lanes(f, space, m, mut ws, mut out)
+}
+/// Finishes points from..to of `strays`: 4 floats each.
+pub fn Program.paint_strays(p: Program, f: Field, space: Space, strays: Strays, from: u64, to: u64, mut ws: Work) -> Vec<f32> needs { Jit } {
+    let m = to - from
+    let out: Vec<f32> = Vec.filled(4 * m, 0.0)
+    let .Some(at) = p.long_loop() else { return out }
+    if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
+    ws.fast = p.native != 0 && Jit.on()
+    let regs = p.regs.to_u64()
+    for v in 0..regs { for i in 0..m { ws.mem[offset_of(v.to_u32()).to_u64() + i] = strays.lanes[(from + i) * regs + v] } }
+    let _ = p.loop_step(p.steps[at], strays.left, std.u64.MAX, m, mut ws)
+    p.walk(at + 1, p.steps.len(), m, mut ws)
+    ws.spots.clear()
+    p.color_lanes(f, space, m, mut ws, mut out)
+    out
+}
+
+/// `pool` lends each job the memory of an earlier one, and `lost` gathers the points left halfway.
+priv fn Program.field_job(p: Program, f: Field, space: Space, first: u64, pool: Mutex<Vec<Work>>, lost: Mutex<Strays>, mut out: [f32]) needs { Jit } {
+    let ws = pool.with({ mut v => v.try_pop() }) ?? Work.new()
+    let mine = Strays { pixels: [], lanes: [], left: 0 }
+    p.paint_field(f, space, first, mut ws, mut out, mut mine)
+    if !mine.pixels.is_empty() {
+        lost.with { mut l =>
+            l.pixels.append_copy(mine.pixels)
+            l.lanes.append_copy(mine.lanes)
+            l.left = mine.left
+        }
+    }
+    give_back(pool, move ws)
+}
+priv fn Program.stray_job(p: Program, f: Field, space: Space, strays: Strays, from: u64, pool: Mutex<Vec<Work>>) -> Vec<f32> needs { Jit } {
+    let ws = pool.with({ mut v => v.try_pop() }) ?? Work.new()
+    let c = p.paint_strays(f, space, strays, from, std.num.min(from + PL_POOL, strays.pixels.len()), mut ws)
+    give_back(pool, move ws)
+    c
+}
+/// The colors of the whole `box` for a function that is one long calculator with native code, sharing the work.
+pub fn Shading.plane_of_program(s: Shading, k: geo.Mat, box: geo.IRect, prog: Program, domain: [f64], range: [f64], mut out: Vec<f32>) needs { std.tasks.Tasks, Jit } {
+    let d: [f64; 4] = if s.geometry is .Plane { domain: x, .. } { x } else { [0.0, 1.0, 0.0, 1.0] }
+    let f = Field.of(k, box, d, domain, range)
+    let none: Vec<Work> = []
+    let pool = Mutex.new(move none)
+    let lost = Mutex.new(Strays { pixels: [], lanes: [], left: 0 })
+    let load: u64 = if prog.long_loop() is .Some(_) || prog.weight() < 100_000 { BATCH } else { 512 }
+    std.tasks.par_for_chunks_mut(mut out, 4 * load, { job, mut part =>
+        prog.field_job(f, s.space, job * load, pool, lost, mut part)
+    })
+    let strays = Mutex.into_inner(move lost)
+    let jobs: Vec<u64> = []
+    while jobs.len() * PL_POOL < strays.pixels.len() { jobs.push(jobs.len() * PL_POOL) }
+    let parts = std.tasks.par_map_dynamic(jobs, 1, { from => prog.stray_job(f, s.space, strays, from, pool) })
+    for j in 0..parts.len() {
+        for i in 0..parts[j].len() / 4 {
+            let at = strays.pixels[jobs[j] + i].to_u64() * 4
+            for c in 0..4u64 { out[at + c] = parts[j][4 * i + c] }
+        }
+    }
+    let _ = Mutex.into_inner(move pool)
+}
+/// Can its points be painted from their coordinates directly?
+pub fn Program.takes_field(p: Program) -> bool { p.native != 0 && p.inputs == 2 && p.tokens is .None && p.steps.len() > 0 }
+/// About how many operations each point takes, without counting loops.
+priv fn Program.weight(p: Program) -> u64 { p.stream.len() }
