@@ -42,6 +42,17 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     if todo.is_empty() { return }
     let work: u64 = 0
     for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }
+    // Huge paths one by one, each by all the workers.
+    if work >= HEAP_MIN && todo.len() < 256 {
+        for i in 0..todo.len() {
+            if todo[i].font != NONE || !(todo[i].pen is .None) || todo[i].path.ops.len() < HEAP_MIN { continue }
+            c.place(todo[i].at, Flat { edges: flat_heap(todo[i].path, todo[i].m, todo[i].view), alpha: 1.0 })
+            // Nothing left to do for it below.
+            todo[i].path = geo.Path.new()
+            todo[i].at = NONE
+        }
+        todo.retain { q => q.at != NONE }
+    }
     if todo.len() < LAZY_MIN && work < 4096 {
         for q in todo { let r = if q.font == NONE { flat_ink(q.path, q) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q) }; c.place(q.at, move r) }
         return

@@ -95,3 +95,33 @@ test "a content unpacked in stretches gives the same tapes wherever they are cut
         }
     }
 }
+
+test "a path flattened in pieces covers what it covers whole" {
+    provide { std.tasks.PoolTasks } {
+        let x: u64 = 4099
+        let p = geo.Path.new()
+        let k: u64 = 0
+        // Contours of every size, most of them not closed, some with curves, crossing each other everywhere.
+        while p.ops.len() < 150_000 {
+            let n = 2 + draw_lots(mut x, if k % 50 == 0 { 9000 } else { 6 })
+            k += 1
+            p.move_to(draw_lots(mut x, 640).to_f64() / 10.0, draw_lots(mut x, 640).to_f64() / 10.0)
+            for i in 0..n {
+                if i % 7 == 3 { p.cubic_to(draw_lots(mut x, 64).to_f64(), 9.0, 7.5, draw_lots(mut x, 64).to_f64(), 30.0, 31.5) } else { p.line_to(draw_lots(mut x, 640).to_f64() / 10.0, draw_lots(mut x, 640).to_f64() / 10.0) }
+            }
+            if k % 3 == 0 { p.close() }
+        }
+        let view = geo.IRect { x0: -4, y0: -4, x1: 68, y1: 68 }
+        let a = flat_heap(p, geo.Mat.identity(), view)
+        let b = rast.flatten_in(p, geo.Mat.identity(), TOL, view)
+        assert a.lines.len() == b.lines.len() && a.box == b.box && a.keys.len() * 4 == a.lines.len() && a.bins.len() > b.bins.len()
+        let s = rast.Scratch.new()
+        let m = rast.Mask.new()
+        let n = rast.Mask.new()
+        for rule in [rast.Rule.EvenOdd, rast.Rule.NonZero] {
+            rast.fill(a, rule, geo.IRect { y0: 16, x1: 24, y1: 24 }, true, mut s, mut m)
+            rast.fill(b, rule, geo.IRect { y0: 16, x1: 24, y1: 24 }, true, mut s, mut n)
+            for i in 0..m.data.len() { assert std.num.max(m.data[i], n.data[i]) - std.num.min(m.data[i], n.data[i]) <= 1 }
+        }
+    }
+}

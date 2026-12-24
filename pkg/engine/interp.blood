@@ -852,8 +852,22 @@ fn Ctx.play(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, t
     let peel: u64 = 0
     let size: u64 = 0
     let v = t.nums.view_of()
-    for op in t.ops {
-        if op == T_LINE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; if f.path.is_empty() { f.start = [x, y]; f.path.move_to(x, y) } else { f.path.line_to(x, y) } }
+    let oi: u64 = 0
+    while oi < t.ops.len() {
+        let op = t.ops[oi]
+        oi += 1
+        if op == T_LINE && !f.path.is_empty() {
+            // Long stretches of lines go in together.
+            let e = oi
+            while e < t.ops.len() && t.ops[e] == T_LINE { e += 1 }
+            let n = e - oi + 1
+            for _ in 0..n { f.path.ops.push(geo.LINE) }
+            for q in v[k..k + n * 2] { f.path.pts.push(q) }
+            k += n * 2
+            f.cur = [v[k - 2], v[k - 1]]
+            oi = e
+        }
+        else if op == T_LINE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; if f.path.is_empty() { f.start = [x, y]; f.path.move_to(x, y) } else { f.path.line_to(x, y) } }
         else if op == T_MOVE { let x = v[k]; let y = v[k + 1]; k += 2; f.cur = [x, y]; f.start = [x, y]; f.path.move_to(x, y) }
         else if op == T_CURVE {
             if f.path.is_empty() { f.start = [v[k], v[k + 1]]; f.path.move_to(v[k], v[k + 1]) }
