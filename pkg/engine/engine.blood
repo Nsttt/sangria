@@ -56,6 +56,7 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, pla
     let s = State { ctm: m, clip_box: geo.IRect { x1: wpx.to_i32(), y1: hpx.to_i32() } }
     c.base = m
     c.size = [wpx, hpx]
+    c.zoom = fine.to_f64()
     c.deadline = t0 + time_for(std.u64.MAX / 64)
     c.book.deadline = t0 + MAX_DRAW_NS
     c.settle_by = t0 + MAX_DRAW_NS - 5_000_000_000
@@ -63,6 +64,7 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32, t0: u64, pla
         c = Ctx.new()
         c.base = m
         c.size = [wpx, hpx]
+        c.zoom = fine.to_f64()
         let all = if plain { [] } else { reels(mut d, p.obj) }
         let src: Vec<u8> = if all.is_empty() { contents(mut d, p.obj) } else { [] }
         let size = src.len()

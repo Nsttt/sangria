@@ -1,0 +1,45 @@
+/// What the audit broke (see AUDIT.md), so that it stays mended.
+namespace engine
+
+fn text_left(m: Scan) -> Vec<u8> {
+    let text: Vec<u8> = []
+    for p in m.parts { if p is .Text(t) { text.push_bytes(t) } }
+    text
+}
+
+test "a color set by components keeps the operator that picked its space" {
+    // The rectangle is too big for a film, so the ordinary interpreter gets it with the state operators it needs.
+    for (src, want) in [("0.5 g q 1 0 0 rg 0 0 1 sc 2 2 40 30 re f Q\n", "1 0 0 rg  0 0 1 sc"), ("q /DeviceCMYK CS 0 0 1 0 SC 1 G .5 SC 2 2 40 30 re S Q\n", "1 G  .5 SC")] {
+        let m = scanned(std.bytes.of_str(src))
+        assert m.bad == 0
+        let t = text_left(m)
+        assert std.bytes.find(t, 0, t.len(), std.bytes.of_str(want)) < t.len()
+    }
+}
+
+fn dashed_lines(n: u64, period: f64) -> Vec<Pending> {
+    let out: Vec<Pending> = []
+    for i in 0..n {
+        let p = geo.Path.new()
+        p.move_to(0.0, i.to_f64()); p.line_to(1000.0, i.to_f64())
+        out.push(Pending { at: 0, path: move p, m: geo.Mat.identity(), view: geo.IRect { x1: 1000, y1: 1000 }, pen: .Some(rast.Stroke { width: 2.0, dash: [period * 0.5, period * 0.5] }) })
+    }
+    out
+}
+fn blurred(v: Vec<Pending>) -> bool { let f = flat_ink(v[0].path, v[0], 0); f.alpha < 1.0 }
+
+test "many lines of fine dashes are blurred together, a few are cut, and seen dashes always are" {
+    let one = dashed_lines(3, 0.02)
+    tame_dashes(mut one, 1.0)
+    assert !blurred(one)
+    let many = dashed_lines(300, 0.02)
+    tame_dashes(mut many, 1.0)
+    assert blurred(many)
+    let seen = dashed_lines(3000, 0.2)
+    tame_dashes(mut seen, 1.0)
+    assert !blurred(seen)
+    // On a surface finer than the page the same pattern is as unseen as on the page.
+    let fine = dashed_lines(3, 0.05)
+    tame_dashes(mut fine, 8.0)
+    assert blurred(fine)
+}

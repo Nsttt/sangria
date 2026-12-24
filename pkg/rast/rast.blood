@@ -13,7 +13,7 @@ namespace rast
 @derive(Copy, Eq) pub enum Rule { NonZero, EvenOdd }
 @derive(Copy, Eq) pub enum Cap { Butt, Round, Square }
 @derive(Copy, Eq) pub enum Join { Miter, Round, Bevel }
-pub struct Stroke { pub width: f64 = 1.0, pub cap: Cap = .Butt, pub join: Join = .Miter, pub miter: f64 = 10.0, pub dash: Vec<f64> = [], pub phase: f64 = 0.0 }
+pub struct Stroke { pub width: f64 = 1.0, pub cap: Cap = .Butt, pub join: Join = .Miter, pub miter: f64 = 10.0, pub dash: Vec<f64> = [], pub phase: f64 = 0.0, pub fine: f64 = FINE }
 
 /// 8-bit coverage for the pixels of `box`, row by row, `box.w()` wide.
 pub struct Mask { pub box: geo.IRect, pub data: Vec<u8> }

@@ -48,6 +48,8 @@ pub struct Ctx {
     items: Vec<Item>,
     /// Pixels of the surface being drawn.
     size: [u32; 2] = [0, 0],
+    /// Pixels of the surface to one of the page, each way.
+    zoom: f64 = 1.0,
     pending: Vec<Pending> = [],
     /// Shapes whose coverage is a share of what their edges say.
     faint: Map<u32, f32>,
