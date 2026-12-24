@@ -236,7 +236,7 @@ fn Ctx.repeat(mut c: Ctx, mut d: cos.Doc, it: Item, g: Motif, inv: geo.Mat, dw: 
     let soft = (at, stir([ex.0, ex.1, ey.0, ey.1, p.0, p.1]))
     let k = c.softened.get_cloned(soft) ?? NONE
     if k == NONE {
-        if c.cell_px > CELL_POOL {
+        if c.cell_px > CELL_POOL * 2 {
             c.book.sources.push(.Tile(TileUse { texture: at, inv: texels, taps: 4, tint: tint }))
             c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
             return
