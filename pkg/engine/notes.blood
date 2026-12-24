@@ -1,0 +1,241 @@
+/// Annotations and form fields that come without an appearance stream (ISO 32000-1, 12.5.6 and 12.7.3.3): a short content
+/// stream is written for each and goes through the ordinary interpreter.
+namespace engine
+
+/// Characters all the fields of a page may show.
+const NOTE_TEXT: u64 = 200_000
+/// Bytes of content one of them may take: a file can name the same long list again and again.
+const NOTE_CONTENT: u64 = 4_194_304
+
+/// What the interactive form of the document lends to its fields.
+struct NoteForm { looked: bool = false, dict: cos.Obj = .Null, fonts: cos.Obj = .Null, again: bool = false, left: u64 = NOTE_TEXT, written: u64 = 0 }
+
+fn NoteForm.look(mut n: NoteForm, mut d: cos.Doc) {
+    if n.looked { return }
+    n.looked = true
+    let root = d.get(d.trailer, "Root")
+    n.dict = d.get(root, "AcroForm")
+    let dr = d.get(n.dict, "DR")
+    n.fonts = d.get(dr, "Font")
+    n.again = flag_of(mut d, n.dict, "NeedAppearances", false)
+}
+
+/// Does the document ask for the text of field `a` to be drawn anew?
+fn NoteForm.renew(mut n: NoteForm, mut d: cos.Doc, a: cos.Obj) -> bool {
+    n.look(mut d)
+    if !n.again { return false }
+    let ft = note_value(mut d, n, a, "FT")
+    let k = d.name(ft)
+    k == "Tx" || k == "Ch"
+}
+
+/// A number with four decimals and the space after it.
+fn note_num(mut b: std.bytes.Bytes, x: f64) {
+    let v = std.f64.clamp(x, -1.0e9, 1.0e9)
+    if !std.f64.is_finite(v) { v = 0.0 }
+    let u = std.f64.floor(std.f64.abs(v) * 10000.0 + 0.5).to_u64()
+    if v < 0.0 && u > 0 { b.push_byte('-') }
+    b.push_u64(u / 10000)
+    b.push_byte('.')
+    let r = u % 10000
+    for k in [1000u64, 100, 10, 1] { b.push_byte('0' + ((r / k) % 10).to_u8()) }
+    b.push_byte(' ')
+}
+fn note_op(mut b: std.bytes.Bytes, v: [f64], op: str) { for x in v { note_num(mut b, x) }; b.push_str(op); b.push_byte(10) }
+
+/// Sets the color that `key` of `o` holds: one, three or four numbers. False when it has none.
+fn note_color(mut d: cos.Doc, mut b: std.bytes.Bytes, o: cos.Obj, key: str, line: bool) -> bool {
+    let v = numbers(mut d, o, key)
+    let op = match v.len() { 1 => if line { "G" } else { "g" }, 3 => if line { "RG" } else { "rg" }, 4 => if line { "K" } else { "k" }, _ => "" }
+    if op.is_empty() { return false }
+    note_op(mut b, v, op)
+    true
+}
+
+/// Width and dashes of the border.
+fn note_border(mut d: cos.Doc, a: cos.Obj) -> (f64, Vec<f64>) {
+    let bs = d.get(a, "BS")
+    if is_dict(bs) {
+        let st = d.get(bs, "S")
+        let dash: Vec<f64> = []
+        if d.name(st) == "D" { dash = numbers(mut d, bs, "D"); if dash.is_empty() { dash = [3.0] } }
+        return (std.f64.max(0.0, number_of(mut d, bs, "W", 1.0)), move dash)
+    }
+    let bo = d.get(a, "Border")
+    if d.arr_len(bo) >= 3 { let w = d.at(bo, 2); return (std.f64.max(0.0, d.num(w) ?? 1.0), []) }
+    (1.0, [])
+}
+fn note_pen(mut b: std.bytes.Bytes, w: f64, dash: Vec<f64>) {
+    note_op(mut b, [w], "w")
+    if !dash.is_empty() { b.push_str("[ "); for x in dash { note_num(mut b, x) }; b.push_str("] 0 d\n") }
+}
+
+/// The four corners of each marked piece of text: upper left, upper right, lower left, lower right.
+fn note_quads(mut d: cos.Doc, a: cos.Obj, r: geo.Rect) -> Vec<[f64; 8]> {
+    let v = numbers(mut d, a, "QuadPoints")
+    let out: Vec<[f64; 8]> = []
+    let i: u64 = 0
+    while i + 8 <= v.len() && out.len() < 100_000 {
+        let q: [f64; 8] = [v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7]]
+        // The standard says around the corners, but everybody writes both edges from left to right.
+        if (q[2] - q[0]) * (q[6] - q[4]) + (q[3] - q[1]) * (q[7] - q[5]) < 0.0 { q = [q[0], q[1], q[2], q[3], q[6], q[7], q[4], q[5]] }
+        if std.f64.abs(q[2] - q[0]) > std.f64.abs(q[3] - q[1]) && q[1] + q[3] < q[5] + q[7] { q = [q[4], q[5], q[6], q[7], q[0], q[1], q[2], q[3]] }
+        out.push(q)
+        i += 8
+    }
+    if out.is_empty() { out.push([r.x0, r.y1, r.x1, r.y1, r.x0, r.y0, r.x1, r.y0]) }
+    out
+}
+
+/// Four Bezier curves around the ellipse in a box.
+fn note_ellipse(mut b: std.bytes.Bytes, r: geo.Rect) {
+    let k = 0.5522847498
+    let x = (r.x0 + r.x1) / 2.0
+    let y = (r.y0 + r.y1) / 2.0
+    let u = (r.x1 - r.x0) / 2.0
+    let v = (r.y1 - r.y0) / 2.0
+    note_op(mut b, [x + u, y], "m")
+    note_op(mut b, [x + u, y + v * k, x + u * k, y + v, x, y + v], "c")
+    note_op(mut b, [x - u * k, y + v, x - u, y + v * k, x - u, y], "c")
+    note_op(mut b, [x - u, y - v * k, x - u * k, y - v, x, y - v], "c")
+    note_op(mut b, [x + u * k, y - v, x + u, y - v * k, x + u, y], "c")
+    b.push_str("h ")
+}
+
+/// The end at (x, y) of a line that comes along (ux, uy), a unit vector.
+fn note_ending(mut b: std.bytes.Bytes, kind: str, x: f64, y: f64, ux: f64, uy: f64, w: f64, paint: str) {
+    let z = 4.0 + w * 4.0
+    let open = kind == "OpenArrow" || kind == "ROpenArrow"
+    if open || kind == "ClosedArrow" || kind == "RClosedArrow" {
+        let s = if kind == "ROpenArrow" || kind == "RClosedArrow" { -z } else { z }
+        note_op(mut b, [x - s * (ux * 0.866 - uy * 0.5), y - s * (uy * 0.866 + ux * 0.5)], "m")
+        note_op(mut b, [x, y], "l")
+        note_op(mut b, [x - s * (ux * 0.866 + uy * 0.5), y - s * (uy * 0.866 - ux * 0.5)], "l")
+        b.push_str(if open { "S\n" } else { "h " })
+        if !open { b.push_str(paint) }
+        return
+    }
+    let h = z / 2.0
+    if kind == "Butt" || kind == "Slash" {
+        let (px, py) = if kind == "Butt" { (-uy, ux) } else { (ux * 0.5 - uy * 0.866, uy * 0.5 + ux * 0.866) }
+        note_op(mut b, [x - px * h, y - py * h], "m")
+        note_op(mut b, [x + px * h, y + py * h], "l")
+        b.push_str("S\n")
+        return
+    }
+    if kind == "Square" { note_op(mut b, [x - h, y - h, z, z], "re") }
+    else if kind == "Circle" { note_ellipse(mut b, geo.Rect { x0: x - h, y0: y - h, x1: x + h, y1: y + h }) }
+    else if kind == "Diamond" { note_op(mut b, [x - h, y], "m"); note_op(mut b, [x, y + h], "l"); note_op(mut b, [x + h, y], "l"); note_op(mut b, [x, y - h], "l"); b.push_str("h ") }
+    else { return }
+    b.push_str(paint)
+}
+
+/// Endings of a line or polyline through `v`.
+fn note_endings(mut d: cos.Doc, mut b: std.bytes.Bytes, a: cos.Obj, v: Vec<f64>, w: f64) {
+    let le = d.get(a, "LE")
+    let n = v.len()
+    if d.arr_len(le) < 2 || n < 4 { return }
+    let paint = if note_color(mut d, mut b, a, "IC", false) { "B\n" } else { "S\n" }
+    for e in 0..2u64 {
+        let k = d.at(le, e)
+        let (x, y, fx, fy) = if e == 0 { (v[0], v[1], v[2], v[3]) } else { (v[n - 2], v[n - 1], v[n - 4], v[n - 3]) }
+        let m = ((x - fx) * (x - fx) + (y - fy) * (y - fy)).sqrt()
+        if m > 0.0 { let name = d.name(k); note_ending(mut b, name, x, y, (x - fx) / m, (y - fy) / m, w, paint) }
+    }
+}
+
+/// Draws annotation `a`, of subtype `kind`, that has no appearance to draw; `r` is its /Rect and `s0` the state of the page.
+fn Ctx.note(mut c: Ctx, mut d: cos.Doc, mut form: NoteForm, a: cos.Obj, kind: str, r: geo.Rect, s0: State) needs { std.tasks.Tasks, std.sys.Fs } {
+    // All of them together may take a few times what the file has.
+    if c.late() || form.written > NOTE_CONTENT * 4 + d.data.len() * 2 { return }
+    if kind == "Widget" || kind == "FreeText" { c.note_field(mut d, mut form, a, kind, r, s0); return }
+    let b = std.bytes.Bytes.new()
+    let s = s0
+    let ca = std.f64.clamp(number_of(mut d, a, "CA", 1.0), 0.0, 1.0).to_f32()
+    s.fill_alpha = ca
+    s.line_alpha = ca
+    let (w, dash) = note_border(mut d, a)
+    if kind == "Highlight" {
+        if !note_color(mut d, mut b, a, "C", false) { b.push_str("1 1 0 rg\n") }
+        for q in note_quads(mut d, a, r) {
+            note_op(mut b, q[0..2], "m")
+            note_op(mut b, q[2..4], "l")
+            note_op(mut b, q[6..8], "l")
+            note_op(mut b, q[4..6], "l")
+            b.push_str("h f\n")
+        }
+        s.blend = .Multiply
+    } else if kind == "Underline" || kind == "StrikeOut" || kind == "Squiggly" {
+        let _ = note_color(mut d, mut b, a, "C", true)
+        for q in note_quads(mut d, a, r) {
+            // Along the text and up from its lower edge.
+            let (ax, ay) = (q[6] - q[4], q[7] - q[5])
+            let (hx, hy) = (q[0] - q[4], q[1] - q[5])
+            let h = (hx * hx + hy * hy).sqrt()
+            let l = (ax * ax + ay * ay).sqrt()
+            if !(h > 0.0) || !(l > 0.0) { continue }
+            note_op(mut b, [h / 16.0], "w")
+            let k = if kind == "StrikeOut" { 0.42 } else { 0.07 }
+            let (x, y) = (q[4] + hx * k, q[5] + hy * k)
+            note_op(mut b, [x, y], "m")
+            if kind != "Squiggly" { note_op(mut b, [x + ax, y + ay], "l") } else {
+                let n = std.f64.clamp(std.f64.floor(l / (h / 6.0)), 1.0, 5000.0)
+                for i in 1..n.to_u64() + 1 {
+                    let t = i.to_f64() / n
+                    let u = if i % 2 == 1 { 0.09 } else { 0.0 }
+                    note_op(mut b, [x + ax * t + hx * u, y + ay * t + hy * u], "l")
+                }
+            }
+            b.push_str("S\n")
+        }
+    } else if kind == "Square" || kind == "Circle" {
+        let rd = numbers(mut d, a, "RD")
+        let q = r
+        if rd.len() >= 4 { q = geo.Rect { x0: r.x0 + rd[0], y0: r.y0 + rd[1], x1: r.x1 - rd[2], y1: r.y1 - rd[3] } }
+        let lines = note_color(mut d, mut b, a, "C", true) && w > 0.0
+        let fills = note_color(mut d, mut b, a, "IC", false)
+        q = geo.Rect { x0: q.x0 + w / 2.0, y0: q.y0 + w / 2.0, x1: q.x1 - w / 2.0, y1: q.y1 - w / 2.0 }
+        if !(q.x1 > q.x0) || !(q.y1 > q.y0) || !(lines || fills) { return }
+        note_pen(mut b, w, dash)
+        if kind == "Square" { note_op(mut b, [q.x0, q.y0, q.x1 - q.x0, q.y1 - q.y0], "re") } else { note_ellipse(mut b, q) }
+        b.push_str(if lines && fills { "B\n" } else if fills { "f\n" } else { "S\n" })
+    } else if kind == "Line" || kind == "PolyLine" || kind == "Polygon" {
+        let v = numbers(mut d, a, if kind == "Line" { "L" } else { "Vertices" })
+        if v.len() < 4 { return }
+        let lines = note_color(mut d, mut b, a, "C", true) || kind != "Polygon"
+        let fills = kind == "Polygon" && note_color(mut d, mut b, a, "IC", false)
+        if w == 0.0 { lines = false }
+        note_pen(mut b, w, dash)
+        let i: u64 = 0
+        while i + 1 < v.len() && b.len() < NOTE_CONTENT { note_op(mut b, [v[i], v[i + 1]], if i == 0 { "m" } else { "l" }); i += 2 }
+        if kind == "Polygon" { b.push_str("h ") }
+        b.push_str(if lines && fills { "B\n" } else if fills { "f\n" } else if lines { "S\n" } else { "n\n" })
+        if kind != "Polygon" && lines { note_endings(mut d, mut b, a, v, w) }
+    } else if kind == "Ink" {
+        let _ = note_color(mut d, mut b, a, "C", true)
+        if w == 0.0 { return }
+        note_pen(mut b, w, dash)
+        let list = d.get(a, "InkList")
+        for i in 0..std.num.min(d.arr_len(list), 100_000) {
+            if b.len() >= NOTE_CONTENT || c.late() { break }
+            let one = d.at(list, i)
+            let v = d.nums(one)
+            let k: u64 = 0
+            while k + 1 < v.len() && b.len() < NOTE_CONTENT { note_op(mut b, [v[k], v[k + 1]], if k == 0 { "m" } else { "l" }); k += 2 }
+            // A single point is a dot.
+            if v.len() == 2 { note_op(mut b, v, "l") }
+        }
+        b.push_str("1 J 1 j S\n")
+    } else if kind == "Text" {
+        // A note: a small sheet with lines, at the upper left corner.
+        let (x, y) = (r.x0, r.y1)
+        if !note_color(mut d, mut b, a, "C", false) { b.push_str("1 1 0 rg\n") }
+        b.push_str("0 G 1 w 1 j\n")
+        note_op(mut b, [x + 1.5, y - 18.5, 17.0, 17.0], "re")
+        b.push_str("B\n")
+        for i in 0..4u64 { note_op(mut b, [x + 5.0, y - 6.0 - i.to_f64() * 2.75], "m"); note_op(mut b, [x + 15.0, y - 6.0 - i.to_f64() * 2.75], "l") }
+        b.push_str("S\n")
+    }
+    form.written += b.len()
+    if !b.is_empty() { c.run(mut d, .Null, b, s, 1) }
+}

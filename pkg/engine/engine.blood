@@ -150,6 +150,7 @@ fn contents(mut d: cos.Doc, page: cos.Obj) -> Vec<u8> needs { std.tasks.Tasks, s
 /// Normal appearances of the visible annotations, on top of the page.
 fn annotations(mut c: Ctx, mut d: cos.Doc, page: cos.Obj, turn: i64, s: State) needs { std.tasks.Tasks, std.sys.Fs } {
     let list = d.get(page, "Annots")
+    let form = NoteForm {}
     for i in 0..std.num.min(d.arr_len(list), 20_000) {
         let a = d.at(list, i)
         if !is_dict(a) || c.stopped { continue }
@@ -157,7 +158,8 @@ fn annotations(mut c: Ctx, mut d: cos.Doc, page: cos.Obj, turn: i64, s: State) n
         // Hidden and NoView.
         if (flags & 2) != 0 || (flags & 32) != 0 { continue }
         let st = d.get(a, "Subtype")
-        if d.name(st) == "Popup" { continue }
+        let kind = d.name(st)
+        if kind == "Popup" { continue }
         let oc = d.get_raw(a, "OC")
         if !(oc is .Null) && !d.oc_visible(oc) { continue }
         let ap = d.get(a, "AP")
@@ -167,8 +169,9 @@ fn annotations(mut c: Ctx, mut d: cos.Doc, page: cos.Obj, turn: i64, s: State) n
             let n = d.name(on)
             f = if n.is_empty() { cos.Obj.Null } else { d.get(f, n) }
         }
-        if !(f is .Stream(_)) { continue }
         let rv = numbers(mut d, a, "Rect")
+        if ap is .Null && kind != "Link" || !(ap is .Null) && kind == "Widget" && form.renew(mut d, a) { c.note(mut d, mut form, a, kind, if rv.len() < 4 { geo.Rect {} } else { rect_of(rv) }, s); continue }
+        if !(f is .Stream(_)) { continue }
         let bv = numbers(mut d, f, "BBox")
         if rv.len() < 4 || bv.len() < 4 { continue }
         let r = rect_of(rv)

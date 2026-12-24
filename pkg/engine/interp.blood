@@ -1052,6 +1052,11 @@ fn Ctx.step(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, m
             .Shut => { inside = false },
             .Obj(o) => { f.last = o },
             .Verb(v) => {
+                // `[(a) 0 Tc -250 (b)] TJ`: a stray operator inside an array goes away with its operand, and the array goes on.
+                if inside && (v is .CharSpace | .WordSpace | .Scale | .Rise | .TextMode | .Leading | .Unknown | .Nop) {
+                    if !(v is .Unknown | .Nop) && !f.list.is_empty() && f.list[f.list.len() - 1] is .Num(_) { let _ = f.list.try_pop() }
+                    continue
+                }
                 if v is .Inline { at = c.inline_image(mut d, res, src, at, f.s, depth) } else { c.exec(mut d, res, src, mut f, v, at, depth) }
                 return c.tick()
             },

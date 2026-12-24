@@ -86,3 +86,15 @@ Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) f
 - Everything else stays as text, with only the state operators it needs, and `Ctx.follow` runs it through the ordinary interpreter in
   its place between the films.
 - To check a change: small abysses (`generar.py abismo --niveles 8`) at 252 px, and random contents, against SANGRIA_PLAIN.
+
+## Text and annotations
+- A font that is not embedded, or whose program does not parse (the one of bug1050040 lost a byte on the way, so `head`, `loca` and
+  `maxp` are one byte off and every judge refuses it too), is drawn with the font of this machine that has its name (font/system: Arial, Times New Roman and
+  Courier New are not Helvetica, Times and Courier), and else with a built-in one. TrueType instructions are not run: against the
+  judges at 800 and 1200 px our text has the same weight and place as MuPDF's and Poppler's; PDFKit and PDFium only draw it bolder.
+- Substitutes of composite fonts find their letters by collection, by /ToUnicode (`bfchar`, `bfrange`: CMap.parse) and last by the glyph
+  numbers of Windows fonts. In vertical writing they take their vertical forms (font/gsub) and are not squeezed.
+- Simple TrueType fonts with the local name of a Chinese, Korean or Japanese system font hold two-byte codes (font/local).
+- notes, notes_text: annotations and fields without /AP. Each writes a short content stream that `Ctx.run` draws, on a budget
+  (`NOTE_CONTENT`, `NOTE_TEXT`). Text gets a font made on the spot, with /Differences for the letters it needs; Arabic letters are joined.
+  Fields that have an appearance are drawn anew only when the form says /NeedAppearances. Links get no border.

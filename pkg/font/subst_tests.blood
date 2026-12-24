@@ -57,7 +57,8 @@ test "names choose family, weight and slant" {
 test "system candidates name files and members" {
     assert system_fonts("Verdana-BoldItalic", 0)[0].path == "/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf"
     assert system_fonts("Wingdings", 4)[0].path.ends_with("Wingdings.ttf")
-    assert system_fonts("ArialMT", 0).is_empty()
+    assert system_fonts("ArialMT", 0)[0].path.ends_with("Arial.ttf") && system_fonts("BMDGHB+TimesNewRoman", 34)[0].path.ends_with("Times New Roman.ttf")
+    assert system_fonts("Helvetica-Bold", 0).is_empty() && system_fonts("Times-Roman", 34).is_empty() && system_fonts("Courier", 33).is_empty()
     assert system_fonts("Unknown", 0).is_empty()
     assert system_identity("Arial-ItalicMT", 4)[0].path.ends_with("Arial Italic.ttf")
     assert windows_cid_to_unicode(36) == .Some(65) && windows_cid_to_unicode(2) is .None
@@ -65,4 +66,12 @@ test "system candidates name files and members" {
     assert system_cjk("Japan1", "MS-Gothic", 4)[0].path.ends_with("W3.ttc")
     assert system_cjk("Identity", "X", 4).is_empty()
     assert system_fallback(pick("Arial,Bold", 0))[0].path.ends_with("Arial Bold.ttf")
+}
+
+test "local names of East Asian fonts" {
+    // "SimSun" and "SimHei" by their names in GBK, one character per byte, and in Unicode.
+    assert local_font("\u{CB}\u{CE}\u{CC}\u{E5}") == .Some(("GBK-EUC-H", "GB1"))
+    assert local_font("黑体,Bold") == .Some(("GBK-EUC-H", "GB1"))
+    assert local_font("Süd-Grotesk") is .None && local_font("Arial") is .None
+    assert system_cjk("GB1", "\u{BA}\u{DA}\u{CC}\u{E5}", 6)[0].path.ends_with("Hiragino Sans GB.ttc")
 }

@@ -123,6 +123,7 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
     }
     // Not embedded: the real font if this machine has it, or else the built-in one closest to it.
     f.substitute = true
+    if sub == "TrueType" { if font.local_font(name) is .Some((codes, ordering)) { if f.become_local(codes, ordering, name, flags) { return f } } }
     let real = system_face(font.system_fonts(name, flags))
     if real is .None {
         let r = try font.substitute(name, flags)
@@ -173,6 +174,21 @@ fn load_font(mut d: cos.Doc, o: cos.Obj) -> Font needs { std.tasks.Tasks, std.sy
         }
     }
     f
+}
+
+/// A simple font whose text is in the two-byte codes of an East Asian system becomes a composite one. False if this machine has
+/// no font for it.
+fn Font.become_local(mut f: Font, codes: str, ordering: str, name: str, flags: i64) -> bool needs { std.sys.Fs } {
+    let .Some(m) = font.CMap.named(codes) else { return false }
+    let face = system_face(font.system_cjk(ordering, name, flags))
+    if face is .None { return false }
+    f.face = move face
+    f.composite = true
+    f.ordering = ordering.clone()
+    // One byte keeps the width that the font gives it; two take a whole em.
+    for c in 0..256u32 { let cid = m.lookup(1, c); let w = f.widths[c.to_u64()]; if cid != 0 && w > 0.0 { f.cid_widths.insert(cid, w) } }
+    f.cmap = .Some(move m)
+    true
 }
 
 /// Marks glyphs that come from `Font.spare`.
@@ -263,6 +279,8 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
         let flags = int_of(mut d, desc, "Flags", 0)
         let tu = d.get(o, "ToUnicode")
         if tu is .Stream(_) { let s = read(mut d, tu, 67_108_864); f.unicode = .Some(font.CMap.parse(s.data, .None)) }
+        // Identity here says that the codes are the characters.
+        else if tu is .Name(_) { f.unicode = font.CMap.named(d.name(tu)) }
         let known = f.ordering == "Japan1" || f.ordering == "GB1" || f.ordering == "CNS1" || f.ordering == "Korea1" || f.ordering == "KR"
         if known { f.face = system_face(font.system_cjk(f.ordering, name, flags)) }
         else {
@@ -281,13 +299,21 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     }
 }
 
+/// Character of a code by /ToUnicode.
+fn Font.said(f: Font, code: u32) -> Option<u32> {
+    let .Some(m) = f.unicode else { return .None }
+    let v = m.lookup(2, code)
+    if v == 0 && code < 256 { v = m.lookup(1, code) }
+    if v == 0 { .None } else { .Some(v) }
+}
+
 /// (glyph, advance in ems, horizontal squeeze) of a CID.
 fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
     let w = f.cid_widths.get_cloned(cid) ?? f.default_width
     let .Some(face) = f.face else { return (MISSING, w, 1.0) }
     if f.substitute && !f.by_glyph {
         let u: Option<u32> = font.cid_to_unicode(f.ordering, cid)
-        if u is .None { if f.unicode is .Some(m) { let b = [(code >> 8).to_u8(), (code & 255).to_u8()]; let (_, _, v) = m.next(b, 0); if v != 0 { u = .Some(v) } } }
+        if u is .None { u = f.said(code) }
         if u is .None { u = font.windows_cid_to_unicode(cid) }
         let .Some(x) = u else { return (MISSING, w, 1.0) }
         let g = face.gid_by_unicode(x) ?? 0
@@ -299,13 +325,18 @@ fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
             a = other.advance(h) ?? 0.0
             g = h | SPARE
         }
+        // Down a column the width moves nothing, so there is nothing to squeeze; dashes and brackets stand up. Latin letters
+        // stay as they are.
+        if f.vertical && x >= 0x300 { return (if (g & SPARE) == 0 { face.gid_vertical(g) } else { g }, w, 1.0) }
         return (g, w, if a > 0.0 && w > 0.0 && w < a * 0.98 { w / a } else { 1.0 })
     }
     if f.cid_gid.len() > 1 {
         let i = cid.to_u64() * 2
         return (if i + 1 < f.cid_gid.len() { f.cid_gid[i].to_u32() * 256 + f.cid_gid[i + 1].to_u32() } else { 0u32 }, w, 1.0)
     }
-    (face.gid_by_cid(cid), w, 1.0)
+    let g = face.gid_by_cid(cid)
+    // Glyph 0 of the font of this machine is a box that says nothing about the document.
+    (if g == 0 && f.substitute { MISSING } else { g }, w, 1.0)
 }
 
 /// Index of the outline of `gid` in `paths`.

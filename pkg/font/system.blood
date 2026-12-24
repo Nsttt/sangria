@@ -12,12 +12,17 @@ const SUPPLEMENTAL: str = "/System/Library/Fonts/Supplemental/"
 const NOTO_CJK: str = "/usr/share/fonts/opentype/noto/NotoSansCJK-"
 const NOTO_SERIF_CJK: str = "/usr/share/fonts/opentype/noto/NotoSerifCJK-"
 
-/// Candidates for a simple font, or for a composite one without an Adobe collection. The standard 14 and their aliases
-/// answer nothing: the built-in faces stand for them ([[substitute]]).
+/// Candidates for a simple font, or for a composite one without an Adobe collection. The standard 14 answer nothing: the
+/// built-in faces stand for them ([[substitute]]), as they do for Arial, Times New Roman and Courier New where the machine
+/// does not have them.
 pub fn system_fonts(base_font: str, flags: i64) -> Vec<SystemFont> {
-    if standard_font(base_font) is .Some(_) { return [] }
     let f = fold(base_font)
     let n: [u8] = f.all
+    if standard_font(base_font) is .Some(_) {
+        // Arial is not Helvetica, though it has its widths: who asks for the real one gets it.
+        for w in ["arial", "timesnewroman", "couriernew"] { if std.bytes.starts_with(n, w) { return [system_fallback(closest_font(base_font, flags))[0].clone()] } }
+        return []
+    }
     let s = closest_font(base_font, flags)
     // (start of the folded name, file name, whether it comes in four styles, in regular and bold, or alone)
     for (w, file, styles) in [
@@ -31,6 +36,18 @@ pub fn system_fonts(base_font: str, flags: i64) -> Vec<SystemFont> {
         if styles == 4 && s.italic { path.push(" Italic") }
         path.push(".ttf")
         return [SystemFont { path }]
+    }
+    if std.bytes.starts_with(n, b"monaco") { return [SystemFont { path: "/System/Library/Fonts/Monaco.ttf" }] }
+    // Collections: (start of the folded name, file, name of the family inside, ending of its regular face).
+    for (w, file, family, plain) in [
+            ("menlo", "Menlo.ttc", "Menlo", "-Regular"), ("palatino", "Palatino.ttc", "Palatino", "-Roman"), ("bookantiqua", "Palatino.ttc", "Palatino", "-Roman"),
+            ("helveticaneue", "HelveticaNeue.ttc", "HelveticaNeue", ""), ("optima", "Optima.ttc", "Optima", "-Regular"),
+            ("gillsans", "Supplemental/GillSans.ttc", "GillSans", ""), ("baskerville", "Supplemental/Baskerville.ttc", "Baskerville", ""),
+            ("cochin", "Supplemental/Cochin.ttc", "Cochin", ""), ("rockwell", "Supplemental/Rockwell.ttc", "Rockwell", "-Regular")] {
+        // The narrow, light and heavy ones are other faces.
+        if !std.bytes.starts_with(n, w) || has(n, b"cond") || has(n, b"light") || has(n, b"thin") || has(n, b"narrow") { continue }
+        let style = if s.bold && s.italic { "-BoldItalic" } else if s.bold { "-Bold" } else if s.italic { "-Italic" } else { plain }
+        return [SystemFont { path: "/System/Library/Fonts/$file", name: "$family$style" }]
     }
     []
 }
@@ -65,6 +82,7 @@ pub fn system_cjk(ordering: str, base_font: str, flags: i64) -> Vec<SystemFont> 
     let bold = has(n, b"bold") || has(n, b"heavy") || has(n, b"black") || flags & 0x40000 != 0
     let gothic = has(n, b"gothic") || has(n, b"kaku") || has(n, b"hei") && !has(n, b"heisei") || has(n, b"sans")
     let serif = !gothic && (flags & 2 != 0 || has(n, b"min") || has(n, b"song") || has(n, b"sun") || has(n, b"myeong") || has(n, b"batang") || has(n, b"ryumin"))
+    if local_gothic(base_font) is .Some(sans) { serif = !sans }
     let weight = if bold { "Bold" } else { "Regular" }
     let noto = if serif { NOTO_SERIF_CJK } else { NOTO_CJK }
     let family = if serif { "NotoSerifCJK" } else { "NotoSansCJK" }
