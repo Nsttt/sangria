@@ -261,7 +261,8 @@ fn Scan.set_ink(mut m: Scan, v: Verb, stroke: bool, s: [u8], from: u64, i: u64, 
     }
     if sets { m.hold(k, s, from, i, m.space_len[k]); return }
     m.hold(k, s, from, i, 0)
-    m.space_len[k] = if picks { m.slot_len[k] } else { 0 }
+    // `rg` and its like pick a space too: an `sc` after them goes behind, not in their place.
+    m.space_len[k] = m.slot_len[k]
 }
 
 

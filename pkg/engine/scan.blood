@@ -149,7 +149,7 @@ struct Scan {
     /// `SLOT` bytes each.
     slots: [u8; 512],
     slot_len: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
-    /// How much of a color slot is the operator that picks the space.
+    /// How much of a color slot is the operator that picked the space.
     space_len: [u64; 2] = [0, 0],
     s: Known,
     saved: Vec<Known> = [],
