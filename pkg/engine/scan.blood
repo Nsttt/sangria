@@ -332,6 +332,8 @@ fn Scan.run(mut m: Scan, data: [u8]) {
             if m.bad != 0 { return }
             if used >= base { from = used - base; break }
             if used > 0 { m.bad = 1; return }
+            // No honest operator has this many bytes of operands; a string that never ends does.
+            if t.len() > 262_144 { m.bad = 34; return }
             if had == data.len() { m.tail = move t; return }
             step *= 4
         }
