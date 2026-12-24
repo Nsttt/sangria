@@ -47,6 +47,8 @@ pub struct Ctx {
     pending: Vec<Pending> = [],
     /// Shapes whose coverage is a share of what their edges say.
     faint: Map<u32, f32>,
+    /// How many of them are not in a run of [[Strips]].
+    loose: u64 = 0,
     dashes: Vec<Vec<f64>> = [],
     spaces: Vec<color.Space>,
     space_ids: Map<u64, u32>,
@@ -299,7 +301,10 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
     if mine.len() >= CHAIN_MIN || c.book.chains.len() > 0 { c.find_chains(mut mine) }
     c.settle()
     c.measure_stamps()
-    if c.faint.len() > 0 { for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } } }
+    if c.faint.len() > 0 {
+        for i in 0..mine.len() { if mine[i].op is .Fill { if c.faint.get_cloned(mine[i].shape) is .Some(a) { mine[i].alpha *= a } } }
+        c.loose += c.find_strips(mut mine, c.size[0], c.size[1])
+    }
     c.book.scenes.push(Scene { items: move mine })
     let k = c.book.scenes.len() - 1
     c.book.plan_clips(k)

@@ -119,7 +119,7 @@ fn paint(book: Book, it: Item, m: rast.Mask, mut layer: Layer, mut rows: Vec<f32
     let b = m.box
     if b.is_empty() { return }
     let w = b.w().to_u64()
-    if it.op is .Chain { chain_rows(book.chains[it.shape.to_u64()], b, mut rows) } else if it.source != NONE {
+    if it.op is .Chain { chain_rows(book.chains[it.shape.to_u64()], b, mut rows) } else if it.op is .Strips { strips_rows(book.strips[it.shape.to_u64()], b, mut rows) } else if it.source != NONE {
         match book.sources[it.source.to_u64()] {
             .Texture(t) => sample(t, t.inv, t.taps, t.bilinear, b, mut rows),
             .Tile(u) => if book.sources[u.texture.to_u64()] is .Texture(t) { sample(t, u.inv, u.taps, u.bilinear, b, mut rows) } else { rows.clear() },
@@ -223,10 +223,10 @@ pub fn replay(book: Book, scene: u32, order: [u32], mut root: Layer, mut w: Work
         let box = it.box.meet(layers[top].box)
         match it.op {
             .Skip => {},
-            .Fill | .Shade | .Image | .Stamps | .Chain => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
+            .Fill | .Shade | .Image | .Stamps | .Chain | .Strips => if !box.is_empty() && (it.clip == NONE || clip_mask(book, it.clip, i.to_i64(), band, mut stack, mut w.scratch)) {
                 let m = std.mem.replace(mut w.mask, rast.Mask.new())
                 if it.op is .Stamps { stamps_mask(book, book.stamps[it.shape.to_u64()], box, mut w.bits, mut m) }
-                else if it.shape != NONE && !(it.op is .Chain) {
+                else if it.shape != NONE && !(it.op is .Chain | .Strips) {
                     rast.fill(book.edges[it.shape.to_u64()], if it.even_odd { rast.Rule.EvenOdd } else { rast.Rule.NonZero }, box, it.smooth, mut w.scratch, mut m)
                 } else { solid_mask(box, mut m) }
                 limit(book, it, stack, band, mut m, mut w)

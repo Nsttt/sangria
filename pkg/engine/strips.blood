@@ -1,0 +1,219 @@
+/// Strips laid side by side: thick lines of dashes too fine to see, each letting a share of the page through.
+///
+/// Painted one by one, two neighbours that share a pixel are mixed as if they lay one on the other, and the page shows through
+/// twice. But when the only edges that come into view are parallel lines, a shape is known by where those lines cross their
+/// common normal, and whether shapes overlap is a matter of sorting. Those that do not overlap add up: what a pixel gets is the
+/// mean of the strips over it, weighed by the exact area of the pixel in each.
+namespace engine
+
+/// Along the normal (nx, ny), the color is `value[k]` (premultiplied, four numbers) from `cut[k - 1]` to `cut[k]`.
+struct Strips { nx: f64, ny: f64, cut: Vec<f64>, value: Vec<f32> }
+
+/// Lines closer than this many pixels are one; strips that overlap by less do not overlap.
+const TOUCH: f64 = 0.002
+
+/// Where a shape begins and ends along a normal.
+@derive(Copy) struct Reach { from: f64, to: f64, rgb: [f32; 3], a: f32 }
+
+/// What the edges of a shape look like from a box. `Lines` when those that come in are all nearly parallel and have both ends
+/// outside, so that inside the box the shape only depends on the position along their normal: `dx`, `dy` is the longest one.
+@derive(Copy)
+enum Look { Nothing, Lines { dx: f64, dy: f64 }, Other }
+
+fn look(e: rast.Edges, box: geo.IRect) -> Look {
+    let l = e.lines.view_of()
+    let x0 = box.x0.to_f64() - 0.01
+    let y0 = box.y0.to_f64() - 0.01
+    let x1 = box.x1.to_f64() + 0.01
+    let y1 = box.y1.to_f64() + 0.01
+    let ux: f64 = 0.0
+    let uy: f64 = 0.0
+    let i: u64 = 0
+    while i + 3 < l.len() {
+        let ax = l[i].to_f64()
+        let ay = l[i + 1].to_f64()
+        let bx = l[i + 2].to_f64()
+        let by = l[i + 3].to_f64()
+        i += 4
+        if !touches(ax, ay, bx, by, x0, y0, x1, y1) { continue }
+        // An end in the box would show; with both outside, what comes in is all that the whole line has there.
+        if (ax > x0 && ax < x1 && ay > y0 && ay < y1) || (bx > x0 && bx < x1 && by > y0 && by < y1) { return .Other }
+        let dx = bx - ax
+        let dy = by - ay
+        if !alike(ux, uy, dx, dy) { return .Other }
+        if dx * dx + dy * dy > ux * ux + uy * uy { ux = dx; uy = dy }
+    }
+    if ux == 0.0 && uy == 0.0 { .Nothing } else { .Lines { dx: ux, dy: uy } }
+}
+/// Within a hundredth of a radian, or one of them nothing.
+fn alike(ux: f64, uy: f64, dx: f64, dy: f64) -> bool {
+    let c = ux * dy - uy * dx
+    c * c <= 1.0e-4 * (ux * ux + uy * uy) * (dx * dx + dy * dy)
+}
+
+/// Adds the stretches of shape `e` along (nx, ny) inside `box`; false when an edge that comes in strays from the strips.
+fn stretches(e: rast.Edges, even_odd: bool, box: geo.IRect, nx: f64, ny: f64, it: Item, mut out: Vec<Reach>) -> bool {
+    let l = e.lines.view_of()
+    let x0 = box.x0.to_f64() - 0.01
+    let y0 = box.y0.to_f64() - 0.01
+    let x1 = box.x1.to_f64() + 0.01
+    let y1 = box.y1.to_f64() + 0.01
+    // Winding at the corner where the normal begins, and how it changes at each line.
+    let cx = if nx > 0.0 { x0 } else { x1 }
+    let cy = if ny > 0.0 { y0 } else { y1 }
+    let wind: i32 = 0
+    let at: Vec<(f64, i32)> = []
+    let i: u64 = 0
+    while i + 3 < l.len() {
+        let ax = l[i].to_f64()
+        let ay = l[i + 1].to_f64()
+        let bx = l[i + 2].to_f64()
+        let by = l[i + 3].to_f64()
+        i += 4
+        if (ay <= cy) != (by <= cy) && ax + (cy - ay) / (by - ay) * (bx - ax) > cx { wind += if by > ay { 1i32 } else { -1i32 } }
+        if touches(ax, ay, bx, by, x0, y0, x1, y1) {
+            if std.f64.abs((bx - ax) * nx + (by - ay) * ny) > TOUCH { return false }
+            at.push(((ax + bx) * 0.5 * nx + (ay + by) * 0.5 * ny, if (bx - ax) * ny - (by - ay) * nx > 0.0 { 1i32 } else { -1i32 }))
+        }
+    }
+    at.sort_by { (a: (f64, i32), b: (f64, i32)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let from = -1.0e9
+    for (s, d) in at {
+        let was = if even_odd { wind % 2 != 0 } else { wind != 0 }
+        wind += d
+        let now = if even_odd { wind % 2 != 0 } else { wind != 0 }
+        if !was && now { from = s }
+        if was && !now { out.push(Reach { from: from, to: s, rgb: it.rgb, a: it.alpha }) }
+    }
+    if if even_odd { wind % 2 != 0 } else { wind != 0 } { out.push(Reach { from: from, to: 1.0e9, rgb: it.rgb, a: it.alpha }) }
+    true
+}
+
+/// One value per stretch between lines; `.None` when two shapes overlap.
+fn lay_side_by_side(nx: f64, ny: f64, mut all: Vec<Reach>) -> Option<Strips> {
+    all.sort_by { (a: Reach, b: Reach) -> Ordering => if a.from < b.from { .Less } else if a.from > b.from { .Greater } else { .Equal } }
+    let s = Strips { nx: nx, ny: ny, cut: [], value: [] }
+    let end = -1.0e9
+    for r in all {
+        if r.to - r.from < TOUCH * 0.5 { continue }
+        if r.from < end - TOUCH { return .None }
+        if r.from > end + TOUCH || s.cut.is_empty() {
+            // Nothing up to here.
+            if !s.cut.is_empty() || r.from > -1.0e9 { for _ in 0..4u64 { s.value.push(0.0) }; s.cut.push(r.from) }
+        }
+        s.value.push(r.rgb[0] * r.a); s.value.push(r.rgb[1] * r.a); s.value.push(r.rgb[2] * r.a); s.value.push(r.a)
+        s.cut.push(r.to)
+        end = r.to
+    }
+    for _ in 0..4u64 { s.value.push(0.0) }
+    if s.value.len() == (s.cut.len() + 1) * 4 { .Some(move s) } else { .None }
+}
+
+fn plain(it: Item) -> bool { it.op is .Fill && it.source == NONE && it.shape != NONE && (it.blend is .Normal) && it.smask == NONE }
+
+/// Turns every run of strips in one color of opacity after another into one item. Only for scenes with lines of unseen dashes;
+/// answers how many of those are left as they were.
+fn Ctx.find_strips(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) -> u64 {
+    let n = items.len()
+    let left: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !plain(items[i]) { i += 1; continue }
+        let e = i
+        let box = geo.IRect {}
+        while e < n && plain(items[e]) && items[e].clip == items[i].clip { box = if box.is_empty() { items[e].box } else { join_box(box, items[e].box) }; e += 1 }
+        box = box.meet(geo.IRect { x1: w.to_i32(), y1: h.to_i32() })
+        while i < e {
+            // How far the direction holds, and its longest edge, which gives it best.
+            let ux: f64 = 0.0
+            let uy: f64 = 0.0
+            let j = i
+            while j < e {
+                match c.look_at(items[j], box) {
+                    .Nothing => {},
+                    .Lines { dx, dy } => { if !alike(ux, uy, dx, dy) { break }; if dx * dx + dy * dy > ux * ux + uy * uy { ux = dx; uy = dy } },
+                    .Other => break,
+                }
+                j += 1
+            }
+            if j == i { if c.faint.contains(items[i].shape) { left += 1 }; i += 1; continue }
+            let q = (ux * ux + uy * uy).sqrt()
+            let nx = if q > 0.0 { -uy / q } else { 1.0 }
+            let ny = if q > 0.0 { ux / q } else { 0.0 }
+            if nx < 0.0 || (nx == 0.0 && ny < 0.0) { nx = -nx; ny = -ny }
+            let all: Vec<Reach> = []
+            let dashed: u64 = 0
+            let last = j
+            j = i
+            while j < last {
+                if !stretches(c.book.edges[items[j].shape.to_u64()], items[j].even_odd, box, nx, ny, items[j], mut all) { break }
+                if c.faint.contains(items[j].shape) { dashed += 1 }
+                j += 1
+            }
+            if j == i { if c.faint.contains(items[i].shape) { left += 1 }; i += 1; continue }
+            let done = false
+            if j - i > 1 {
+                if lay_side_by_side(nx, ny, mut all) is .Some(s) {
+                    c.book.strips.push(s.clone())
+                    items[i] = Item { op: .Strips, clip: items[i].clip, shape: (c.book.strips.len() - 1).to_u32(), source: 0, box: box }
+                    for k in i + 1..j { items[k].op = .Skip; items[k].clip = NONE }
+                    done = true
+                }
+            }
+            if !done { left += dashed }
+            i = j
+        }
+    }
+    left
+}
+/// The item's shape from `box`, unless its own box cuts it further.
+fn Ctx.look_at(c: Ctx, it: Item, box: geo.IRect) -> Look {
+    let e: view rast.Edges = c.book.edges[it.shape.to_u64()]
+    let b = e.box.meet(box)
+    if !b.is_empty() && b.meet(it.box) != b { return .Other }
+    look(e, box)
+}
+
+/// Share of the unit square around the origin where n . p < u, for the normal whose greater and lesser components are `a` and `b`.
+@inline
+fn below(u: f64, a: f64, b: f64) -> f64 {
+    let v = std.f64.abs(u)
+    let half = (a + b) * 0.5
+    if v >= half { return if u > 0.0 { 1.0 } else { 0.0 } }
+    let flat_ = (a - b) * 0.5
+    let t = if v <= flat_ { 0.5 - v / a } else { let r = half - v; r * r / (2.0 * a * b) }
+    if u > 0.0 { 1.0 - t } else { t }
+}
+
+/// The mean color of every pixel of `box`, premultiplied.
+@overflow(wrap)
+fn strips_rows(q: Strips, box: geo.IRect, mut out: Vec<f32>) {
+    let w = box.w().to_u64()
+    let h = box.h().to_u64()
+    fill_floats(mut out, w * h * 4)
+    let a = std.f64.max(std.f64.abs(q.nx), std.f64.abs(q.ny))
+    let b = std.f64.max(std.f64.min(std.f64.abs(q.nx), std.f64.abs(q.ny)), 1.0e-6)
+    let half = (a + b) * 0.5
+    let cut = q.cut.view_of()
+    let n = cut.len()
+    let val = q.value.view_of()
+    let px = out.view_of_mut()
+    for y in 0..h {
+        // `s` never goes back along a row, as nx >= 0.
+        let s0 = (box.x0.to_f64() + 0.5) * q.nx + (box.y0.to_f64() + y.to_f64() + 0.5) * q.ny
+        let k = std.slice.partition_point(cut) { c => c <= s0 - half }
+        let at = y * w * 4
+        for x in 0..w {
+            let s = s0 + x.to_f64() * q.nx
+            while k < n && cut[k] <= s - half { k += 1 }
+            let v = std.simd.f32x4.load_slice(val, k * 4)
+            let j = k
+            while j < n && cut[j] < s + half {
+                let next_ = std.simd.f32x4.load_slice(val, j * 4 + 4)
+                v = v + (next_ - std.simd.f32x4.load_slice(val, j * 4)) * std.simd.f32x4.splat(below(s - cut[j], a, b).to_f32())
+                j += 1
+            }
+            std.simd.f32x4.store_slice(v, mut px, at + x * 4)
+        }
+    }
+}

@@ -58,7 +58,7 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn nee
     c.hidden = 0
     annotations(mut c, mut d, p.obj, s)
     let sc = c.seal([])
-    let faint = c.faint.len() > 1
+    let faint = c.loose > 1
     // The first pass only has to find out; the second one draws.
     if faint && fine == 1 && std.num.max(wpx, hpx) <= 2048 { return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
     Drawn { rgb: rasterize(c.book, sc, wpx, hpx), faint: faint, items: 0 }
