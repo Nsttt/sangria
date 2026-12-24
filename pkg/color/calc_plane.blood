@@ -13,7 +13,7 @@ pub struct Strays { pixels: Vec<u32>, lanes: Vec<f64>, left: u64 }
 
 /// Puts the coordinates of pixels first..first + n that lie in the domain in the first two places of the program. `ws.spots`
 /// gets which they are, unless it is all of them.
-@overflow(wrap) priv fn Program.place_field(p: Program, f: Field, first: u64, n: u64, mut ws: Work) -> u64 {
+@overflow(wrap) pub fn Program.place_field(p: Program, f: Field, first: u64, n: u64, mut ws: Work) -> u64 {
     if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
     let w = f.box.w().to_u64()
     let ax = offset_of(0).to_u64()
@@ -68,7 +68,7 @@ pub fn Field.of(k: geo.Mat, box: geo.IRect, d: [f64; 4], limits: [f64], range: [
 }
 
 /// Turns the results of the `m` lanes into colors, 4 floats per pixel. Lane j is pixel `ws.spots[j]`, or j without a list.
-@overflow(wrap) priv fn Program.color_lanes(p: Program, f: Field, space: Space, m: u64, mut ws: Work, mut out: [f32]) {
+@overflow(wrap) pub fn Program.color_lanes(p: Program, f: Field, space: Space, m: u64, mut ws: Work, mut out: [f32]) {
     if m == 0 { return }
     let outputs = p.results.len()
     ws.mid.clear()

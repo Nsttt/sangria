@@ -34,6 +34,17 @@ test "recurrences give the same on the GPU" {
         }
     }
 }
+test "turns with every term" {
+    provide { Native, Metal, Arm } {
+        for m in ["1021", "1024", "3001", "4096"] {
+            let r = std.rand.seeded(9)
+            let s = "{ cvi exch cvi exch "
+            for _ in 0..300 { s.push("dup dup mul ${1 + r.below(3)} mul 1 index ${2 + r.below(900)} mul add ${r.below(1000)} add 3 -1 roll ${if m.ends_with("4") || m.ends_with("6") { "xor" } else { "add" }} $m mod ") }
+            s.push("exch 4095 div exch 4095 div 1 2 index sub }")
+            assert relayed(s, [0.0, 1000.0, 0.0, 1000.0], 500, 3, 300) == ""
+        }
+    }
+}
 test "code that is not a recurrence is not taken for one" {
     provide { Native, Metal, Arm } {
         let step: [str; 5] = [

@@ -24,6 +24,8 @@ pub struct Recur {
     /// Largest exact values.
     cx: i64, cy: i64
     state: u8
+    /// Some round has a square with a factor, or with a multiple of the same value.
+    full: bool
 }
 const RC_IDLE: u8 = 0
 const RC_ON: u8 = 1
@@ -31,7 +33,7 @@ const RC_ON: u8 = 1
 const RC_DONE: u8 = 2
 /// Finished: the item after it is something else.
 const RC_ENDED: u8 = 3
-pub fn Recur.new() -> Recur { Recur { rounds: [], segs: [], first: 0, end: 0, x0: 0, y0: 0, x: 0, y: 0, hx: 0, hy: 0, cx: 0, cy: 0, state: 0 } }
+pub fn Recur.new() -> Recur { Recur { rounds: [], segs: [], first: 0, end: 0, x0: 0, y0: 0, x: 0, y: 0, hx: 0, hy: 0, cx: 0, cy: 0, state: 0, full: false } }
 pub fn Recur.count(r: Recur) -> u64 { r.rounds.len() / 2 }
 pub fn Recur.drop(mut r: Recur) {
     r.rounds = []
@@ -71,6 +73,8 @@ priv fn turn_of(g: Graph, n: Node, m: i64, x: u32, y: u32) -> Option<Turn> {
     for i in 0..s.count {
         let e = s.terms[i]
         if e.a == x && e.b == NONE && e.k == 1 && !e.minus { older += 1; continue }
+        let q = g.node(e.a)
+        if e.b == NONE && q.op == G_MUL && q.a == y && q.b == y { t.a += if e.minus { 0 - e.k } else { e.k }; continue }
         if e.a != y || (e.b != NONE && e.b != y) { return .None }
         if e.b == y { t.a += if e.minus { -1 } else { 1 } } else { t.b += if e.minus { 0 - e.k } else { e.k } }
     }
@@ -109,6 +113,7 @@ priv fn Recur.push(mut r: Recur, t: Turn) -> bool {
     }
     r.cx = r.cy
     r.cy = t.m - 1
+    if a != 0 && (a != 1 || b != 0) { r.full = true }
     r.rounds.push((a & 0xffff).to_u32() | ((b & 0xffff).to_u32() << 16))
     r.rounds.push((k & 0xffff).to_u32() | (if t.mixes { 0x1_0000 } else { 0 }))
     r.segs[at - RC_SEG + 4] += 1
@@ -215,6 +220,7 @@ pub fn Recur.join(mut r: Recur, o: Recur, items: u64) {
     r.cx = o.cx
     r.cy = o.cy
     r.state = o.state
+    r.full = r.full || o.full
 }
 /// Can the last segment end here? It leaves both values reduced, so both have to be of that segment, or fit.
 priv fn Recur.is_closed(r: Recur) -> bool {
@@ -248,15 +254,20 @@ pub fn Recur.direct(r: Recur, x: u32, y: u32) -> (u32, u32) {
     (a.to_u32(), b.to_u32())
 }
 
+/// The program for the GPU.
+pub fn rc_source(full: bool) -> str { if full { "$RC_FULL$RC_SOURCE" } else { "$RC_SHORT$RC_SOURCE" } }
 /// Points each thread of the GPU takes, and rounds between two looks at the counter.
 const RC_WIDE: u64 = 8
 const RC_NAME: str = "recur"
+/// How a round multiplies y: by itself or by b, or by a y + b when some round needs both.
+const RC_SHORT: str = "#define BY(Y) (own?Y:k.y)\n"
+const RC_FULL: str = "#define BY(Y) (k.x*Y+k.y)\n"
 const RC_SOURCE: str = """
 #include <metal_stdlib>
 using namespace metal;
 #define ALL(S) for(int i=0;i<8;i++){S}
-#define F(X,Y,n) {float3 k=float3(c[r+n].xyz); ALL(float v=fma(fma(k.x,Y[i],k.y),Y[i],k.z+X[i]); X[i]=fma(-rint(v*inv),p,v);)}
-#define I(X,Y,n) {ushort4 k=ushort4(c[r+n]); ALL(ushort t=ushort(ushort(k.x*Y[i]+k.y)*Y[i]+k.z); X[i]=k.w?ushort(t^X[i]):ushort(t+X[i]);)}
+#define F(X,Y,n) {float3 k=float3(c[r+n].xyz); bool own=c[r+n].x!=0; ALL(float v=fma(BY(Y[i]),Y[i],k.z+X[i]); X[i]=fma(-rint(v*inv),p,v);)}
+#define I(X,Y,n) {ushort4 k=ushort4(c[r+n]); bool own=k.x!=0; ALL(ushort t=ushort(ushort(BY(Y[i]))*Y[i]+k.z); X[i]=k.w?ushort(t^X[i]):ushort(t+X[i]);)}
 #define TWO(R,n) R(x,y,n) R(y,x,n+1)
 #define EIGHT(R) TWO(R,0) TWO(R,2) TWO(R,4) TWO(R,6)
 struct Seg{uint kind; float p; float inv; uint first; uint count; uint mask; uint a; uint b;};

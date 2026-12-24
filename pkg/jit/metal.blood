@@ -140,7 +140,7 @@ priv fn metal_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 nee
     for i in 0..buffers.len() { let _ = tell(e, c"setBuffer:offset:atIndex:", buffers[i], 0, i) }
     let _ = Metal.send_words(e, Metal.selector(c"setBytes:length:atIndex:"), words, words.len() * 4, buffers.len())
     let all: [u64; 3] = [threads, 1, 1]
-    let group: [u64; 3] = [32, 1, 1]
+    let group: [u64; 3] = [64, 1, 1]
     let _ = Metal.send_sizes(e, Metal.selector(c"dispatchThreads:threadsPerThreadgroup:"), all, group)
     let _ = tell(e, c"endEncoding", 0, 0, 0)
     let _ = tell(job, c"commit", 0, 0, 0)

@@ -23,10 +23,10 @@ priv fn loop_offsets(l: Loop, base: u64, mut out: Vec<u32>) {
 
 /// `chunks` times `k` rounds on the working lanes 0..n. Afterwards each lane has a period if it was found to repeat, and the
 /// number of rounds it really did (a group stops early when all of its lanes repeat). Lanes past `n` may be used as padding.
-pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, careful: bool, fast: bool, mut mem: [f64], base: u64) needs { Jit } {
+pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, careful: bool, mut mem: [f64], base: u64) needs { Jit } {
     let period = row_period(l, base)
     for i in 0..n + 16 { mem[period + i] = 0.0 }
-    if fast && l.lanes > 0 {
+    if p.native != 0 && l.lanes > 0 {
         let g = l.lanes.to_u64()
         let m = (n + g - 1) / g * g
         // Padding copies the first lane, which keeps it harmless.

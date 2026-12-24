@@ -212,7 +212,7 @@ pub const LATER: u64 = 262_144
 pub fn Program.later(move src: Vec<u8>, domain: [f64], outputs: u32) -> Program {
     let c = Compiler.starting(Tokens { op: [], val: [] })
     c.complex = true
-    let p = Program.of_compiler(move c, domain.len() / 2, outputs, .Interpret)
+    let p = Program.from_compiler(move c, domain.len() / 2, outputs, .Interpret)
     p.tokens = .None
     p.waiting = move src
     p.domain = domain.to_vec()
@@ -224,7 +224,7 @@ pub fn Program.wake(mut p: Program, points: u64) -> bool needs { std.tasks.Tasks
     let src = std.mem.take(mut p.waiting)
     let domain = std.mem.take(mut p.domain)
     // Straight integer code this long may want the GPU, which takes its time to get ready.
-    let gpu: u64 = if src.len() / 64 >= SH_WORTH / std.num.max(points, 1) && looks_straight(src) { Jit.gpu_start(RC_SOURCE, RC_NAME) } else { 0 }
+    let gpu: u64 = if src.len() / 64 >= SH_WORTH / std.num.max(points, 1) && looks_straight(src) { Jit.gpu_start(rc_source(false), RC_NAME) } else { 0 }
     let r = try Program.compile_wide(src, domain, p.outputs)
     let .Ok(q) = move r else { return false }
     p = move q
@@ -246,7 +246,7 @@ pub fn Program.compile_wide(src: [u8], domain: [f64], outputs: u32) -> Program n
     if pieces >= 3 && domain.len() == 4 && outputs <= 64 {
         if compile_parts(src, domain, pieces) is .Some(c) {
             if c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
-            return Program.of_compiler(c, 2, outputs, .Auto)
+            return Program.from_compiler(c, 2, outputs, .Auto)
         }
     }
     Program.compile_with(src, domain, outputs, .Auto)?

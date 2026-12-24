@@ -65,10 +65,10 @@ pub fn Program.compile_with(src: [u8], domain: [f64], outputs: u32, engine: Engi
     c.run(first_state(domain))
     if c.broken { fail .Malformed }
     if !c.complex && c.states[c.final.to_u64()].stack.len() < outputs.to_u64() { fail .Malformed }
-    Program.of_compiler(c, inputs, outputs, engine)
+    Program.from_compiler(c, inputs, outputs, engine)
 }
 /// The program of a compiler that has run without breaking.
-pub fn Program.of_compiler(move c: Compiler, inputs: u64, outputs: u32, engine: Engine) -> Program {
+pub fn Program.from_compiler(move c: Compiler, inputs: u64, outputs: u32, engine: Engine) -> Program {
     let p = Program {
         code: [], regs: 0, outputs: outputs, inputs: inputs.to_u32(), tokens: .None, steps: [], kernels: [], loops: [], shapes: [], binds: [],
         consts: [], stream: [], results: [], machine: [], entries: [], links: [], native: 0, temp: 0, scratch: 0, size: HEAD, relay: .None, waiting: [], domain: [], gpu: 0,
@@ -475,12 +475,17 @@ priv fn Program.collect(p: Program, n: u64, ws: Work, mut out: Vec<f64>) {
 pub fn Program.run_head(p: Program, r: Relay, xs: [f64], n: u64, mut ws: Work, mut states: Vec<u32>) needs { Jit } {
     if n == 0 || n > BATCH { return }
     if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
-    ws.fast = p.native != 0 && Jit.on()
     for j in 0..p.inputs.to_u64() {
         let at = offset_of(j.to_u32()).to_u64()
         let to = ws.mem.slice_mut(at, at + n)
         let _ = to.copy_from(xs[j * n..(j + 1) * n])
     }
+    p.head_lanes(r, n, mut ws, mut states)
+}
+/// The same with the operands already in their places.
+pub fn Program.head_lanes(p: Program, r: Relay, n: u64, mut ws: Work, mut states: Vec<u32>) needs { Jit } {
+    if n == 0 || ws.mem.len() < p.size { return }
+    ws.fast = p.native != 0 && Jit.on()
     p.walk(0, r.before, n, mut ws)
     let x = offset_of(r.x0).to_u64()
     let y = offset_of(r.y0).to_u64()
@@ -489,6 +494,12 @@ pub fn Program.run_head(p: Program, r: Relay, xs: [f64], n: u64, mut ws: Work, m
 /// The last part, for the points whose values after the recurrence are `states`.
 pub fn Program.run_tail(p: Program, r: Relay, states: [u32], mut ws: Work, mut out: Vec<f64>) needs { Jit } {
     out.clear()
+    if states.is_empty() || states.len() > BATCH { return }
+    p.tail_lanes(r, states, mut ws)
+    p.collect(states.len(), ws, mut out)
+}
+/// The same, leaving the results in their places.
+pub fn Program.tail_lanes(p: Program, r: Relay, states: [u32], mut ws: Work) needs { Jit } {
     let n = states.len()
     if n == 0 || n > BATCH { return }
     if ws.mem.len() < p.size { ws.mem = Vec.filled(p.size, 0.0) }
@@ -500,7 +511,6 @@ pub fn Program.run_tail(p: Program, r: Relay, states: [u32], mut ws: Work, mut o
         ws.mem[y + i] = (states[i] >> 16).to_f64()
     }
     p.walk(r.after, p.steps.len(), n, mut ws)
-    p.collect(n, ws, mut out)
 }
 /// Runs a program exactly as it is written, one operator after another, on `n` points laid out as for [[Program.run]]. This is
 /// the meaning that compiled programs must keep, and tests compare them with it.

@@ -17,7 +17,7 @@ pub fn Relay.by_hand(r: Relay, mut states: [u32]) {
 }
 /// Does it on the GPU and waits, for tests. False when there is no GPU.
 pub fn Relay.by_gpu(r: Relay, mut states: Vec<u32>) -> bool needs { Jit } {
-    let g = Jit.gpu_start(RC_SOURCE, RC_NAME)
+    let g = Jit.gpu_start(rc_source(r.turns.full), RC_NAME)
     while Jit.gpu_state(g) == 0 {}
     if Jit.gpu_state(g) != 1 { return false }
     let n = states.len()
@@ -65,7 +65,7 @@ priv struct Board {
 @derive(Copy) priv enum Task { Quit, Setup, Pack { from: u64, jobs: u64 }, Unpack { from: u64, at: u64, points: u64, check: bool }, Own { job: u64 }, Wait { cmd: u64 } }
 
 /// Everything a worker needs to know.
-priv struct Plan { d: [f64; 4], limits: Vec<f64>, k: geo.Mat, box: geo.IRect, total: u64, g: u64, load: u64 }
+priv struct Plan { f: Field, total: u64, g: u64, load: u64 }
 
 /// Takes a landed flight off the board.
 priv fn Board.leave(mut b: Board, i: u64) {
@@ -75,21 +75,28 @@ priv fn Board.leave(mut b: Board, i: u64) {
 }
 /// Moves the flights that ended. Gives back what failed.
 priv fn Board.land(mut b: Board, g: u64) needs { Jit } {
-    while !b.flights.is_empty() {
-        let s = Jit.gpu_poll(g, b.flights[0].cmd, false)
-        if s == 0 { return }
-        let .Ok(f) = try b.flights.remove(0) else { return }
+    let n: u64 = 0
+    while n < b.flights.len() {
+        let state = Jit.gpu_poll(g, b.flights[n].cmd, false)
+        if state == 0 { break }
+        let jobs = b.flights[n].jobs
+        let from = b.flights[n].from
         // Somebody may still be waiting for it.
-        b.over.push(f.cmd)
-        let now = std.perf.now_ns()
-        if s != 1 {
+        b.over.push(b.flights[n].cmd)
+        if state == 1 {
+            b.did += jobs
+            b.pace = (std.perf.now_ns() - b.since).to_f64() / b.did.to_f64()
+            b.landed.push(Landed { from: from, sizes: std.mem.take(mut b.flights[n].sizes), next: 0, at: from * SH_JOB, good: false })
+        } else {
             b.gpu = 3
-            b.again.push((f.from, f.jobs))
-            continue
+            b.again.push((from, jobs))
         }
-        b.did += f.jobs
-        b.pace = (now - b.since).to_f64() / b.did.to_f64()
-        b.landed.push(Landed { from: f.from, sizes: f.sizes, next: 0, at: f.from * SH_JOB, good: false })
+        n += 1
+    }
+    if n > 0 {
+        b.flights.reverse()
+        b.flights.truncate(b.flights.len() - n)
+        b.flights.reverse()
     }
 }
 /// What a worker whose jobs take `mine` nanoseconds does next.
@@ -162,47 +169,9 @@ priv fn Board.reject(mut b: Board, from: u64) {
     b.again.push((from, 1))
 }
 
-/// Pixels first..first + n of `box` that lie in the domain: coordinates (every x, then every y) and which they are.
-priv fn span_points(p: Plan, first: u64, n: u64, mut xs: Vec<f64>, mut at: Vec<u32>) {
-    let w = p.box.w().to_u64()
-    let ys: Vec<f64> = []
-    xs.clear()
-    at.clear()
-    for i in 0..n {
-        let q = first + i
-        let (x, y) = p.k.apply(p.box.x0.to_f64() + (q % w).to_f64() + 0.5, p.box.y0.to_f64() + (q / w).to_f64() + 0.5)
-        if x >= p.d[0] && x <= p.d[1] && y >= p.d[2] && y <= p.d[3] {
-            xs.push(bound(x, p.limits, 0))
-            ys.push(bound(y, p.limits, 1))
-            at.push(i.to_u32())
-        }
-    }
-    xs.append_copy(ys)
-}
-/// Results of a program to the colors of job `job`.
-priv fn span_colors(s: Shading, range: [f64], res: [f64], m: u64, outputs: u64, at: [u32], n: u64) -> Vec<f32> {
-    let out: Vec<f32> = Vec.filled(4 * n, 0.0)
-    if m == 0 { return out }
-    let mid: Vec<f32> = []
-    for j in 0..outputs { for i in 0..m { mid.push(bound(res[j * m + i], range, j).to_f32()) } }
-    let rgb: Vec<f32> = []
-    pad_zeros(mut mid, s.space.comps().to_u64() * m)
-    s.space.rgb_many(mid, m, mut rgb)
-    for j in 0..m {
-        let i = at[j].to_u64() * 4
-        out[i] = rgb[j]
-        out[i + 1] = rgb[m + j]
-        out[i + 2] = rgb[2 * m + j]
-        out[i + 3] = 1.0
-    }
-    out
-}
-
-priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, range: [f64], p: Plan, board: Mutex<Board>) needs { Jit } {
+priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, p: Plan, board: Mutex<Board>) needs { Jit } {
     let ws = Work.new()
-    let xs: Vec<f64> = []
-    let at: Vec<u32> = []
-    let res: Vec<f64> = []
+    let none = Strays { pixels: [], lanes: [], left: 0 }
     let mine: u64 = 0
     let g = p.g
     loop {
@@ -229,9 +198,9 @@ priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, range: [f64], p:
                 let states: Vec<u32> = []
                 let sizes: Vec<u32> = []
                 for j in from..from + jobs {
-                    span_points(p, j * SH_JOB, std.num.min(SH_JOB, p.total - j * SH_JOB), mut xs, mut at)
-                    prog.run_head(r, xs, at.len(), mut ws, mut states)
-                    sizes.push(at.len().to_u32())
+                    let m = prog.place_field(p.f, j * SH_JOB, std.num.min(SH_JOB, p.total - j * SH_JOB), mut ws)
+                    prog.head_lanes(r, m, mut ws, mut states)
+                    sizes.push(m.to_u32())
                 }
                 let points = states.len()
                 while states.len() % RC_WIDE != 0 { states.push(0) }
@@ -249,18 +218,18 @@ priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, range: [f64], p:
                 let states: Vec<u32> = Vec.filled(points, 0)
                 Jit.gpu_read(board.with({ mut b => b.io_at }) + first * 4, mut states)
                 let n = std.num.min(SH_JOB, p.total - from * SH_JOB)
-                span_points(p, from * SH_JOB, n, mut xs, mut at)
-                let good = at.len() == points
+                let good = prog.place_field(p.f, from * SH_JOB, n, mut ws) == points
                 if good && check && points > 0 {
                     let i = (from * 7919) % points
                     let before: Vec<u32> = []
-                    prog.run_head(r, xs, points, mut ws, mut before)
+                    prog.head_lanes(r, points, mut ws, mut before)
                     let (x, y) = r.turns.direct(before[i] & 0xffff, before[i] >> 16)
                     good = states[i] == x | (y << 16)
                 }
                 if good {
-                    prog.run_tail(r, states, mut ws, mut res)
-                    let c = span_colors(s, range, res, points, prog.outputs.to_u64(), at, n)
+                    let c: Vec<f32> = Vec.filled(4 * n, 0.0)
+                    prog.tail_lanes(r, states, mut ws)
+                    prog.color_lanes(p.f, s.space, points, mut ws, mut c)
                     board.with { mut b =>
                         b.out.push((from, move c))
                         if check { b.verified(from) }
@@ -276,10 +245,8 @@ priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, range: [f64], p:
             .Own { job } => {
                 let t0 = std.perf.now_ns()
                 let n = std.num.min(SH_JOB, p.total - job * SH_JOB)
-                span_points(p, job * SH_JOB, n, mut xs, mut at)
-                let m = at.len()
-                if m > 0 { prog.run(xs, m, mut ws, mut res) }
-                let c = span_colors(s, range, res, m, prog.outputs.to_u64(), at, n)
+                let c: Vec<f32> = Vec.filled(4 * n, 0.0)
+                prog.paint_field(p.f, s.space, job * SH_JOB, mut ws, mut c, mut none)
                 board.with { mut b => b.out.push((job, move c)) }
                 mine = std.perf.now_ns() - t0
             }
@@ -292,12 +259,12 @@ priv fn Shading.plane_shared(s: Shading, k: geo.Mat, box: geo.IRect, prog: Progr
     let total = box.w().to_u64() * box.h().to_u64()
     let load = std.num.max(SH_LOAD / (std.num.max(r.turns.count(), 1) * SH_JOB), 1)
     let d: [f64; 4] = if s.geometry is .Plane { domain: x, .. } { x } else { [0.0, 1.0, 0.0, 1.0] }
-    let p = Plan { d: d, limits: domain.to_vec(), k: k, box: box, total: total, g: g, load: load }
+    let p = Plan { f: Field.of(k, box, d, domain, range), total: total, g: g, load: load }
     let jobs = (total + SH_JOB - 1) / SH_JOB
     let board = Mutex.new(Board {
         from: 0, to: jobs, again: [], gpu: 0, rounds: 0, segs: 0, io: 0, io_at: 0, flights: [], landed: [], over: [], packing: 0, since: 0, did: 0, pace: 0.0, out: [],
     })
-    std.tasks.parallel_for(std.tasks.Tasks.width(), { _ => s.share_work(prog, r, range, p, board) })
+    std.tasks.parallel_for(std.tasks.Tasks.width(), { _ => s.share_work(prog, r, p, board) })
     let b = Mutex.into_inner(move board)
     for o in b.over { Jit.gpu_release(g, o) }
     for o in [b.rounds, b.segs, b.io] { Jit.gpu_release(g, o) }
@@ -313,7 +280,7 @@ pub fn Shading.plane_with_gpu(s: Shading, k: geo.Mat, box: geo.IRect, mut out: V
         let .Some(r) = prog.relay else { return false }
         let points = box.w().to_u64() * box.h().to_u64()
         if prog.native == 0 || r.turns.count() < SH_WORTH / std.num.max(points, 1) { return false }
-        let g = if prog.gpu != 0 { prog.gpu } else { Jit.gpu_start(RC_SOURCE, RC_NAME) }
+        let g = if prog.gpu != 0 && !r.turns.full { prog.gpu } else { Jit.gpu_start(rc_source(r.turns.full), RC_NAME) }
         if g == 0 { return false }
         s.plane_shared(k, box, prog, r, domain, range, g, mut out)
         return true

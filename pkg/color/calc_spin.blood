@@ -69,7 +69,7 @@ const SP_PATIENCE: u64 = 500
         }
         let k = std.num.min(std.num.min(if done > 512 { SP_LONG } else { 16 }, stage), left)
         let chunks = std.num.max(std.num.min(stage, left) / k, 1)
-        p.chunk(l, k, chunks, live, many, ws.fast, mut ws.mem, base)
+        p.chunk(l, k, chunks, live, many, mut ws.mem, base)
         // Lanes that go on, lanes that will never change again, and lanes in longer cycles.
         let (stay, flat, turning, stuck) = ws.sort_lanes(row_period(l, base), live)
         if stay < live {
@@ -219,7 +219,7 @@ priv fn Program.finish_turns(p: Program, l: Loop, binds: [u32], mut ws: Work, ba
             for i in 0..m { ws.mem[row(l, base, j, 0) + i] = if l.roles[j].class == C_COUNTER { 0.0 } else { ws.mem[row(l, side, j, 0) + list[i].to_u64()] } }
         }
         if !head.even {
-            p.chunk(l, head.period, 1, m, true, ws.fast, mut ws.mem, base)
+            p.chunk(l, head.period, 1, m, true, mut ws.mem, base)
             for j in 0..vars {
                 if l.roles[j].class != C_COUNTER { continue }
                 let g = l.roles[j].gain
@@ -231,7 +231,7 @@ priv fn Program.finish_turns(p: Program, l: Loop, binds: [u32], mut ws: Work, ba
                 }
             }
         }
-        if head.rest > 0 { p.chunk(l, head.rest, 1, m, true, ws.fast, mut ws.mem, base) }
+        if head.rest > 0 { p.chunk(l, head.rest, 1, m, true, mut ws.mem, base) }
         for i in 0..m {
             let id = ws.keys[list[i].to_u64()].id.to_u64()
             for j in 0..vars {
