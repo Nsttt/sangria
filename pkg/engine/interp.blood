@@ -210,7 +210,8 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
     let dw = (wx * wx + wy * wy).sqrt()
     let dh = (hx * hx + hy * hy).sqrt()
     // Cells inside cells multiply, so nested patterns only get a handful of direct tiles each.
-    let few = if c.nest == 0 { count * (st.data.len() + 64).to_f64() < 4.0e5 } else if count > 400.0 || dw < 128.0 || dh < 128.0 { false } else {
+    // Many small ones are better from a texture too: drawn in place, the edges they share are mixed twice.
+    let few = if c.nest == 0 { !(count > 16.0 && dw < 64.0 && dh < 64.0) && count * (st.data.len() + 64).to_f64() < 4.0e5 } else if count > 400.0 || dw < 128.0 || dh < 128.0 { false } else {
         // The count is of a box around the area, which turned patterns fill badly.
         let seen: u32 = 0
         for j in 0..(j1 - j0 + 1.0).to_u64() { for i in 0..(i1 - i0 + 1.0).to_u64() {
@@ -474,8 +475,10 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let opaque = outer.fill_alpha >= 1.0 && (outer.blend is .Normal) && outer.smask == NONE
     let alone = d.name(gs) == "Transparency"
     let isolated = alone && flag_of(mut d, gk, "I", false)
-    if !bare && c.hidden == 0 && isolated && (if c.dense { c.grouped(mut d, res, f, outer, depth) } else { c.fine(mut d, res, f, outer, depth) }) { return }
-    if !bare && c.hidden == 0 && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
+    // In a knockout group every object starts from the backdrop again, so its content cannot be drawn on its own.
+    let knock = alone && flag_of(mut d, gk, "K", false)
+    if !bare && c.hidden == 0 && isolated && !knock && (if c.dense { c.grouped(mut d, res, f, outer, depth) } else { c.fine(mut d, res, f, outer, depth) }) { return }
+    if !bare && c.hidden == 0 && (alone || opaque) && !knock && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
     let before = c.items.len()
     let blended = c.blended

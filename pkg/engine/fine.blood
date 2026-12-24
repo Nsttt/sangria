@@ -28,7 +28,7 @@ fn Ctx.mixing(mut c: Ctx, mut d: cos.Doc, f: cos.Obj, level: u32) -> u32 {
     // Also what a form inside itself finds.
     c.mixes.insert(id, 0)
     let g = d.get(f, "Group")
-    if !flag_of(mut d, g, "I", false) { return 0 }
+    if !flag_of(mut d, g, "I", false) || flag_of(mut d, g, "K", false) { return 0 }
     let r = d.get(f, "Resources")
     let gs = d.get(r, "ExtGState")
     let blends = false

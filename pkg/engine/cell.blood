@@ -96,8 +96,10 @@ fn soften(src: [f32], w: u64, h: u64, ex: (f64, f64), ey: (f64, f64), p: (f64, f
         kx = std.f64.max(0.25, 1.0 - BLUR * 12.0 / std.f64.max(1.0e-9, ex.0 * ex.0 + ex.1 * ex.1)).sqrt()
         ky = std.f64.max(0.25, 1.0 - BLUR * 12.0 / std.f64.max(1.0e-9, ey.0 * ey.0 + ey.1 * ey.1)).sqrt()
     }
-    let half = gather(src, w, h, taps_along((ex.0 * kx, ex.1 * kx), p, w, h), 0)
-    gather(half, w, h, taps_along((ey.0 * ky, ey.1 * ky), (0.5, 0.5), w, h), 1)
+    // Each pass brings the start along its own axis, or its samples would fall between the texels of the other.
+    let flat = std.f64.abs(ex.0) >= std.f64.abs(ex.1)
+    let half = gather(src, w, h, taps_along((ex.0 * kx, ex.1 * kx), if flat { (p.0, 0.5) } else { (0.5, p.1) }, w, h), 0)
+    gather(half, w, h, taps_along((ey.0 * ky, ey.1 * ky), if flat { (0.5, p.1) } else { (p.0, 0.5) }, w, h), 1)
 }
 /// Second moment (texels squared) the texture and its look-ups add.
 const BLUR: f64 = 0.25
