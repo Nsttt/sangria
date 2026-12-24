@@ -74,7 +74,7 @@ fn nameless(s: [u8]) -> bool {
 fn Ctx.frieze_key(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, s: State) -> Option<FriezeKey> {
     let whole = geo.IRect { x0: 0, y0: 0, x1: c.size[0].to_i32(), y1: c.size[1].to_i32() }
     let plain = s.fill_alpha >= 1.0 && s.line_alpha >= 1.0 && (s.blend is .Normal) && s.smask == NONE && s.clip == NONE && s.clip_box == whole
-    if !plain || c.knock || c.dense || c.locked || c.nest > 0 || c.deep > 0 || s.dash != NONE || s.font != NONE || s.fill.space > 2 || s.line.space > 2 { return .None }
+    if !plain || c.knock || c.under || c.dense || c.locked || c.nest > 0 || c.deep > 0 || s.dash != NONE || s.font != NONE || s.fill.space > 2 || s.line.space > 2 { return .None }
     if !(s.fill.pattern is .Null) || !(s.line.pattern is .Null) || s.fill.none || s.line.none { return .None }
     if c.size[0].to_u64() * c.size[1].to_u64() * 16 > FRIEZE_BYTES { return .None }
     let id = ref_key(f)

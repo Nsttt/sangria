@@ -158,7 +158,9 @@ fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, ink: Ink, to: geo.Mat, tw
     c.blended = false
     let coarse = c.grain
     let knock = c.knock
+    let under = c.under
     c.knock = false
+    c.under = false
     c.grain = grain
     let q = State { ctm: to, clip_box: geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() } }
     // A cell bigger than its step spills over its neighbours.
@@ -176,6 +178,7 @@ fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, ink: Ink, to: geo.Mat, tw
     c.blended = blended
     c.grain = coarse
     c.knock = knock
+    c.under = under
     (rasterize_rgba(c.book, sc, tw, th), mixes)
 }
 /// Whether all there is in a texture is white, more or less opaque.

@@ -73,6 +73,8 @@ pub struct Ctx {
     dense: bool = false,
     /// Whether what is drawn now goes straight into a knockout group.
     knock: bool = false,
+    /// Whether a group around this one is a knockout group, however far out: its objects need shape as well as alpha.
+    under: bool = false,
     /// Page pixels to a pixel of the surface being drawn: less than one inside textures.
     grain: f64 = 1.0,
     /// Decoded images: (image, reduction, stencil color) to a texture source.
@@ -274,7 +276,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         // Cells side by side, without gaps or anything in them that looks at what is behind.
         let blended = c.blended
         c.blended = false
-        let apart = xs >= (cell.x1 - cell.x0) * 0.999999 && ys >= (cell.y1 - cell.y0) * 0.999999 && !c.knock && c.sewing < SEAMS_DEEP && many_seen(cell, xs, ys, [i0, i1, j0, j1], m, q.clip_box)
+        let apart = xs >= (cell.x1 - cell.x0) * 0.999999 && ys >= (cell.y1 - cell.y0) * 0.999999 && !c.knock && !c.under && c.sewing < SEAMS_DEEP && many_seen(cell, xs, ys, [i0, i1, j0, j1], m, q.clip_box)
         if apart { c.sewing += 1 }
         let cells: Vec<Patch> = []
         for j in 0..(j1 - j0 + 1.0).to_u64() {
@@ -436,7 +438,9 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     let blended = c.blended
     let hidden = c.hidden
     let knock = c.knock
+    let under = c.under
     c.knock = false
+    c.under = false
     c.hidden = 0
     // Inside finely sampled groups a mask is as sharp as it would be on the page.
     let step = if c.dense && std.num.min(c.size[0], c.size[1]) >= 256 { MASK_STEP } else { 1 }
@@ -448,6 +452,7 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     c.form(mut d, res, g, q, depth + 1, true)
     c.hidden = hidden
     c.knock = knock
+    c.under = under
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
     let sc = c.seal_soon(move saved, 0)
@@ -493,7 +498,7 @@ fn tile_side(v: f64) -> u32 { let s: u32 = 16; while (s - 2 * QUAD_EDGE).to_f64(
 fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, isolated: bool, depth: u32) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
     let id = ref_key(f)
     let use_ = c.forms.get_cloned(id) ?? FormUse {}
-    if id == 0 || c.knock || use_.uses < TILE_USES || !(use_.pure || isolated) || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) { return false }
+    if id == 0 || c.knock || c.under || use_.uses < TILE_USES || !(use_.pure || isolated) || !(outer.fill.pattern is .Null) || !(outer.line.pattern is .Null) { return false }
     let bb = numbers(mut d, f, "BBox")
     if bb.len() < 4 { return false }
     let r = rect_of(bb)
@@ -556,7 +561,9 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let alone = d.name(gs) == "Transparency"
     let isolated = alone && flag_of(mut d, gk, "I", false)
     // In a knockout group every object starts from the backdrop again, so its content cannot be drawn on its own.
-    let knock = (alone && flag_of(mut d, gk, "K", false)) || c.knock
+    let own = alone && flag_of(mut d, gk, "K", false)
+    let was = c.under
+    let knock = own || c.knock || c.under
     if !bare && c.hidden == 0 && isolated && !knock && (if c.dense { c.grouped(mut d, res, f, outer, depth) } else { c.fine(mut d, res, f, outer, depth) }) { return }
     if !bare && c.hidden == 0 && (alone || opaque) && !knock && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
@@ -580,7 +587,8 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         let plain = opaque && !knock && !c.knock
         let o = outer
         if plain { o.clip = NONE } else { s.clip = NONE }
-        at = c.open_group(o, isolated, knock, outer.fill_alpha, box)
+        at = c.open_group(o, isolated, own, outer.fill_alpha, box)
+        c.under = knock
         s.fill_alpha = 1.0
         s.line_alpha = 1.0
         s.blend = .Normal
@@ -588,7 +596,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     }
     if bb.len() >= 4 { c.add_clip(mut s, rast.flatten_in(p, s.ctm, TOL, roomy(s.clip_box)), false) }
     c.form_content(mut d, res, f, s, depth)
-    if group { c.close_group(at) }
+    if group { c.close_group(at); c.under = was }
     if id != 0 {
         let u = c.forms.get_cloned(id) ?? FormUse {}
         c.forms.insert(id, FormUse { uses: u.uses + 1, items: std.num.max(u.items, c.items.len() - std.num.min(before, c.items.len())), pure: !c.blended && (u.uses == 0 || u.pure) })
