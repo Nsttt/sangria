@@ -269,6 +269,41 @@ fn Ctx.borrow_keep(mut c: Ctx, move k: Keep) {
 
 // ---- workers ----
 
+/// A plain rectangle that covers every row of a band, and maybe not all of its first and last columns.
+@derive(Copy) struct Backdrop { ink: [f32; 4], x0: f32, x1: f32 }
+
+/// Is item `i` a plain rectangle in one opaque color over all rows of `box`?
+fn backdrop_of(book: Book, scene: u32, i: u32, box: geo.IRect) -> Option<Backdrop> {
+    let items = book.scenes[scene.to_u64()].items.view_of()
+    if i.to_u64() >= items.len() { return .None }
+    let it = items[i.to_u64()]
+    if !(it.op is .Fill) || it.source != NONE || it.clip != NONE || it.smask != NONE || it.alpha < 1.0 || !(it.blend is .Normal) || !it.smooth || it.box.meet(box) != box { return .None }
+    let e: view rast.Edges = book.edges[it.shape.to_u64()]
+    if !e.rect || e.lines.len() != 16 { return .None }
+    let (x0, y0, x1, y1) = (e.lines[0], e.lines[1], e.lines[0], e.lines[1])
+    for k in 0..8u64 { let x = e.lines[k * 2]; let y = e.lines[k * 2 + 1]; x0 = std.f32.min(x0, x); x1 = std.f32.max(x1, x); y0 = std.f32.min(y0, y); y1 = std.f32.max(y1, y) }
+    if !(y0 <= box.y0.to_f32() && y1 >= box.y1.to_f32()) { return .None }
+    .Some(Backdrop { ink: [it.rgb[0], it.rgb[1], it.rgb[2], 1.0], x0: x0, x1: x1 })
+}
+/// A band as that rectangle leaves it on `paper`, which is the same in every channel.
+@overflow(wrap)
+fn backdrop_fill(mut px: [f32], b: Backdrop, box: geo.IRect, paper: f32) {
+    let c = b.ink
+    let two = std.simd.f32x8.from_array([c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]])
+    let i: u64 = 0
+    while i + 8 <= px.len() { std.simd.f32x8.store_slice(two, mut px, i); i += 8 }
+    while i < px.len() { px[i] = c[i & 3]; i += 1 }
+    let w = box.w().to_u64()
+    for x in 0..w {
+        let f = (box.x0 + x.to_i32()).to_f32()
+        if b.x0 <= f && b.x1 >= f + 1.0 { continue }
+        // Coverage in whole steps, as a mask would have it.
+        let part = std.f32.max(0.0, std.f32.min(b.x1, f + 1.0) - std.f32.max(b.x0, f))
+        let a = (part * 255.0f32 + 0.5f32).to_i32().to_f32() / 255.0f32
+        for y in 0..box.h().to_u64() { for k in 0..4u64 { px[(y * w + x) * 4 + k] = paper + (c[k] - paper) * a } }
+    }
+}
+
 /// A worker nobody is using, or a new one.
 fn crew_take(idle: std.sync.Mutex<Vec<Worker>>) -> Worker {
     let one = idle.with { mut v => v.try_pop() }

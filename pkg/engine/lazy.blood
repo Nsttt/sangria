@@ -42,7 +42,8 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
     if todo.is_empty() { return }
     let wide = wide_ops(todo)
     let work: u64 = 0
-    for q in todo { work += if q.font == NONE { q.path.ops.len() + 8 } else { 32 } }
+    let many: u64 = 0
+    for q in todo { let w = if q.font == NONE { q.path.ops.len() + 8 } else { 32 }; work += w; if w >= 64 { many += 1 } }
     // Huge paths one by one, each by all the workers.
     if work >= HEAP_MIN && todo.len() < 256 {
         for i in 0..todo.len() {
@@ -54,7 +55,8 @@ fn Ctx.settle(mut c: Ctx) needs { std.tasks.Tasks } {
         }
         todo.retain { q => q.at != NONE }
     }
-    if todo.len() < LAZY_MIN && work < 4096 {
+    // A curve takes a fifth of a microsecond or more; a few paths of many are worth sharing out too.
+    if todo.len() < LAZY_MIN && work < 4096 && !(many >= 4 && work >= 512) {
         for q in todo { if std.perf.now_ns() > c.settle_by || c.edge_bytes > c.most_edges { c.stopped = true; break }; let r = if q.font == NONE { flat_ink(q.path, q, wide) } else { flat_ink(c.fonts[q.font.to_u64()].paths[q.glyph.to_u64()], q, wide) }; c.edge_bytes += r.edges.lines.len() * 4; c.place(q.at, move r) }
         return
     }
