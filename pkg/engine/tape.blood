@@ -75,9 +75,9 @@ fn Tape.polygon(mut t: Tape) -> u64 {
         k -= 1
         points += 1
     }
-    // What comes before has to be a finished object, not more of this path.
+    // What comes before has to be a finished object, not more of this path. At the start of a tape only the interpreter knows,
+    // and it looks: a run on top of an open path is taken apart.
     if k > 0 { let b = t.ops[k - 1]; if b < T_STROKE || b == T_SLOW { return 0 } }
-    if k == 0 { return 0 }
     if t.ops[m - 1] == T_RECT {
         let n = t.nums.len()
         let x = t.nums[n - 4]
@@ -89,7 +89,7 @@ fn Tape.polygon(mut t: Tape) -> u64 {
         t.nums.push(x + w); t.nums.push(y + h); t.nums.push(x); t.nums.push(y + h)
     }
     t.ops.truncate(k)
-    let more = t.ops[k - 1] == T_POLYGONS
+    let more = k > 0 && t.ops[k - 1] == T_POLYGONS
     if !more { t.ops.push(T_POLYGONS); t.runs.push((0, 0)); t.bounds.push(EMPTY) }
     let r = t.runs.len() - 1
     t.runs[r].0 += 1
