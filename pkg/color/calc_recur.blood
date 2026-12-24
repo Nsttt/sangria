@@ -1,0 +1,292 @@
+/// Integer recurrences of second order. When a whole stretch of integer code only ever keeps its last two values, and each
+/// new one is (x + a y^2 + b y + k) mod m, or the same with `xor` and m a power of two, the program is that list of numbers
+/// a, b, k and m: Feistel networks, quadratic and linear generators, however they were written. A list like that is the same
+/// work for every point, which is what a GPU is good at. What is not proven here is not taken, and the processor does it.
+///
+/// The GPU does the rounds modulo any other m in f32, with y in -m/2..m/2: every intermediate result is a whole number up to
+/// 2^24, so nothing is rounded. Rounds modulo a power of two are done in 16 bits, and masked at the end.
+namespace color
+
+/// Biggest whole number the f32 rounds may reach.
+const RC_MOST: i64 = 16777216
+/// Words of a segment, as in `Seg` below.
+const RC_SEG: u64 = 8
+const RC_REAL: u32 = 0
+const RC_BITS: u32 = 1
+
+/// Rounds as pairs of words (a, b, k and whether it is `xor`, in 16 bits each) and the segments that share a modulus.
+pub struct Recur {
+    rounds: Vec<u32>, segs: Vec<u32>
+    /// First item and one past the last; the variables that hold the older and the newer value, before and after.
+    first: u64, end: u64, x0: u32, y0: u32, x: u32, y: u32
+    /// Bounds of the two values as they are held now: f32 around zero, or exact.
+    hx: i64, hy: i64
+    /// Largest exact values.
+    cx: i64, cy: i64
+    state: u8
+    /// Some round has a square with a factor, or with a multiple of the same value.
+    full: bool
+}
+const RC_IDLE: u8 = 0
+const RC_ON: u8 = 1
+/// Impossible.
+const RC_DONE: u8 = 2
+/// Finished: the item after it is something else.
+const RC_ENDED: u8 = 3
+pub fn Recur.new() -> Recur { Recur { rounds: [], segs: [], first: 0, end: 0, x0: 0, y0: 0, x: 0, y: 0, hx: 0, hy: 0, cx: 0, cy: 0, state: 0, full: false } }
+pub fn Recur.count(r: Recur) -> u64 { r.rounds.len() / 2 }
+pub fn Recur.drop(mut r: Recur) {
+    r.rounds = []
+    r.segs = []
+    r.state = RC_DONE
+}
+
+/// x + a y^2 + b y + k, or x xor the rest.
+@derive(Copy) priv struct Turn { a: i64, b: i64, k: i64, m: i64, mixes: bool }
+
+/// The modulus of a node that reduces, 0 for any other.
+priv fn modulus_of(g: Graph, n: Node) -> i64 {
+    if n.op == G_MOD {
+        let m = g.node(n.b)
+        return if m.op == G_K && m.k >= 8.0 && m.k <= 65536.0 { m.k.to_i64() } else { 0 }
+    }
+    if n.op == G_IAND {
+        let m = if g.is_const(n.b) { g.node(n.b) } else { g.node(n.a) }
+        return if m.op == G_K && is_mask(m.k) && m.k >= 7.0 && m.k <= 65535.0 { m.k.to_i64() + 1 } else { 0 }
+    }
+    0
+}
+/// Node `n`, which reduces modulo `m`, as a turn on nodes `x` and `y`.
+priv fn turn_of(g: Graph, n: Node, m: i64, x: u32, y: u32) -> Option<Turn> {
+    let id = if n.op == G_IAND && !g.is_const(n.b) { n.b } else { n.a }
+    let u = g.node(id)
+    if u.kind != INT || !(u.lo >= 0.0) { return .None }
+    let t = Turn { a: 0, b: 0, k: 0, m: m, mixes: u.op == G_IXOR }
+    if t.mixes {
+        if m & (m - 1) != 0 || (u.a != x && u.b != x) { return .None }
+        id = if u.a == x { u.b } else { u.a }
+    }
+    let s = Sum { whole: 0, count: 0, terms: [Term { a: 0, b: NONE, k: 0, minus: false }; 8] }
+    if !sum_of(g, id, false, mut s, 0) { return .None }
+    t.k = s.whole
+    let older: u64 = 0
+    for i in 0..s.count {
+        let e = s.terms[i]
+        if e.a == x && e.b == NONE && e.k == 1 && !e.minus { older += 1; continue }
+        let q = g.node(e.a)
+        if e.b == NONE && q.op == G_MUL && q.a == y && q.b == y { t.a += if e.minus { 0 - e.k } else { e.k }; continue }
+        if e.a != y || (e.b != NONE && e.b != y) { return .None }
+        if e.b == y { t.a += if e.minus { -1 } else { 1 } } else { t.b += if e.minus { 0 - e.k } else { e.k } }
+    }
+    if older != (if t.mixes { 0 } else { 1 }) { return .None }
+    .Some(t)
+}
+
+/// Item `item` is 16-bit code: it cannot come right after the end, because it takes its values as the one before left them.
+pub fn Recur.narrowed(mut r: Recur, item: u64) { if r.state == RC_ENDED && item == r.end { r.drop() } }
+/// Adds a round, or says that it cannot be done exactly.
+priv fn Recur.push(mut r: Recur, t: Turn) -> bool {
+    let bits = t.m & (t.m - 1) == 0
+    let kind = if bits { RC_BITS } else { RC_REAL }
+    let at = r.segs.len()
+    if at == 0 || r.segs[at - RC_SEG] != kind || r.segs[at - RC_SEG + 5].to_i64() != t.m - 1 {
+        if !r.is_closed() { return false }
+        // Segments in f32 begin by reducing both values.
+        r.hx = t.m / 2 + 3
+        r.hy = r.hx
+        let m = t.m.to_f32()
+        r.segs.append_copy([kind, m.to_bits(), (1.0f32 / m).to_bits(), r.count().to_u32(), 0, (t.m - 1).to_u32(), 0, 0])
+        at += RC_SEG
+    }
+    let a = t.a
+    let b = t.b
+    let k = t.k
+    if !bits {
+        a = centered(a, t.m.to_i32()).to_i64()
+        b = centered(b, t.m.to_i32()).to_i64()
+        k = centered(k, t.m.to_i32()).to_i64()
+        let abs_a = if a < 0 { 0 - a } else { a }
+        let abs_b = if b < 0 { 0 - b } else { b }
+        if (abs_a * r.hy + abs_b) * r.hy + (if k < 0 { 0 - k } else { k }) + r.hx >= RC_MOST || t.m > 32767 { return false }
+        r.hx = r.hy
+        r.hy = t.m / 2 + 3
+    }
+    r.cx = r.cy
+    r.cy = t.m - 1
+    if a != 0 && (a != 1 || b != 0) { r.full = true }
+    r.rounds.push((a & 0xffff).to_u32() | ((b & 0xffff).to_u32() << 16))
+    r.rounds.push((k & 0xffff).to_u32() | (if t.mixes { 0x1_0000 } else { 0 }))
+    r.segs[at - RC_SEG + 4] += 1
+    true
+}
+
+/// Takes in the fragment in `g`, item `item` of the program, that has integers in 16 bits before and after and leads from the variables `vars` to `outs`.
+pub fn Recur.follow(mut r: Recur, g: Graph, vars: [Var], outs: [u32], item: u64) {
+    if r.state == RC_DONE || r.state == RC_ENDED { return }
+    if r.state == RC_ON && item != r.end { return r.drop() }
+    if vars.len() != 2 || outs.len() != 2 {
+        if r.state == RC_ON { r.state = RC_ENDED } else { r.drop() }
+        return
+    }
+    if r.state == RC_IDLE {
+        for v in vars { if !(v.lo >= 0.0 && v.hi <= 65535.0) { return r.drop() } }
+        r.first = item
+        // Which one is the older is only known by trying.
+        for y in 0..2u32 {
+            r.x = 1 - y
+            r.y = y
+            r.x0 = r.x
+            r.y0 = r.y
+            r.cx = vars[r.x.to_u64()].hi.to_i64()
+            r.cy = vars[r.y.to_u64()].hi.to_i64()
+            r.rounds.clear()
+            r.segs.clear()
+            if r.fragment(g, outs) { break }
+            if y == 1 { return r.drop() }
+        }
+        r.state = RC_ON
+    } else {
+        let rounds = r.rounds.len()
+        let segs = r.segs.len()
+        let count = r.segs[segs - RC_SEG + 4]
+        let held = (r.hx, r.hy, r.cx, r.cy)
+        if !r.fragment(g, outs) {
+            r.rounds.truncate(rounds)
+            r.segs.truncate(segs)
+            r.segs[segs - RC_SEG + 4] = count
+            r.hx = held.0
+            r.hy = held.1
+            r.cx = held.2
+            r.cy = held.3
+            r.state = RC_ENDED
+            return
+        }
+    }
+    r.end = item + 1
+}
+priv fn Recur.fragment(mut r: Recur, g: Graph, outs: [u32]) -> bool {
+    let n = g.nodes.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    for o in outs { used[o.to_u64()] = true }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !used[i] { continue }
+        let e = g.nodes[i]
+        if e.op == G_IN || e.op == G_K { continue }
+        used[e.a.to_u64()] = true
+        used[e.b.to_u64()] = true
+        if e.op == G_SEL { used[e.c.to_u64()] = true }
+    }
+    let x = NONE
+    let y = NONE
+    for j in 0..n {
+        if g.nodes[j].op != G_IN { continue }
+        if g.nodes[j].a == r.x { x = j.to_u32() } else if g.nodes[j].a == r.y { y = j.to_u32() }
+    }
+    if x == NONE || y == NONE { return false }
+    for j in 0..n {
+        if !used[j] { continue }
+        let m = modulus_of(g, g.nodes[j])
+        if m == 0 { continue }
+        let .Some(t) = turn_of(g, g.nodes[j], m, x, y) else { return false }
+        if !r.push(t) { return false }
+        x = y
+        y = j.to_u32()
+    }
+    // Everything else that is used is part of a turn: both results have to be the last two values.
+    if outs[0] == x && outs[1] == y { r.x = 0; r.y = 1; true } else if outs[0] == y && outs[1] == x { r.x = 1; r.y = 0; true } else { false }
+}
+/// Adds the rounds of the next piece of the program, whose items begin at `items` here.
+pub fn Recur.join(mut r: Recur, o: Recur, items: u64) {
+    // A recurrence that ended goes no further.
+    if r.state != RC_ON || r.end != items {
+        if o.state != RC_DONE || r.state != RC_ENDED { r.drop() }
+        return
+    }
+    if o.state != RC_ON && o.state != RC_ENDED { return r.drop() }
+    if o.first != 0 || o.x0 != r.x || o.y0 != r.y || !r.is_closed() { return r.drop() }
+    let rounds = r.count().to_u32()
+    r.rounds.append_copy(o.rounds)
+    let at = r.segs.len()
+    r.segs.append_copy(o.segs)
+    while at < r.segs.len() {
+        r.segs[at + 3] = r.segs[at + 3] + rounds
+        at += RC_SEG
+    }
+    r.end = items + o.end
+    r.x = o.x
+    r.y = o.y
+    r.cx = o.cx
+    r.cy = o.cy
+    r.state = o.state
+    r.full = r.full || o.full
+}
+/// Can the last segment end here? It leaves both values reduced, so both have to be of that segment, or fit.
+priv fn Recur.is_closed(r: Recur) -> bool {
+    let at = r.segs.len()
+    at == 0 || r.cx <= r.segs[at - RC_SEG + 5].to_i64()
+}
+/// Can the list be used?
+pub fn Recur.is_whole(r: Recur, items: u64) -> bool {
+    (r.state == RC_ON || r.state == RC_ENDED) && r.end <= items && !r.segs.is_empty() && r.is_closed()
+}
+
+/// The rounds one by one in whole numbers, for tests and to check what the GPU gives.
+pub fn Recur.direct(r: Recur, x: u32, y: u32) -> (u32, u32) {
+    let a = x.to_i64()
+    let b = y.to_i64()
+    for s in 0..r.segs.len() / RC_SEG {
+        let mask = r.segs[s * RC_SEG + 5].to_i64()
+        let from = r.segs[s * RC_SEG + 3].to_u64()
+        for i in from..from + r.segs[s * RC_SEG + 4].to_u64() {
+            let w = r.rounds[2 * i]
+            let k = r.rounds[2 * i + 1]
+            let t = (w.to_u16().to_i16().to_i64() * b + (w >> 16).to_u16().to_i16().to_i64()) * b + k.to_u16().to_i16().to_i64()
+            let v = if r.segs[s * RC_SEG] == RC_BITS { (if k >> 16 != 0 { t ^ a } else { t + a }) & mask } else {
+                let m = (t + a) % (mask + 1)
+                if m < 0 { m + mask + 1 } else { m }
+            }
+            a = b
+            b = v
+        }
+    }
+    (a.to_u32(), b.to_u32())
+}
+
+/// The program for the GPU.
+pub fn rc_source(full: bool) -> str { if full { "$RC_FULL$RC_SOURCE" } else { "$RC_SHORT$RC_SOURCE" } }
+/// Points each thread of the GPU takes, and rounds between two looks at the counter.
+const RC_WIDE: u64 = 8
+const RC_NAME: str = "recur"
+/// How a round multiplies y: by itself or by b, or by a y + b when some round needs both.
+const RC_SHORT: str = "#define BY(Y) (own?Y:k.y)\n"
+const RC_FULL: str = "#define BY(Y) (k.x*Y+k.y)\n"
+const RC_SOURCE: str = """
+#include <metal_stdlib>
+using namespace metal;
+#define ALL(S) for(int i=0;i<8;i++){S}
+#define F(X,Y,n) {float3 k=float3(c[r+n].xyz); bool own=c[r+n].x!=0; ALL(float v=fma(BY(Y[i]),Y[i],k.z+X[i]); X[i]=fma(-rint(v*inv),p,v);)}
+#define I(X,Y,n) {ushort4 k=ushort4(c[r+n]); bool own=k.x!=0; ALL(ushort t=ushort(ushort(BY(Y[i]))*Y[i]+k.z); X[i]=k.w?ushort(t^X[i]):ushort(t+X[i]);)}
+#define TWO(R,n) R(x,y,n) R(y,x,n+1)
+#define EIGHT(R) TWO(R,0) TWO(R,2) TWO(R,4) TWO(R,6)
+struct Seg{uint kind; float p; float inv; uint first; uint count; uint mask; uint a; uint b;};
+kernel void recur(device const short4*c [[buffer(0)]], device const Seg*s [[buffer(1)]], device ushort*io [[buffer(2)]], constant uint2&q [[buffer(3)]], uint id [[thread_position_in_grid]]){
+ ushort X[8],Y[8]; uint b=(q.y+id)*16; ALL(X[i]=io[b+2*i];Y[i]=io[b+2*i+1];)
+ for(uint j=0;j<q.x;j++){
+  uint r=s[j].first,e=r+s[j].count;
+  if(s[j].kind==0){
+   const float p=s[j].p,inv=s[j].inv; float x[8],y[8]; ALL(x[i]=X[i];y[i]=Y[i];x[i]=fma(-rint(x[i]*inv),p,x[i]);y[i]=fma(-rint(y[i]*inv),p,y[i]);)
+   for(;r+8<=e;r+=8){EIGHT(F)}
+   for(;r<e;r++){F(x,y,0) ALL(float t=x[i];x[i]=y[i];y[i]=t;)}
+   ALL(X[i]=ushort(x[i]<0?x[i]+p:x[i]);Y[i]=ushort(y[i]<0?y[i]+p:y[i]);)
+  } else {
+   ushort m=ushort(s[j].mask); thread ushort*x=X; thread ushort*y=Y;
+   for(;r+8<=e;r+=8){EIGHT(I)}
+   for(;r<e;r++){I(X,Y,0) ALL(ushort t=X[i];X[i]=Y[i];Y[i]=t;)}
+   ALL(X[i]&=m;Y[i]&=m;)
+  }
+ }
+ ALL(io[b+2*i]=X[i];io[b+2*i+1]=Y[i];)
+}
+"""

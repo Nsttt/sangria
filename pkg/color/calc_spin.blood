@@ -1,0 +1,319 @@
+/// Running a loop until every lane has done its rounds or is known to be in a cycle. Lanes that are done leave, and the others
+/// close ranks, so that the native code always works on full vectors of lanes that need it.
+namespace color
+
+/// Rounds between two looks at the state of a lane once it has gone on for long: a multiple of many periods.
+const SP_LONG: u64 = 48
+/// Steps of a round from which it is worth looking after very few rounds.
+const SP_HEAVY: u64 = 30
+/// Rounds after which the lanes left are few and may be worth gathering with those of other batches.
+const SP_PATIENCE: u64 = 500
+
+/// What a counter row adds up to, in rounds.
+@inline priv fn turns_in(l: Loop, fast: bool, v: f64, gain: f64) -> f64 { if fast && l.lanes > 0 { v.to_bits().to_i64().to_f64() } else if gain != 0.0 { v / gain } else { 0.0 } }
+
+/// Rounds a lane that goes around a cycle has left, and the period it was seen to have.
+@derive(Copy) pub struct Cycle { period: u64, rest: u64, left: u64, id: u32, even: bool }
+
+/// Runs `total` rounds of the loop at `binds`, or stops after `limit` or a few more. Returns the rounds that the lanes in
+/// `ws.open` still need then; every other lane is finished.
+@overflow(wrap) pub fn Program.spin(p: Program, l: Loop, binds: [u32], total: u64, limit: u64, n: u64, mut ws: Work) -> u64 needs { Jit } {
+    let vars = l.roles.len()
+    ws.open.clear()
+    // Counters must stay whole and small, or adding them up another way would round differently.
+    for j in 0..vars {
+        let r = l.roles[j]
+        if r.class != C_COUNTER && r.class != C_STEADY { continue }
+        let at = binds[j].to_u64()
+        let most = 4503599627370496.0 - std.f64.abs(r.gain) * total.to_f64()
+        if !are_whole(ws.mem.view_of()[at..at + n], most) {
+            p.plain_loop(l, binds, total, n, mut ws.mem)
+            return 0
+        }
+    }
+    let base = p.scratch
+    ws.keys.clear()
+    if ws.ids.len() < BATCH {
+        ws.ids = Vec.filled(BATCH, 0)
+        ws.stay = Vec.filled(BATCH, 0)
+        ws.done = Vec.filled(BATCH, 0)
+    }
+    count_up(mut ws.ids.slice_mut(0, n))
+    for j in 0..vars {
+        let at = row(l, base, j, 0)
+        match l.roles[j].class {
+            C_COUNTER => fill_lanes(mut ws.mem.slice_mut(at, at + n), 0.0)
+            C_STEADY => ()
+            _ => ws.mem.copy_within(at, binds[j].to_u64(), n)
+        }
+    }
+    let live = n
+    let left = total
+    // Rounds of this stage, those since the state was saved and those after which it is saved again.
+    let stage: u64 = if l.kernel.code.len() > SP_HEAVY { 2 } else { 8 }
+    let since: u64 = 0
+    let save: u64 = 0
+    let many = true
+    while live > 0 && left > 0 && total - left < limit && !p.late() {
+        let done = total - left
+        if since >= save {
+            for j in 0..vars {
+                let c = l.roles[j].class
+                if c == C_STATE || c == C_COUNTER { ws.mem.copy_within(row(l, base, j, 1), row(l, base, j, 0), live) }
+            }
+            since = 0
+            save = std.num.max(done / 4, 16)
+        }
+        let k = std.num.min(std.num.min(if done > 512 { SP_LONG } else { 16 }, stage), left)
+        let chunks = std.num.max(std.num.min(stage, left) / k, 1)
+        p.chunk(l, k, chunks, live, many, mut ws.mem, base)
+        // Lanes that go on, lanes that will never change again, and lanes in longer cycles.
+        let (stay, flat, turning, stuck) = ws.sort_lanes(row_period(l, base), live)
+        if stay < live {
+            if turning > 0 { l.around(binds, live - turning, live, since, left, mut ws, base) }
+            for j in 0..vars { l.rest(j, binds[j].to_u64(), flat, left, mut ws, base) }
+            for j in 0..vars { l.close_ranks(j, base, stay, mut ws) }
+            for q in 0..stay { ws.ids[q] = ws.ids[ws.stay[q].to_u64()] }
+        }
+        // Where many stop counting, running without looking and going back costs more than it saves.
+        many = stuck * 24 > live || chunks * k < 8
+        live = stay
+        left -= k * chunks
+        since += k * chunks
+        stage = std.num.min(stage * 2, if done > 1024 { 384 } else { 64 })
+        if done > 256 { stage = stage / SP_LONG * SP_LONG + SP_LONG }
+    }
+    for i in 0..live {
+        l.settle(binds, ws.ids[i].to_u64(), ws.fast, mut ws.mem, base, i)
+        if left > 0 { ws.open.push(ws.ids[i]) }
+    }
+    if !ws.keys.is_empty() { p.finish_turns(l, binds, mut ws, base) }
+    for j in 0..vars {
+        if l.roles[j].class != C_STEADY { continue }
+        let at = binds[j].to_u64()
+        let gain = l.roles[j].gain * total.to_f64()
+        add_lanes(mut ws.mem.slice_mut(at, at + n), gain)
+        let less = l.roles[j].gain * left.to_f64()
+        for i in ws.open { ws.mem[at + i.to_u64()] = ws.mem[at + i.to_u64()] - less }
+    }
+    if ws.open.is_empty() { 0 } else { left }
+}
+/// Is every value whole and smaller than `most`?
+@overflow(wrap) priv fn are_whole(v: [f64], most: f64) -> bool {
+    let bad: u64 = 0
+    for x in v { bad += if x == std.f64.trunc(x) && std.f64.abs(x) < most { 0 } else { 1 } }
+    bad == 0
+}
+@overflow(wrap) priv fn count_up(mut v: [u32]) { for i in 0..v.len() { v[i] = i.to_u32() } }
+@overflow(wrap) priv fn fill_lanes(mut v: [f64], x: f64) { for y in mut v { y = x } }
+@overflow(wrap) priv fn add_lanes(mut v: [f64], x: f64) { for y in mut v { y = y + x } }
+/// Which of the first `n` lanes go on (`ws.stay`), and which stop: those that stay as they are first in `ws.done`, those in
+/// longer cycles at its end, up to place `n`. Returns how many of each, and how many of the second kind count nothing any more.
+@overflow(wrap) priv fn Work.sort_lanes(mut ws: Work, period: u64, n: u64) -> (u64, u64, u64, u64) {
+    let stay: u64 = 0
+    let flat: u64 = 0
+    let turning: u64 = 0
+    let stuck: u64 = 0
+    let q = ws.mem.view_of()[period..period + n]
+    let a = ws.stay.slice_mut(0, BATCH)
+    let b = ws.done.slice_mut(0, BATCH)
+    for i in 0..n {
+        let v = q[i].to_bits()
+        a[stay & (BATCH - 1)] = i.to_u32()
+        if v == 0 { stay += 1 } else if v & PERIOD_MASK == 1 {
+            b[flat & (BATCH - 1)] = i.to_u32()
+            flat += 1
+            stuck += if v == 1 { 1 } else { 0 }
+        } else {
+            turning += 1
+            b[(n - turning) & (BATCH - 1)] = i.to_u32()
+        }
+    }
+    (stay, flat, turning, stuck)
+}
+/// The first `flat` lanes of `ws.done` stay as they are for the rounds they have left of `left`: variable `j` goes back to the
+/// program. Their periods say which counters go on.
+@overflow(wrap) priv fn Loop.rest(l: Loop, j: u64, to: u64, flat: u64, left: u64, mut ws: Work, base: u64) {
+    let c = l.roles[j].class
+    let from = row(l, base, j, 0)
+    if c == C_STATE && !l.idle {
+        for x in ws.done.view_of()[0..flat] { ws.mem[to + ws.ids[x.to_u64()].to_u64()] = ws.mem[from + x.to_u64()] }
+    } else if c == C_COUNTER {
+        let g = l.roles[j].gain
+        let period = row_period(l, base)
+        let rounds = row_rounds(l, base)
+        for x in ws.done.view_of()[0..flat] {
+            let i = x.to_u64()
+            let on = if (ws.mem[period + i].to_bits() >> (GAIN_BIT + j)) & 1 == 1 { (left - ws.mem[rounds + i].to_bits()).to_f64() } else { 0.0 }
+            let at = to + ws.ids[i].to_u64()
+            ws.mem[at] = ws.mem[at] + (turns_in(l, ws.fast, ws.mem[from + i], g) + on) * g
+        }
+    }
+}
+/// Lanes from..to of `ws.done` go around cycles. A counter that counted in all of the rounds since the state was saved, or in
+/// none, goes on like that. The state needs what is left of the last turn, if anybody reads it.
+@overflow(wrap) priv fn Loop.around(l: Loop, binds: [u32], from: u64, to: u64, since: u64, left: u64, mut ws: Work, base: u64) {
+    let period = row_period(l, base)
+    let rounds = row_rounds(l, base)
+    let first = ws.keys.len()
+    for x in from..to {
+        let i = ws.done[x].to_u64()
+        let turn = since + (ws.mem[period + i].to_bits() & PERIOD_MASK)
+        let more = left - ws.mem[rounds + i].to_bits()
+        ws.keys.push(Cycle { period: turn, rest: if more < turn { more } else { more % turn }, left: more, id: ws.ids[i], even: true })
+    }
+    for j in 0..l.roles.len() {
+        let c = l.roles[j].class
+        let now = row(l, base, j, 0)
+        let at = binds[j].to_u64()
+        if c == C_COUNTER {
+            let g = l.roles[j].gain
+            for x in from..to {
+                let i = ws.done[x].to_u64()
+                let t = turns_in(l, ws.fast, ws.mem[now + i], g)
+                let seen = t - turns_in(l, ws.fast, ws.mem[now + STRIDE + i], g)
+                if seen != 0.0 && seen != (since + ws.mem[rounds + i].to_bits()).to_f64() { ws.keys[first + x - from].even = false }
+            }
+        } else if c == C_STATE { for x in from..to { ws.mem[at + ws.ids[ws.done[x].to_u64()].to_u64()] = ws.mem[now + ws.done[x].to_u64()] } }
+    }
+    for j in 0..l.roles.len() {
+        if l.roles[j].class != C_COUNTER { continue }
+        let g = l.roles[j].gain
+        let now = row(l, base, j, 0)
+        for x in from..to {
+            let i = ws.done[x].to_u64()
+            let k = ws.keys[first + x - from]
+            let t = turns_in(l, ws.fast, ws.mem[now + i], g)
+            let on = if k.even && t != turns_in(l, ws.fast, ws.mem[now + STRIDE + i], g) { k.left.to_f64() } else { 0.0 }
+            let at = binds[j].to_u64() + k.id.to_u64()
+            ws.mem[at] = ws.mem[at] + (t + on) * g
+        }
+    }
+    if l.idle { ws.keys.retain { k => !k.even } }
+}
+/// The first `n` lanes in `ws.stay` move together.
+@overflow(wrap) priv fn Loop.close_ranks(l: Loop, j: u64, base: u64, n: u64, mut ws: Work) {
+    let class = l.roles[j].class
+    if class == C_STEADY { return }
+    let stay = ws.stay.view_of()[0..n]
+    let first: u64 = 0
+    while first < n && stay[first].to_u64() == first { first += 1 }
+    for w in 0..(if class == C_FIXED { 1u64 } else { 2u64 }) {
+        let at = row(l, base, j, w)
+        let lanes = ws.mem.slice_mut(at, at + BATCH)
+        for q in first..n { lanes[q] = lanes[stay[q].to_u64() & (BATCH - 1)] }
+    }
+}
+/// Writes working lane `i` back to lane `id` of the program.
+@overflow(wrap) pub fn Loop.settle(l: Loop, binds: [u32], id: u64, fast: bool, mut mem: [f64], base: u64, i: u64) {
+    for j in 0..l.roles.len() {
+        let v = mem[row(l, base, j, 0) + i]
+        let at = binds[j].to_u64() + id
+        let g = l.roles[j].gain
+        if l.roles[j].class == C_STATE { mem[at] = v } else if l.roles[j].class == C_COUNTER { mem[at] = mem[at] + turns_in(l, fast, v, g) * g }
+    }
+}
+/// The lanes in `keys` go around cycles: those with the same rounds left of their last turn do them together. When some counter
+/// counts only now and then, one whole turn is measured first.
+priv fn Program.finish_turns(p: Program, l: Loop, binds: [u32], mut ws: Work, base: u64) needs { Jit } {
+    let vars = l.roles.len()
+    let n = ws.keys.len()
+    let taken: Vec<bool> = Vec.filled(n, false)
+    let list: Vec<u32> = []
+    let first: u64 = 0
+    while first < n {
+        if taken[first] { first += 1; continue }
+        let head = ws.keys[first]
+        list.clear()
+        for i in first..n {
+            let k = ws.keys[i]
+            if k.rest == head.rest && k.even == head.even && (k.even || k.period == head.period) && !taken[i] {
+                taken[i] = true
+                list.push(i.to_u32())
+            }
+        }
+        let m = list.len()
+        for j in 0..vars {
+            if l.roles[j].class == C_STEADY { continue }
+            let to = row(l, base, j, 0)
+            let from = binds[j].to_u64()
+            if l.roles[j].class == C_COUNTER { fill_lanes(mut ws.mem.slice_mut(to, to + m), 0.0) } else {
+                for i in 0..m { ws.mem[to + i] = ws.mem[from + ws.keys[list[i].to_u64()].id.to_u64()] }
+            }
+        }
+        if !head.even {
+            p.chunk(l, head.period, 1, m, true, mut ws.mem, base)
+            for j in 0..vars {
+                if l.roles[j].class != C_COUNTER { continue }
+                let g = l.roles[j].gain
+                for i in 0..m {
+                    let k = ws.keys[list[i].to_u64()]
+                    let at = binds[j].to_u64() + k.id.to_u64()
+                    ws.mem[at] = ws.mem[at] + (k.left / k.period).to_f64() * turns_in(l, ws.fast, ws.mem[row(l, base, j, 0) + i], g) * g
+                    ws.mem[row(l, base, j, 0) + i] = 0.0
+                }
+            }
+        }
+        if head.rest > 0 { p.chunk(l, head.rest, 1, m, true, mut ws.mem, base) }
+        for i in 0..m {
+            let id = ws.keys[list[i].to_u64()].id.to_u64()
+            for j in 0..vars {
+                let v = ws.mem[row(l, base, j, 0) + i]
+                let at = binds[j].to_u64() + id
+                let g = l.roles[j].gain
+                if l.roles[j].class == C_STATE { ws.mem[at] = v } else if l.roles[j].class == C_COUNTER && !head.even { ws.mem[at] = ws.mem[at] + turns_in(l, ws.fast, v, g) * g }
+            }
+        }
+        first += 1
+    }
+}
+
+/// For each loop, its first item and then the variables of the state it leaves that are read afterwards, as bits: pairs of
+/// words. Only what follows the last loop is looked into; the others are taken to be read whole.
+pub fn Compiler.idle_loops(c: Compiler, runs: [(u64, u64, u64)], outputs: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let s = c.final.to_u64()
+    let depth = c.states[s].stack.len()
+    if depth < outputs { return out }
+    let live: Vec<bool> = Vec.filled(c.states[s].vars.len(), false)
+    for e in c.states[s].stack.view_of()[depth - outputs..] { if e.v != NONE { live[e.v.to_u64()] = true } }
+    let i = runs.len()
+    while i > 0 {
+        i -= 1
+        let r = runs[i]
+        if c.items[r.0].narrow { return out }
+        if r.2 > 1 {
+            let bits: u64 = 0
+            for j in 0..live.len() { if live[j] && j < 64 { bits |= 1u64 << j } }
+            out.push(r.0)
+            out.push(if live.len() > 64 { std.u64.MAX } else { bits })
+            return out
+        }
+        let f = c.frags.get_view(c.items[r.0].frag.to_u64())
+        let .Some(f) = f else { return out }
+        if f.outs.len() != live.len() { return out }
+        let used: Vec<bool> = Vec.filled(f.nodes, false)
+        for j in 0..live.len() { if live[j] { used[f.outs[j].to_u64()] = true } }
+        live = Vec.filled(f.ins.to_u64(), false)
+        let k = f.nodes
+        while k > 0 {
+            k -= 1
+            if !used[k] { continue }
+            let w = c.code[f.at + 2 * k]
+            let op = (w & 63).to_u8()
+            let a = (w >> 8) & 0xfff_ffff
+            if op == G_IN { if a < live.len() { live[a] = true } } else if op != G_K {
+                used[a] = true
+                used[(w >> 36) & 0xfff_ffff] = true
+                if op == G_SEL { used[c.code[f.at + 2 * k + 1]] = true }
+            }
+        }
+    }
+    out
+}
+/// Is the state of this loop, which begins at item `first`, read by nobody afterwards?
+pub fn Loop.reads_nothing(l: Loop, first: u64, idle: [u64]) -> bool {
+    if idle.len() != 2 || idle[0] != first || l.roles.len() > 64 { return false }
+    for j in 0..l.roles.len() { if l.roles[j].class == C_STATE && (idle[1] >> j) & 1 == 1 { return false } }
+    true
+}

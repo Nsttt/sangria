@@ -209,6 +209,20 @@ priv fn calc_points(domain: [f64], range: [f64], prog: Program, xs: [f64], n: u6
         at += k
     }
 }
+/// Compiles a long calculator that was left for later, to be run on some `points`; see [[Program.later]]. False if it is damaged.
+pub fn Func.wake(mut f: Func, points: u64) -> bool needs { std.tasks.Tasks, Jit } {
+    if f is .Calc { prog, .. } { if prog.waiting.is_empty() { return true } } else { return true }
+    let old = std.mem.replace(mut f, Func.Identity)
+    match move old {
+        .Calc { domain, range, prog } => {
+            let p = prog
+            let good = p.wake(points)
+            f = Func.Calc { domain: domain, range: range, prog: p }
+            good
+        }
+        other => { f = other; true }
+    }
+}
 /// Installs the native code of every long calculator inside.
 pub fn Func.install(mut f: Func) needs { Jit } {
     let old = std.mem.replace(mut f, Func.Identity)

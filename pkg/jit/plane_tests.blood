@@ -1,0 +1,59 @@
+/// Whole shadings of long calculators against each pixel worked out as the program is written.
+namespace jit
+
+/// Paints `src` over `domain`, `side` pixels wide, and says which pixel differs, if any. `m` places the domain on the page.
+priv fn painted(src: str, domain: [f64; 4], limits: [f64], m: geo.Mat, side: i32) -> str needs { color.Jit, std.tasks.Tasks } {
+    let range: Vec<f64> = [0.0, 1.0, 0.1, 0.9, 0.0, 1.0]
+    let p = try color.Program.compile_with(src, limits, 3, .Native)
+    let .Ok(p) = p else { return "does not compile" }
+    let s = color.Shading { geometry: .Plane { domain: domain, m: m }, space: .Rgb, func: .Calc { domain: limits.to_vec(), range: range.clone(), prog: p }, background: .None, bbox: .None }
+    let id = geo.Mat.identity()
+    let box = geo.IRect { x0: 0, y0: 0, x1: side, y1: side }
+    s.prepare(id, id, box)
+    let got: Vec<f32> = []
+    s.paint(id, id, box, mut got)
+    let inv = m.invert() ?? id
+    let spots: Vec<u64> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..(side * side).to_u64() {
+        let x = i % side.to_u64()
+        let (u, v) = inv.apply(x.to_f64() + 0.5, (i / side.to_u64()).to_f64() + 0.5)
+        if u >= domain[0] && u <= domain[1] && v >= domain[2] && v <= domain[3] {
+            spots.push(i)
+            xs.push(std.f64.clamp(u, limits[0], limits[1]))
+            ys.push(std.f64.clamp(v, limits[2], limits[3]))
+        } else if got[4 * i + 3] != 0.0 { return "pixel $i is painted" }
+    }
+    xs.append_copy(ys)
+    let n = spots.len()
+    let want: Vec<f64> = []
+    if n == 0 || (try color.run_as_written(src, xs, n, 3, mut want)) is .Err(_) { return "nothing to compare" }
+    for j in 0..n {
+        for c in 0..3u64 {
+            let w = std.f64.clamp(want[c * n + j], range[2 * c], range[2 * c + 1]).to_f32()
+            let g = got[4 * spots[j] + c]
+            if g.to_bits() != w.to_bits() { return "pixel ${spots[j]} channel $c: $g instead of $w" }
+        }
+    }
+    ""
+}
+test "long points finish in other jobs with the same colors" {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
+        for seed in 0..4u64 {
+            let s = fractal(2100 + 131 * seed, seed, seed % 2 == 1)
+            let turned = if seed < 2 { geo.Mat { a: 7.0, d: 6.5, e: 11.0, f: 7.5 } } else { geo.Mat { b: 7.0, c: -8.0, e: 9.0, f: 11.0 } }
+            assert painted(s, [-1.6, 0.6, -1.1, 1.1], [-1.6, if seed == 1 { 0.3 } else { 0.6 }, -1.1, 1.1], turned, 17) == ""
+        }
+    }
+}
+test "cycles in which a counter only counts now and then" {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
+        // The second value goes around 7 places, and the counter counts in the rounds where it is under 3.
+        let s = "{ 0 3 1 roll floor exch floor exch "
+        for _ in 0..2600 { s.push("1 add dup 7 ge { 7 sub } if dup 3 lt { 3 -1 roll 1 add 3 1 roll } if ") }
+        s.push("7 div exch 9 div 3 -1 roll 3000 div }")
+        assert painted(s, [0.0, 9.0, 0.0, 6.9], [0.0, 9.0, 0.0, 6.9], geo.Mat { a: 3.0, d: 4.0 }, 28) == ""
+        assert differ(s, [0.0, 9.0, 0.0, 6.9], 3, 200, 1) == ""
+    }
+}

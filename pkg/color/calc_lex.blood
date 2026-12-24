@@ -61,8 +61,11 @@ const T_XOR: u8 = 49
 const MAX_STACK: u64 = 256
 const MAX_BLOCKS: u64 = 128
 
-/// `val` has the number of a T_INT or T_REAL and, for T_OPEN, how far its T_CLOSE is.
-pub struct Tokens { op: Vec<u8>, val: Vec<f64> }
+/// `val` has the number of a T_INT or T_REAL and, for T_OPEN, how far its T_CLOSE is. `marks` says where the stretches of text
+/// that repeat begin.
+pub struct Tokens { op: Vec<u8>, val: Vec<f64>, marks: Vec<Mark> = [] }
+/// `count` tokens from `at` that are the same wherever `id` is the same.
+@derive(Copy) pub struct Mark { at: u32, count: u32, id: u32 }
 
 @inline priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 || c == 12 }
 @inline priv fn is_break(c: u8) -> bool { is_space(c) || c == '{' || c == '}' || c == '%' }
@@ -117,18 +120,19 @@ priv fn op_of(key: u64) -> Option<u8> {
 }
 
 /// A stretch of text at the top level between two `if`s, and its tokens. Unrolled loops repeat a few of these.
-@derive(Copy) priv struct Stretch { from: u64, len: u64, first: u64, count: u64 }
+priv struct Stretch { from: u64, len: u64, first: u64, count: u64, id: u32, op: Vec<u8>, val: Vec<f64> }
 const MAX_STRETCHES: u64 = 16
+/// Longest stretch that is kept, in tokens.
+const MAX_COPY: u64 = 4096
 /// Copies the tokens of stretches seen before for as long as the text at `i` repeats them.
 priv fn repeat_stretches(src: [u8], i: u64, seen: [Stretch], mut t: Tokens) -> u64 {
     let at = i
     loop {
         let len: u64 = for s in seen {
             if at + s.len < src.len() && is_break(src[at + s.len]) && src[s.from..s.from + s.len].eq(src[at..at + s.len]) {
-                for j in s.first..s.first + s.count {
-                    t.op.push(t.op[j])
-                    t.val.push(t.val[j])
-                }
+                t.marks.push(Mark { at: t.op.len().to_u32(), count: s.count.to_u32(), id: s.id })
+                t.op.append_copy(s.op)
+                t.val.append_copy(s.val)
                 break s.len
             }
         } else { 0 }
@@ -148,7 +152,10 @@ priv fn lex(src: [u8]) -> Tokens fails { Error } {
     let ended = false
     let seen: Vec<Stretch> = []
     let next: u64 = 0
-    let start = Stretch { from: 0, len: 0, first: 0, count: 0 }
+    let from_text: u64 = 0
+    let from_token: u64 = 0
+    // Tokens that are not copies.
+    let fresh: Vec<(u64, u64)> = []
     while i < n && !ended {
         let c = src[i]
         if is_space(c) {
@@ -183,22 +190,34 @@ priv fn lex(src: [u8]) -> Tokens fails { Error } {
             t.op.push(op)
             t.val.push(0.0)
             if op <= T_IFELSE && open.len() == 1 {
-                let s = Stretch { from: start.from, len: i - start.from, first: start.first, count: t.op.len() - start.first }
-                if start.first > 0 { if seen.len() < MAX_STRETCHES { seen.push(s) } else { seen[next % MAX_STRETCHES] = s } }
+                let count = t.op.len() - from_token
+                // The first one begins with the brace of the program.
+                if from_token > 0 && count <= MAX_COPY {
+                    let s = Stretch {
+                        from: from_text, len: i - from_text, first: from_token, count: count, id: next.to_u32()
+                        op: t.op.slice(from_token, from_token + count), val: t.val.slice(from_token, from_token + count)
+                    }
+                    t.marks.push(Mark { at: from_token.to_u32(), count: count.to_u32(), id: s.id })
+                    if seen.len() < MAX_STRETCHES { seen.push(move s) } else { seen[next % MAX_STRETCHES] = move s }
+                }
                 next += 1
+                fresh.push((from_token, t.op.len()))
                 i = repeat_stretches(src, i, seen, mut t)
-                start = Stretch { from: i, len: 0, first: t.op.len(), count: 0 }
+                from_text = i
+                from_token = t.op.len()
             }
         } else {
             i = lex_number(src, i, mut t)?
         }
     }
     if !ended { fail .Malformed }
-    check_blocks(t)?
+    fresh.push((from_token, t.op.len()))
+    for f in fresh { check_blocks(t, f.0, f.1)? }
     t
 }
-priv fn check_blocks(t: Tokens) fails { Error } {
-    for i in 1..t.op.len() {
+/// Copies of stretches need no check: they begin and end at an `if` at the top level, like the first one, which was checked.
+priv fn check_blocks(t: Tokens, from: u64, to: u64) fails { Error } {
+    for i in std.num.max(from, 1)..to {
         let op = t.op[i]
         if op == T_OPEN {
             let close = i + t.val[i].to_u64()

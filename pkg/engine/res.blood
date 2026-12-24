@@ -17,7 +17,9 @@ fn whole(v: f64) -> i64 { std.f64.clamp(v, -2147483648.0, 2147483647.0).to_i64()
 fn is_dict(o: cos.Obj) -> bool { o is .Dict(_) || o is .Stream(_) }
 fn flag_of(mut d: cos.Doc, dict: cos.Obj, key: str, other: bool) -> bool { if d.get(dict, key) is .Bool(b) { b } else { other } }
 
-pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<color.Func> needs { std.tasks.Tasks } {
+pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<color.Func> needs { std.tasks.Tasks } { load_func_as(mut d, o, inputs, depth, false) }
+/// `later` leaves long calculators to be compiled by `Shading.prepare`.
+fn load_func_as(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32, later: bool) -> Option<color.Func> needs { std.tasks.Tasks } {
     if depth > 12 { return .None }
     let f = d.resolve(o)
     if f is .Arr(_) {
@@ -68,6 +70,10 @@ pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<
     }
     if kind == 4 {
         let s = read(mut d, f, MAX_STREAM)
+        if later && s.data.len() >= color.LATER {
+            let p = color.Program.later(std.mem.take(mut s.data), domain, (range.len() / 2).to_u32())
+            return .Some(.Calc { domain: move domain, range: move range, prog: move p })
+        }
         let r = try color.Program.compile_in(s.data, domain, (range.len() / 2).to_u32())
         if move r is .Ok(p) { return .Some(.Calc { domain: move domain, range: move range, prog: move p }) }
     }
@@ -166,7 +172,7 @@ pub fn load_shading(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, tol: f64) -> Optio
     let fo = d.get(s, "Function")
     let func: color.Func = .Identity
     if !(fo is .Null) {
-        let .Some(f) = load_func(mut d, fo, if kind == 1 { 2u32 } else { 1u32 }, 0) else { return .None }
+        let .Some(f) = load_func_as(mut d, fo, if kind == 1 { 2u32 } else { 1u32 }, 0, kind == 1) else { return .None }
         func = move f
     }
     // Axial, radial and mesh shadings have one parameter; a function with any other number of inputs paints nothing.

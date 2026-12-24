@@ -2,7 +2,7 @@
 namespace jit
 
 test "every operator gives what the direct interpreter gives" {
-    provide { Native, Arm } {
+    provide { Native, Metal, Arm } {
         let one: Vec<str> = ["abs", "ceiling", "cos", "cvi", "cvr", "floor", "ln", "log", "neg", "round", "sin", "sqrt", "truncate", "not"]
         for op in one { assert differ("{ $op exch $op }", [-300.0, 300.0, 0.0, 3.0], 2, 600, 1) == "" }
         let two: Vec<str> = ["add", "atan", "div", "exp", "idiv", "mod", "mul", "sub", "and", "bitshift", "or", "xor"]
@@ -35,7 +35,7 @@ priv fn fractal(rounds: u64, seed: u64, trap: bool) -> str {
     s
 }
 test "loops stop at proven cycles and give what every round gives" {
-    provide { Native, Arm } {
+    provide { Native, Metal, Arm } {
         for seed in 1..5u64 {
             let s = fractal(300 + 97 * seed, seed, seed % 2 == 0)
             let p = color.Program.compile_in(s, [-1.6, 0.6, -1.1, 1.1], 3)?
@@ -65,7 +65,7 @@ priv fn feistel(rounds: u64, seed: u64) -> str {
     s
 }
 test "integer rounds in 16-bit lanes are exact" {
-    provide { Native, Arm } {
+    provide { Native, Metal, Arm } {
         for seed in 0..12u64 {
             let s = feistel(130 + 7 * seed, seed)
             assert differ(s, [0.0, 1000.0, 0.0, 1000.0], 3, 300, seed) == ""
@@ -121,7 +121,7 @@ priv fn random_code(mut r: std.rand.Rng, depth: u64, ops: u64, whole: bool, nest
     s.push("\n")
 }
 test "random programs, short and long, straight and repeated" {
-    provide { Native, Arm } {
+    provide { Native, Metal, Arm } {
         let failed: Vec<str> = []
         for seed in 0..60u64 {
             let r = std.rand.seeded(seed * 7919 + 1)

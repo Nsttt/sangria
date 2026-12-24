@@ -32,6 +32,10 @@ pub fn Shading.prepare(mut s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRec
         .Mesh(m) => { r.bins = .Some(Binned.new_par(m, s.space, s.func, fwd)) }
         _ => ()
     }
+    if s.geometry is .Plane { .. } && !s.func.wake(box.w().to_u64() * box.h().to_u64()) {
+        // A damaged function paints nothing.
+        s.geometry = .Plane { domain: [1.0, 0.0, 1.0, 0.0], m: geo.Mat.identity() }
+    }
     if s.geometry is .Plane { .. } && s.func.is_long() && !box.is_empty() && box.w().to_u64() * box.h().to_u64() <= MAX_IMAGE {
         s.func.install()
         r.box = box
@@ -226,6 +230,13 @@ priv fn Shading.plane_image(s: Shading, inv: geo.Mat, box: geo.IRect) -> Vec<f32
     let total = 4 * box.w().to_u64() * box.h().to_u64()
     let out: Vec<f32> = Vec.filled(total, 0.0)
     let .Some(k) = s.to_domain(inv) else { return out }
+    if s.plane_with_gpu(k, box, mut out) { return out }
+    if s.func is .Calc { domain, range, prog } {
+        if prog.outputs.to_u64() <= range.len() / 2 && prog.takes_field() {
+            s.plane_of_program(k, box, prog, domain, range, mut out)
+            return out
+        }
+    }
     let first: Vec<Work> = []
     let pool = Mutex.new(move first)
     std.tasks.par_for_chunks_mut(mut out, 4 * PLANE_JOB, { job, mut part => s.plane_job(k, box, job, pool, mut part) })

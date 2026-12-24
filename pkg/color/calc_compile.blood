@@ -41,7 +41,10 @@ pub struct Compiler {
     state_index: Map<u64, u32>
     items: Vec<Item>
     memo: Vec<Memo>
+    /// The memo of a whole stretch that repeats, by state and stretch.
+    quick: Map<u64, u32>
     narrow: Narrow
+    turns: Recur
     /// The stack depends on operands: run it with [[direct]].
     complex: bool
     /// A certain underflow or overflow of the stack.
@@ -328,9 +331,15 @@ pub fn Compiler.run(mut c: Compiler, move first: State) {
     c.final = state
     let at: u64 = 1
     let outs: Vec<u32> = []
+    let mark: u64 = 0
     while at < end && !c.complex && !c.broken {
+        while mark < c.t.marks.len() && c.t.marks[mark].at.to_u64() < at { mark += 1 }
+        let known = mark < c.t.marks.len() && c.t.marks[mark].at.to_u64() == at
+        let key = if known { (state.to_u64() << 32) | c.t.marks[mark].id.to_u64() } else { 0 }
         let ranged = c.states[state.to_u64()].ranged
-        if !ranged && c.recall(state, at, end) is .Some(m) {
+        let before = if ranged { Option<Memo>.None } else if known && c.quick.lookup(key) is .Some(q) { Option<Memo>.Some(c.memo[q.to_u64()]) } else { c.recall(state, at, end) }
+        if before is .Some(m) {
+            if known && m.len == c.t.marks[mark].count { c.learn(key, m) }
             c.items.push(Item { frag: m.frag, narrow: false, from: at.to_u32(), to: at.to_u32() + m.len })
             at += m.len.to_u64()
             state = m.next
@@ -352,7 +361,10 @@ pub fn Compiler.run(mut c: Compiler, move first: State) {
         }
         if c.complex || c.broken { return }
         let after = c.leave(mut outs)
+        c.narrow.exact = c.narrow.settle && at >= end
+        if ranged && !short { c.turns.follow(c.g, c.states[state.to_u64()].vars, outs, c.items.len()) }
         if ranged && !short && c.lower_narrow(state, outs) {
+            c.turns.narrowed(c.items.len())
             c.items.push(Item { frag: (c.narrow.instances.len() - 1).to_u32(), narrow: true, from: from.to_u32(), to: at.to_u32() })
             state = c.state_id(move after)
             c.final = state
@@ -365,6 +377,16 @@ pub fn Compiler.run(mut c: Compiler, move first: State) {
         if !ranged && c.memo.len() < 4096 { c.memo.push(Memo { state: state, from: from.to_u32(), len: (at - from).to_u32(), frag: f, next: next }) }
         state = next
         c.final = state
+    }
+}
+/// Remembers that a stretch in some state is fragment `m`.
+priv fn Compiler.learn(mut c: Compiler, key: u64, m: Memo) {
+    if c.quick.len() >= 4096 || c.quick.contains(key) { return }
+    for i in 0..c.memo.len() {
+        if c.memo[i].from == m.from && c.memo[i].state == m.state {
+            c.quick.insert(key, i.to_u32())
+            return
+        }
     }
 }
 /// Operators in the current graph.

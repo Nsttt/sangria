@@ -1,6 +1,6 @@
 /// `jit plane FILE X0 X1 Y0 Y1 A B C D E F SIDE [OUT.ppm]` draws a type 1 shading of a calculator function on a page of
 /// 1000 x 1000; `jit lattice FILE COLS PAGE SIDE [OUT.ppm]` draws a raw 16-bit RGB lattice. Both print times.
-/// `jit compile FILE X0 X1 Y0 Y1 TIMES` times the compiler and `jit check FILE` compares the engines on one function.
+/// `jit compile FILE X0 X1 Y0 Y1 TIMES` times the compiler, `jit wide` the parallel one, and `jit check FILE` compares the engines on one function.
 namespace jit
 
 priv fn number(a: Vec<str>, i: u64) -> f64 { if i < a.len() { std.num.parse_f64(a[i]) ?? 0.0 } else { 0.0 } }
@@ -57,10 +57,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         std.sys.Stdio.eprintln("${ms(t0) / n.to_f64()} ms each, $good good")
         return 0
     }
+    if a.len() == 7 && a[0] == "wide" {
+        let src = try std.sys.Fs.read(a[1])
+        let .Ok(src) = src else { return 1 }
+        provide { Native, Metal, Arm, std.tasks.PoolTasks } {
+            let best = std.f64.INFINITY
+            let made: u64 = 0
+            for _ in 0..number(a, 6).to_u64() {
+                let t0 = std.perf.now_ns()
+                if (try color.Program.compile_wide(src, [number(a, 2), number(a, 3), number(a, 4), number(a, 5)], 3)) is .Ok(p) { made = p.machine_code().len() }
+                best = std.f64.min(best, ms(t0))
+            }
+            std.sys.Stdio.eprintln("$best ms at best, $made words")
+        }
+        return 0
+    }
     if a.len() == 2 && a[0] == "check" {
         let src: Option<str> = try std.sys.Fs.read_text(a[1])
         let .Some(src) = src else { return 1 }
-        provide { Native, Arm } {
+        provide { Native, Metal, Arm } {
             let e = differ(src, [-3.0, 200.0, 0.0, 100.0], 3, 260, 1)
             std.sys.Stdio.eprintln(e)
             let p = try color.Program.compile_with(src, [-3.0, 200.0, 0.0, 100.0], 3, .Interpret)
@@ -75,7 +90,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let src = try std.sys.Fs.read(a[1])
     let .Ok(src) = src else { return 1 }
     let interpret = a[a.len() - 1] == "interpret"
-    provide { Native, Arm, std.tasks.PoolTasks } {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
         if a[0] == "plane" {
             let side = number(a, 12)
             let domain = [number(a, 2), number(a, 3), number(a, 4), number(a, 5)]

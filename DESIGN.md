@@ -98,3 +98,19 @@ Pages with 3 MB or more of packed content go through `Ctx.flood` (flood.blood) f
 - notes, notes_text: annotations and fields without /AP. Each writes a short content stream that `Ctx.run` draws, on a budget
   (`NOTE_CONTENT`, `NOTE_TEXT`). Text gets a font made on the spot, with /Differences for the letters it needs; Arabic letters are joined.
   Fields that have an appearance are drawn anew only when the form says /NeedAppearances. Links get no border.
+
+## Long calculator functions
+pkg/color/calc_*.blood, with pkg/jit for what needs the system. Everything gives the bits of `run_as_written`; the tests of pkg/jit check it.
+- Shadings of type 1 leave functions of 256 KB or more for `Shading.prepare` (`Program.later`, `wake`). wide: straight programs are lexed
+  and compiled in pieces, one per core. A piece supposes the state it begins in, from running the tokens before it on unknown whole
+  values; when joined, that has to be what the piece before leaves, or everything is compiled again from end to end.
+- recur: a whole stretch of integer code in which each new value is the older one plus (or xor) a y^2 + b y + k, modulo m, is also kept as that list. share: the
+  GPU (jit/metal, through Objective-C messages) takes points from the beginning and every core from the end. f32 rounds are exact because
+  every result stays under 2^24, which is checked for each round when the list is made. One point of every job of the GPU is worked out
+  again in whole numbers: that catches a GPU or a compiler that does something else, not a single wrong bit somewhere. If it fails, is
+  not there or is late, the cores do it all. Used from 2e10 points x rounds; `gpu_tests` has GPUs that lie, fail and never come.
+- spin: loops run in stages. Lanes that stopped or that are in a proven cycle leave after each one, and those left after 500 rounds go,
+  with all their variables, to a pool shared by the whole page (plane). If nobody reads the state after the loop, a lane in a cycle needs
+  no more rounds; a counter that counted in every round of a cycle, or in none, needs no extra turn.
+- `one_limit`: when the only condition is x < constant, the native loop keeps the most x was and looks once per group of rounds.
+- Tools: `jit plane|compile|wide|check` time each part.

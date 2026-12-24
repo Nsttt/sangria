@@ -1,0 +1,64 @@
+/// Recurrences on the GPU against the program as it is written.
+namespace jit
+
+/// Runs `src` with its recurrence done by the GPU (or by [[color.Recur.direct]] when there is none) on random points.
+priv fn relayed(src: str, domain: [f64], n: u64, seed: u64, rounds: u64) -> str needs { color.Jit } {
+    let p = try color.Program.compile_with(src, domain, 3, .Native)
+    let .Ok(p) = p else { return "does not compile" }
+    p.install()
+    let .Some(r) = p.relay() else { return "no recurrence found in $src" }
+    if r.count() + 8 < rounds { return "${r.count()} rounds instead of $rounds" }
+    let g = std.rand.seeded(seed)
+    let xs: Vec<f64> = []
+    for j in 0..2u64 { for i in 0..n { xs.push(domain[2 * j] + (domain[2 * j + 1] - domain[2 * j]) * g.unit()) } }
+    let want: Vec<f64> = []
+    if (try color.run_as_written(src, xs, n, 3, mut want)) is .Err(_) { return "does not lex" }
+    let ws = color.Work.new()
+    for way in 0..2u64 {
+        let states: Vec<u32> = []
+        p.run_head(r, xs, n, mut ws, mut states)
+        if way == 0 { r.by_hand(mut states) } else if !r.by_gpu(mut states) { return "" }
+        let got: Vec<f64> = []
+        p.run_tail(r, states, mut ws, mut got)
+        if got.len() != want.len() { return "wrong number of results" }
+        for i in 0..got.len() { if got[i].to_bits() != want[i].to_bits() { return "way $way result $i: ${got[i]} instead of ${want[i]} in $src" } }
+    }
+    ""
+}
+test "recurrences give the same on the GPU" {
+    provide { Native, Metal, Arm } {
+        // 3001, 4093 and 7919. Small moduli make values that need no reduction, which is another kind of program.
+        for seed in [0u64, 1, 5, 6, 7, 11, 12, 13, 17] {
+            let rounds = 130 + 37 * seed
+            assert relayed(feistel(rounds, seed), [0.0, 1000.0, 0.0, 1000.0], 600, seed, rounds) == ""
+        }
+    }
+}
+test "turns with every term" {
+    provide { Native, Metal, Arm } {
+        for m in ["1021", "1024", "3001", "4096"] {
+            let r = std.rand.seeded(9)
+            let s = "{ cvi exch cvi exch "
+            for _ in 0..300 { s.push("dup dup mul ${1 + r.below(3)} mul 1 index ${2 + r.below(900)} mul add ${r.below(1000)} add 3 -1 roll ${if m.ends_with("4") || m.ends_with("6") { "xor" } else { "add" }} $m mod ") }
+            s.push("exch 4095 div exch 4095 div 1 2 index sub }")
+            assert relayed(s, [0.0, 1000.0, 0.0, 1000.0], 500, 3, 300) == ""
+        }
+    }
+}
+test "code that is not a recurrence is not taken for one" {
+    provide { Native, Metal, Arm } {
+        let step: [str; 5] = [
+            // A third value, a cube, the older value twice, a negative dividend and a value used after its successor.
+            "dup dup mul 77 add 2 index 3 mul add 3 -1 roll add 4093 mod ", "dup dup dup mul mul 4093 mod 77 add 3 -1 roll add 4093 mod ", "dup dup mul 77 add 3 -1 roll 2 mul add 4093 mod ",
+            "dup dup mul 9000000 sub 3 -1 roll add 4093 mod ", "dup 3 mul 2 index add 251 mod 3 -1 roll add 4096 mod ",
+        ]
+        for i in 0..5u64 {
+            let s = "{ cvi exch cvi exch "
+            for _ in 0..200 { s.push(step[i]) }
+            s.push("exch 4095 div exch 4095 div 1 2 index sub }")
+            let p = try color.Program.compile_with(s, [0.0, 1000.0, 0.0, 1000.0], 3, .Native)
+            if move p is .Ok(q) { assert q.relay() is .None }
+            assert differ(s, [0.0, 1000.0, 0.0, 1000.0], 3, 100, i) == ""
+        }
+    }
+}

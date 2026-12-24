@@ -1,0 +1,66 @@
+/// Programs compiled in pieces against the same programs as they are written.
+namespace jit
+
+/// Compiles `src` in pieces and compares `n` points, with the processor alone and with the recurrence done by the GPU.
+priv fn widely(src: str, n: u64, seed: u64, rounds: u64) -> str needs { color.Jit, std.tasks.Tasks } {
+    let domain: [f64; 4] = [0.0, 1000.0, 0.0, 1000.0]
+    let p = try color.Program.compile_wide(src, domain, 3)
+    let .Ok(p) = p else { return "does not compile" }
+    p.install()
+    let g = std.rand.seeded(seed)
+    let xs: Vec<f64> = []
+    for _ in 0..2 * n { xs.push(1000.0 * g.unit()) }
+    let want: Vec<f64> = []
+    if (try color.run_as_written(src, xs, n, 3, mut want)) is .Err(_) { return "does not lex" }
+    let ws = color.Work.new()
+    let got: Vec<f64> = []
+    p.run(xs, n, mut ws, mut got)
+    for i in 0..want.len() { if got[i].to_bits() != want[i].to_bits() { return "result $i: ${got[i]} instead of ${want[i]}" } }
+    if rounds == 0 { return "" }
+    let .Some(r) = p.relay() else { return "no recurrence" }
+    if r.count() + 8 < rounds { return "${r.count()} rounds instead of $rounds" }
+    let states: Vec<u32> = []
+    p.run_head(r, xs, n, mut ws, mut states)
+    if !r.by_gpu(mut states) { return "" }
+    p.run_tail(r, states, mut ws, mut got)
+    for i in 0..want.len() { if got[i].to_bits() != want[i].to_bits() { return "GPU, result $i: ${got[i]} instead of ${want[i]}" } }
+    ""
+}
+test "long programs compiled in pieces are the same programs" {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
+        for seed in 0..3u64 {
+            let rounds = 24_000 + 1111 * seed
+            // Factors of 0 and 1 make values that need no reduction, which is another kind of program.
+            let s = feistel(rounds, [0u64, 1, 5][seed]).replace(" 0 mul", " 2 mul").replace(" 1 mul", " 2 mul")
+            assert widely(s, 40, seed, rounds) == ""
+        }
+    }
+}
+test "long programs that are no recurrence compile in pieces or whole" {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
+        // Three values that change places, a constant that stays below, sums that are not reduced for long, and an `if`.
+        let steps: [str; 4] = [
+            "dup dup mul 3 index add 77 add 4093 mod 4 1 roll exch 5 add 4096 mod exch 3 -1 roll 7 mul 4095 and 3 1 roll pop ",
+            "dup dup mul 2 index add 1021 mod 3 1 roll exch pop exch ", "dup 3 mul 2 index add 1 add dup 30000 idiv 30000 mul sub 3 1 roll exch pop exch ",
+            "2 copy lt { exch } if dup dup mul 3 -1 roll add 4093 mod ",
+        ]
+        let begins: [str; 4] = ["{ cvi exch cvi exch 11 ", "{ 5 3 1 roll cvi exch cvi exch ", "{ cvi exch cvi exch ", "{ cvi exch cvi exch "]
+        for i in 0..4u64 {
+            let s = begins[i].clone()
+            while s.len() < 700_000 { s.push(steps[i]) }
+            s.push("dup 9 div exch 7 mod dup 3 div }")
+            assert widely(s, 20, i, 0) == ""
+        }
+    }
+}
+test "damage in the middle of a long program is found" {
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } {
+        let good = feistel(20_000, 1)
+        for bad in ["pop pop pop pop", "foo", "1.2.3", "{ 1 }", "}", "{", "300 copy", "bitshiftt"] {
+            let s: str = "${good[0..400_003]} $bad ${good[400_003..good.len()]}"
+            let a = try color.Program.compile_wide(s, [0.0, 1000.0, 0.0, 1000.0], 3)
+            let b = try color.Program.compile_with(s, [0.0, 1000.0, 0.0, 1000.0], 3, .Auto)
+            assert a.is_ok() == b.is_ok()
+        }
+    }
+}

@@ -1,0 +1,289 @@
+/// Long recurrences shared between the processor and the GPU: the GPU takes the points from the beginning, many at a time, and
+/// every core takes them from the end, a few at a time, until they meet. Nobody waits for the GPU to be ready, and what it
+/// gives is checked in one point of every job.
+namespace color
+
+/// Where a [[Recur]] sits in a program: the steps before and after it and the places of its two values.
+pub struct Relay { turns: Recur, before: u64, after: u64, x0: u32, y0: u32, x: u32, y: u32 }
+
+pub fn Program.relay(p: Program) -> Option<Relay> { p.relay.clone() }
+pub fn Relay.count(r: Relay) -> u64 { r.turns.count() }
+/// Does the recurrence of `states` in whole numbers, for tests.
+pub fn Relay.by_hand(r: Relay, mut states: [u32]) {
+    for v in mut states {
+        let (x, y) = r.turns.direct(v & 0xffff, v >> 16)
+        v = x | (y << 16)
+    }
+}
+/// Does it on the GPU and waits, for tests. False when there is no GPU.
+pub fn Relay.by_gpu(r: Relay, mut states: Vec<u32>) -> bool needs { Jit } {
+    let g = Jit.gpu_start(rc_source(r.turns.full), RC_NAME)
+    while Jit.gpu_state(g) == 0 {}
+    if Jit.gpu_state(g) != 1 { return false }
+    let n = states.len()
+    while states.len() % RC_WIDE != 0 { states.push(0) }
+    let (rounds, to) = Jit.gpu_buffer(g, r.turns.rounds.len() * 4)
+    let (segs, seg_to) = Jit.gpu_buffer(g, r.turns.segs.len() * 4)
+    let (io, io_at) = Jit.gpu_buffer(g, states.len() * 4)
+    if to == 0 || seg_to == 0 || io_at == 0 { return false }
+    Jit.gpu_write(to, r.turns.rounds)
+    Jit.gpu_write(seg_to, r.turns.segs)
+    Jit.gpu_write(io_at, states)
+    let job = Jit.gpu_run(g, [rounds, segs, io], [(r.turns.segs.len() / RC_SEG).to_u32(), 0], states.len() / RC_WIDE)
+    let good = Jit.gpu_poll(g, job, true) == 1
+    Jit.gpu_read(io_at, mut states)
+    states.truncate(n)
+    for o in [job, rounds, segs, io] { Jit.gpu_release(g, o) }
+    good
+}
+
+/// Points per job of the processor, and what a job of the GPU is made of.
+const SH_JOB: u64 = 512
+/// Rounds times points for which preparing the GPU is worth it: a tenth of a second of eight cores.
+const SH_WORTH: u64 = 20_000_000_000
+/// Rounds times points of a job of the GPU: some 10 ms of it.
+const SH_LOAD: u64 = 5_000_000_000
+/// Jobs that wait in the GPU at once, so that it always has the next one.
+const SH_AHEAD: u64 = 3
+
+/// A stretch of jobs given to the GPU. `sizes` has the points of each one.
+priv struct Flight { from: u64, jobs: u64, points: u64, cmd: u64, sizes: Vec<u32> }
+/// A finished one, whose results are being turned into colors.
+priv struct Landed { from: u64, sizes: Vec<u32>, next: u64, at: u64, good: bool }
+priv struct Board {
+    /// Jobs nobody has: from..to, and those that the GPU did wrong.
+    from: u64, to: u64, again: Vec<(u64, u64)>
+    /// 0 not ready, 1 somebody is setting it up, 2 working, 3 not used.
+    gpu: u32, rounds: u64, segs: u64, io: u64, io_at: u64
+    flights: Vec<Flight>, landed: Vec<Landed>, over: Vec<u64>
+    /// Jobs being written for the GPU now.
+    packing: u64
+    /// When the GPU began, how many jobs of ours it has done, and its nanoseconds for each.
+    since: u64, did: u64, pace: f64
+    out: Vec<(u64, Vec<f32>)>
+}
+@derive(Copy) priv enum Task { Quit, Setup, Pack { from: u64, jobs: u64 }, Unpack { from: u64, at: u64, points: u64, check: bool }, Own { job: u64 }, Wait { cmd: u64 } }
+
+/// Everything a worker needs to know.
+priv struct Plan { f: Field, total: u64, g: u64, load: u64 }
+
+/// Takes a landed flight off the board.
+priv fn Board.leave(mut b: Board, i: u64) {
+    let last = b.landed.len() - 1
+    b.landed.swap(i, last)
+    b.landed.truncate(last)
+}
+/// Moves the flights that ended. Gives back what failed.
+priv fn Board.land(mut b: Board, g: u64) needs { Jit } {
+    let n: u64 = 0
+    while n < b.flights.len() {
+        let state = Jit.gpu_poll(g, b.flights[n].cmd, false)
+        if state == 0 { break }
+        let jobs = b.flights[n].jobs
+        let from = b.flights[n].from
+        // Somebody may still be waiting for it.
+        b.over.push(b.flights[n].cmd)
+        if state == 1 {
+            b.did += jobs
+            b.pace = (std.perf.now_ns() - b.since).to_f64() / b.did.to_f64()
+            b.landed.push(Landed { from: from, sizes: std.mem.take(mut b.flights[n].sizes), next: 0, at: from * SH_JOB, good: false })
+        } else {
+            b.gpu = 3
+            b.again.push((from, jobs))
+        }
+        n += 1
+    }
+    if n > 0 {
+        b.flights.reverse()
+        b.flights.truncate(b.flights.len() - n)
+        b.flights.reverse()
+    }
+}
+/// What a worker whose jobs take `mine` nanoseconds does next.
+priv fn Board.choose(mut b: Board, p: Plan, mine: u64) -> Task needs { Jit } {
+    if b.gpu == 0 {
+        let s = Jit.gpu_state(p.g)
+        if s == 1 { b.gpu = 1; return .Setup }
+        if s == 2 { b.gpu = 3 }
+    }
+    b.land(p.g)
+    let left = b.to - b.from
+    if b.gpu == 2 && left > 0 && b.flights.len() + b.packing < SH_AHEAD {
+        // Smaller towards the end, so that everybody ends at once.
+        let jobs = std.num.min(std.num.min(p.load, std.num.max(left / 4, 16)), left)
+        let from = b.from
+        b.from += jobs
+        b.packing += 1
+        return .Pack { from: from, jobs: jobs }
+    }
+    for i in 0..b.landed.len() {
+        // The first job of a flight has to be right before the others are looked at.
+        if b.landed[i].next > 0 && !b.landed[i].good { continue }
+        let next = b.landed[i].next
+        let n = b.landed[i].sizes[next].to_u64()
+        let t = Task.Unpack { from: b.landed[i].from + next, at: b.landed[i].at, points: n, check: next == 0 }
+        b.landed[i].at += n
+        b.landed[i].next += 1
+        if b.landed[i].good && b.landed[i].next == b.landed[i].sizes.len() { b.leave(i) }
+        return t
+    }
+    if !b.again.is_empty() {
+        let i = b.again.len() - 1
+        let job = b.again[i].0
+        b.again[i].0 += 1
+        b.again[i].1 -= 1
+        if b.again[i].1 == 0 { b.again.truncate(i) }
+        return .Own { job: job }
+    }
+    if left > 0 {
+        // Near the end a slow core would be the last one: the GPU does it sooner.
+        let rest: u64 = left
+        for f in b.flights { rest += f.jobs }
+        if b.gpu != 2 || b.pace == 0.0 || mine.to_f64() <= rest.to_f64() * b.pace * 1.2 {
+            b.to -= 1
+            return .Own { job: b.to }
+        }
+    }
+    if !b.flights.is_empty() { return .Wait { cmd: b.flights[0].cmd } }
+    if left > 0 { b.to -= 1; return .Own { job: b.to } }
+    .Quit
+}
+
+/// The first job of the flight at `from` was right.
+priv fn Board.verified(mut b: Board, from: u64) {
+    for i in 0..b.landed.len() {
+        if b.landed[i].from != from { continue }
+        b.landed[i].good = true
+        if b.landed[i].sizes.len() == 1 { b.leave(i) }
+        return
+    }
+}
+/// It was not: the processor does them all.
+priv fn Board.reject(mut b: Board, from: u64) {
+    for i in 0..b.landed.len() {
+        if b.landed[i].from != from { continue }
+        b.again.push((from, b.landed[i].sizes.len()))
+        b.leave(i)
+        return
+    }
+    b.again.push((from, 1))
+}
+
+priv fn Shading.share_work(s: Shading, prog: Program, r: Relay, p: Plan, board: Mutex<Board>) needs { Jit } {
+    let ws = Work.new()
+    let none = Strays { pixels: [], lanes: [], left: 0 }
+    let mine: u64 = 0
+    let g = p.g
+    loop {
+        let t = board.with({ mut b => b.choose(p, mine) })
+        match t {
+            .Quit => { return }
+            .Wait { cmd } => { let _ = Jit.gpu_poll(g, cmd, true) }
+            .Setup => {
+                let (rounds, to) = Jit.gpu_buffer(g, r.turns.rounds.len() * 4)
+                let (segs, seg_to) = Jit.gpu_buffer(g, r.turns.segs.len() * 4)
+                let (io, io_at) = Jit.gpu_buffer(g, (p.total + SH_JOB) * 4)
+                Jit.gpu_write(to, r.turns.rounds)
+                Jit.gpu_write(seg_to, r.turns.segs)
+                board.with { mut b =>
+                    b.rounds = rounds
+                    b.segs = segs
+                    b.io = io
+                    b.io_at = io_at
+                    b.gpu = if to != 0 && seg_to != 0 && io_at != 0 { 2 } else { 3 }
+                    b.since = std.perf.now_ns()
+                }
+            }
+            .Pack { from, jobs } => {
+                let states: Vec<u32> = []
+                let sizes: Vec<u32> = []
+                for j in from..from + jobs {
+                    let m = prog.place_field(p.f, j * SH_JOB, std.num.min(SH_JOB, p.total - j * SH_JOB), mut ws)
+                    prog.head_lanes(r, m, mut ws, mut states)
+                    sizes.push(m.to_u32())
+                }
+                let points = states.len()
+                while states.len() % RC_WIDE != 0 { states.push(0) }
+                let (io, io_at, rounds, segs) = board.with({ mut b => (b.io, b.io_at, b.rounds, b.segs) })
+                Jit.gpu_write(io_at + from * SH_JOB * 4, states)
+                let words: [u32; 2] = [(r.turns.segs.len() / RC_SEG).to_u32(), (from * SH_JOB / RC_WIDE).to_u32()]
+                board.with { mut b =>
+                    // Started in turn, so that they end in turn.
+                    let cmd = if points == 0 { 0 } else { Jit.gpu_run(g, [rounds, segs, io], words, states.len() / RC_WIDE) }
+                    b.packing -= 1
+                    if cmd == 0 { b.again.push((from, jobs)) } else { b.flights.push(Flight { from: from, jobs: jobs, points: points, cmd: cmd, sizes: sizes }) }
+                }
+            }
+            .Unpack { from, at: first, points, check } => {
+                let states: Vec<u32> = Vec.filled(points, 0)
+                Jit.gpu_read(board.with({ mut b => b.io_at }) + first * 4, mut states)
+                let n = std.num.min(SH_JOB, p.total - from * SH_JOB)
+                let good = prog.place_field(p.f, from * SH_JOB, n, mut ws) == points
+                if good && check && points > 0 {
+                    let i = (from * 7919) % points
+                    let before: Vec<u32> = []
+                    prog.head_lanes(r, points, mut ws, mut before)
+                    let (x, y) = r.turns.direct(before[i] & 0xffff, before[i] >> 16)
+                    good = states[i] == x | (y << 16)
+                }
+                if good {
+                    let c: Vec<f32> = Vec.filled(4 * n, 0.0)
+                    prog.tail_lanes(r, states, mut ws)
+                    prog.color_lanes(p.f, s.space, points, mut ws, mut c)
+                    board.with { mut b =>
+                        b.out.push((from, move c))
+                        if check { b.verified(from) }
+                    }
+                } else {
+                    // Not what whole numbers give: this GPU is not to be trusted.
+                    board.with { mut b =>
+                        b.gpu = 3
+                        b.reject(from)
+                    }
+                }
+            }
+            .Own { job } => {
+                let t0 = std.perf.now_ns()
+                let n = std.num.min(SH_JOB, p.total - job * SH_JOB)
+                let c: Vec<f32> = Vec.filled(4 * n, 0.0)
+                prog.paint_field(p.f, s.space, job * SH_JOB, mut ws, mut c, mut none)
+                board.with { mut b => b.out.push((job, move c)) }
+                mine = std.perf.now_ns() - t0
+            }
+        }
+    }
+}
+
+/// The colors of `box` for a program with a long recurrence; `g` is the GPU being prepared.
+priv fn Shading.plane_shared(s: Shading, k: geo.Mat, box: geo.IRect, prog: Program, r: Relay, domain: [f64], range: [f64], g: u64, mut out: Vec<f32>) needs { std.tasks.Tasks, Jit } {
+    let total = box.w().to_u64() * box.h().to_u64()
+    let load = std.num.max(SH_LOAD / (std.num.max(r.turns.count(), 1) * SH_JOB), 1)
+    let d: [f64; 4] = if s.geometry is .Plane { domain: x, .. } { x } else { [0.0, 1.0, 0.0, 1.0] }
+    let p = Plan { f: Field.of(k, box, d, domain, range), total: total, g: g, load: load }
+    let jobs = (total + SH_JOB - 1) / SH_JOB
+    let board = Mutex.new(Board {
+        from: 0, to: jobs, again: [], gpu: 0, rounds: 0, segs: 0, io: 0, io_at: 0, flights: [], landed: [], over: [], packing: 0, since: 0, did: 0, pace: 0.0, out: [],
+    })
+    std.tasks.parallel_for(std.tasks.Tasks.width(), { _ => s.share_work(prog, r, p, board) })
+    let b = Mutex.into_inner(move board)
+    for o in b.over { Jit.gpu_release(g, o) }
+    for o in [b.rounds, b.segs, b.io] { Jit.gpu_release(g, o) }
+    let place: Vec<u32> = Vec.filled(jobs, NONE)
+    for i in 0..b.out.len() { place[b.out[i].0] = i.to_u32() }
+    std.tasks.par_for_chunks_mut(mut out, 4 * SH_JOB, { job, mut part =>
+        if place[job] != NONE { copy_row(mut part, b.out[place[job].to_u64()].1) }
+    })
+}
+/// Paints `box` with the GPU too, if the function is one long recurrence and the work repays preparing it.
+pub fn Shading.plane_with_gpu(s: Shading, k: geo.Mat, box: geo.IRect, mut out: Vec<f32>) -> bool needs { std.tasks.Tasks, Jit } {
+    if s.func is .Calc { domain, range, prog } {
+        let .Some(r) = prog.relay else { return false }
+        let points = box.w().to_u64() * box.h().to_u64()
+        if prog.native == 0 || r.turns.count() < SH_WORTH / std.num.max(points, 1) { return false }
+        let g = if prog.gpu != 0 && !r.turns.full { prog.gpu } else { Jit.gpu_start(rc_source(r.turns.full), RC_NAME) }
+        if g == 0 { return false }
+        s.plane_shared(k, box, prog, r, domain, range, g, mut out)
+        return true
+    }
+    false
+}

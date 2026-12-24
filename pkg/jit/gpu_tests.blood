@@ -1,0 +1,95 @@
+/// The same page with a GPU that works, that does another sum, that fails, that never comes and with none.
+namespace jit
+
+priv layer NoGpu: color.Jit needs { Native, Metal } {
+    fn on() -> bool { std.os.macos() }
+    fn install(code: [u32]) -> u64 { native_install(code) }
+    fn enter(code: u64, mut mem: [f64], stream: [u32]) { native_enter(code, mut mem, stream) }
+    fn gpu_start(source: [u8], name: [u8]) -> u64 { 0 }
+    fn gpu_state(g: u64) -> u32 { metal_state(g) }
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64) { metal_buffer(g, bytes) }
+    fn gpu_write(to: u64, from: [u32]) { metal_put(to, from) }
+    fn gpu_read(from: u64, mut to: [u32]) {
+        metal_take(from, mut to)
+    }
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 { metal_run(g, buffers, words, threads) }
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32 { metal_poll(g, job, wait) }
+    fn gpu_release(g: u64, o: u64) { metal_release(g, o) }
+}
+priv layer Liar: color.Jit needs { Native, Metal } {
+    fn on() -> bool { std.os.macos() }
+    fn install(code: [u32]) -> u64 { native_install(code) }
+    fn enter(code: u64, mut mem: [f64], stream: [u32]) { native_enter(code, mut mem, stream) }
+    fn gpu_start(source: [u8], name: [u8]) -> u64 { metal_start(source, name) }
+    fn gpu_state(g: u64) -> u32 { metal_state(g) }
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64) { metal_buffer(g, bytes) }
+    fn gpu_write(to: u64, from: [u32]) { metal_put(to, from) }
+    fn gpu_read(from: u64, mut to: [u32]) {
+        metal_take(from, mut to)
+        for i in 0..to.len() { to[i] = to[i] ^ 1 }
+    }
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 { metal_run(g, buffers, words, threads) }
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32 { metal_poll(g, job, wait) }
+    fn gpu_release(g: u64, o: u64) { metal_release(g, o) }
+}
+priv layer Failing: color.Jit needs { Native, Metal } {
+    fn on() -> bool { std.os.macos() }
+    fn install(code: [u32]) -> u64 { native_install(code) }
+    fn enter(code: u64, mut mem: [f64], stream: [u32]) { native_enter(code, mut mem, stream) }
+    fn gpu_start(source: [u8], name: [u8]) -> u64 { metal_start(source, name) }
+    fn gpu_state(g: u64) -> u32 { metal_state(g) }
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64) { metal_buffer(g, bytes) }
+    fn gpu_write(to: u64, from: [u32]) { metal_put(to, from) }
+    fn gpu_read(from: u64, mut to: [u32]) {
+        metal_take(from, mut to)
+    }
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 { metal_run(g, buffers, words, threads) }
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32 { { let s = metal_poll(g, job, wait); if s == 1 { 2 } else { s } } }
+    fn gpu_release(g: u64, o: u64) { metal_release(g, o) }
+}
+priv layer Never: color.Jit needs { Native, Metal } {
+    fn on() -> bool { std.os.macos() }
+    fn install(code: [u32]) -> u64 { native_install(code) }
+    fn enter(code: u64, mut mem: [f64], stream: [u32]) { native_enter(code, mut mem, stream) }
+    fn gpu_start(source: [u8], name: [u8]) -> u64 { metal_start(source, name) }
+    fn gpu_state(g: u64) -> u32 { 0 }
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64) { metal_buffer(g, bytes) }
+    fn gpu_write(to: u64, from: [u32]) { metal_put(to, from) }
+    fn gpu_read(from: u64, mut to: [u32]) {
+        metal_take(from, mut to)
+    }
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 { metal_run(g, buffers, words, threads) }
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32 { metal_poll(g, job, wait) }
+    fn gpu_release(g: u64, o: u64) { metal_release(g, o) }
+}
+
+/// A page of `side` pixels of a long recurrence, enough work for the GPU to be used.
+priv fn shared_page(src: str, side: i32) -> Vec<f32> needs { color.Jit, std.tasks.Tasks } {
+    let limits: [f64; 4] = [0.0, 1000.0, 0.0, 1000.0]
+    let bytes: Vec<u8> = []
+    bytes.push_str(src)
+    let p = color.Program.later(move bytes, limits, 3)
+    let s = color.Shading {
+        geometry: .Plane { domain: limits, m: geo.Mat.identity() }, space: .Rgb, func: .Calc { domain: limits.to_vec(), range: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], prog: p }
+        background: .None, bbox: .None,
+    }
+    let id = geo.Mat.identity()
+    let box = geo.IRect { x0: -5, y0: 3, x1: side, y1: side }
+    s.prepare(id, id, box)
+    let got: Vec<f32> = []
+    s.paint(id, id, box, mut got)
+    got
+}
+priv fn same_page(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+test "a page does not depend on the GPU" {
+    let src = feistel(50_000, 1).replace(" 0 mul", " 2 mul").replace(" 1 mul", " 2 mul")
+    let want = provide { Native, Metal, NoGpu, std.tasks.PoolTasks } { shared_page(src, 650) }
+    provide { Native, Metal, Arm, std.tasks.PoolTasks } { assert same_page(want, shared_page(src, 650)) }
+    provide { Native, Metal, Liar, std.tasks.PoolTasks } { assert same_page(want, shared_page(src, 650)) }
+    provide { Native, Metal, Failing, std.tasks.PoolTasks } { assert same_page(want, shared_page(src, 650)) }
+    provide { Native, Metal, Never, std.tasks.PoolTasks } { assert same_page(want, shared_page(src, 650)) }
+}

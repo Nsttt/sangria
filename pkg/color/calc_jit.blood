@@ -14,11 +14,33 @@ pub shareable service Jit default Jit.Off {
     fn install(code: [u32]) -> u64;
     /// Runs installed code. `mem` and `stream` must be what the code was made for.
     fn enter(code: u64, mut mem: [f64], stream: [u32]);
+    /// Begins to prepare the GPU to run function `name` of `source`, without waiting. 0 when there is none.
+    fn gpu_start(source: [u8], name: [u8]) -> u64;
+    /// 0 while it is being prepared, 1 when it can be used, 2 when it cannot.
+    fn gpu_state(g: u64) -> u32;
+    /// Memory for the GPU, zeroed: its name and its address, or zeros.
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64);
+    fn gpu_write(to: u64, from: [u32]);
+    fn gpu_read(from: u64, mut to: [u32]);
+    /// Starts a job of `threads` threads, whose arguments are the buffers and then `words`. Returns its name, or 0.
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64;
+    /// 0 while the job runs, 1 when it is done, 2 when it failed.
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32;
+    /// Gives back a buffer or a finished job.
+    fn gpu_release(g: u64, o: u64);
 }
 pub layer Jit.Off: Jit {
     fn on() -> bool { false }
     fn install(code: [u32]) -> u64 { 0 }
     fn enter(code: u64, mut mem: [f64], stream: [u32]) {}
+    fn gpu_start(source: [u8], name: [u8]) -> u64 { 0 }
+    fn gpu_state(g: u64) -> u32 { 2 }
+    fn gpu_buffer(g: u64, bytes: u64) -> (u64, u64) { (0, 0) }
+    fn gpu_write(to: u64, from: [u32]) {}
+    fn gpu_read(from: u64, mut to: [u32]) {}
+    fn gpu_run(g: u64, buffers: [u64], words: [u32], threads: u64) -> u64 { 0 }
+    fn gpu_poll(g: u64, job: u64, wait: bool) -> u32 { 2 }
+    fn gpu_release(g: u64, o: u64) {}
 }
 
 // Words at the start of the memory of the lanes.
@@ -54,6 +76,9 @@ const V_SUB: u32 = 0x4ee0_d400
 const V_MUL: u32 = 0x6e60_dc00
 const V_DIV: u32 = 0x6e60_fc00
 const V_FMLA: u32 = 0x4e60_cc00
+const V_FABD: u32 = 0x6ee0_d400
+const V_FMAX: u32 = 0x4e60_f400
+const V_FMIN: u32 = 0x4ee0_f400
 const V_NEG: u32 = 0x6ee0_f800
 const V_ABS: u32 = 0x4ee0_f800
 const V_SQRT: u32 = 0x6ee1_f800
@@ -244,6 +269,7 @@ pub fn Asm.step(mut a: Asm, k: Kernel, mut r: Alloc, i: u64) {
         M_SUB => a.rrr(V_SUB, d, x, y)
         M_MUL => a.rrr(V_MUL, d, x, y)
         M_DIV => a.rrr(V_DIV, d, x, y)
+        M_GAP => a.rrr(V_FABD, d, x, y)
         M_NEG => a.rr(V_NEG, d, x)
         M_ABS => a.rr(V_ABS, d, x)
         M_SQRT => a.rr(V_SQRT, d, x)
