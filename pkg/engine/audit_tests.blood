@@ -63,3 +63,18 @@ test "a tape says when its text ends with operands but no operator" {
         assert t.dangling == want
     }
 }
+
+/// Seventy lines, so that the path is a long one; the first points go in when it becomes so.
+fn thin_lines(end: str) -> Vec<u8> {
+    let s: str = ".1 w 1 0 0 RG\n"
+    for i in 0..70u64 { let y = "${i / 2 + 5}.${i % 2 * 5 + 2}"; s.push("2 $y m 40 $y l$end\n") }
+    s.push("S\n")
+    std.bytes.of_str(s)
+}
+test "a thin line that goes straight back is painted once" {
+    let (once, _) = picture(scanned(thin_lines("")))
+    let (shut, _) = picture(scanned(thin_lines(" h")))
+    let ink = 0.0f32
+    for i in 0..once.len() { ink += once[i]; assert(std.f32.abs(once[i] - shut[i]) < 1.0e-6) }
+    assert(ink > 1.0)
+}
