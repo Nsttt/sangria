@@ -98,7 +98,7 @@ fn sample(t: Texture, box: geo.IRect, mut out: Vec<f32>) {
         }
     }
 }
-@inline
+@inline @overflow(wrap)
 fn texel(t: Texture, u: i64, v: i64, w: i64, h: i64) -> simd<f32, 4> {
     let x = u
     let y = v

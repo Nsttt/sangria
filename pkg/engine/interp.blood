@@ -598,7 +598,8 @@ fn Ctx.run(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], s0: State, depth
         let at: u64 = 0
         while c.step(mut d, res, src, mut f, mut at, depth) {}
     } else {
-        for t in tapes(src, 131_072) { if !c.play(mut d, res, src, mut f, t, depth) { break } }
+        let all = tapes(src, 131_072)
+        for t in all { if !c.play(mut d, res, src, mut f, t, depth) { break } }
     }
     c.hidden = hidden0
 }

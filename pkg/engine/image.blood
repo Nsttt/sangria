@@ -11,7 +11,6 @@ struct Pixels { w: u64, h: u64, gray: bool, rgb: Vec<u8>, alpha: Vec<u8> }
 fn unpack(src: [u8], w: u64, h: u64, comps: u64, bpc: u64, decode: [f64], raw: bool, mut out: Vec<u8>) {
     let row = (w * comps * bpc + 7) / 8
     let n = w * comps
-    let max = ((1u64 << bpc.to_u32()) - 1).to_f64()
     let lut: Vec<u8> = []
     let plain = true
     for c in 0..comps {
