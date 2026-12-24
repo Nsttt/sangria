@@ -286,7 +286,20 @@ fn dabs_mask(book: Book, q: Dabs, box: geo.IRect, mut bits: Vec<u8>, mut out: ra
                 sy = dy * down
                 if sy == 0.0 { copies = s.n } else { turns_ = s.n }
             }
-            for k in 0..turns_ {
+            let k0: u64 = 0
+            if s.march && turns_ > 1 {
+                // Only those that reach these rows: the first one spans `lo` to `hi`, each next one is `sy` further.
+                let lo = 1.0e300
+                let hi = -1.0e300
+                for j in 0..s.points { let (_, py) = m.apply(v[i + j * 2], v[i + j * 2 + 1]); lo = std.f64.min(lo, (py - oy - s.r) * down - 2.0); hi = std.f64.max(hi, (py - oy + s.r) * down + 2.0) }
+                let a = (0.0 - hi) / sy
+                let b = (rows.to_f64() - lo) / sy
+                let near = std.f64.floor(std.f64.min(a, b))
+                let far = std.f64.ceil(std.f64.max(a, b)) + 1.0
+                k0 = std.f64.clamp(near, 0.0, turns_.to_f64()).to_u64()
+                turns_ = std.f64.clamp(far, 0.0, turns_.to_f64()).to_u64()
+            }
+            for k in k0..std.num.max(k0, turns_) {
                 let tx = if s.march { sx * k.to_f64() } else { 0.0 }
                 let ty = if s.march { sy * k.to_f64() } else { 0.0 }
                 if s.disc {

@@ -585,6 +585,7 @@ fn rows_of(q: Chain, parts: u64, bare: bool, box: geo.IRect, mut out: Vec<f32>) 
             while b0 < b1 && r.slow.is_empty() && r.idle(b0) { b0 += 8 }
             while b1 > b0 && r.slow.is_empty() && r.idle(b1 - 8) { b1 -= 8 }
             if b0 >= b1 && r.slow.is_empty() { r.finish(q.last, share, w, mut out); return }
+            if !r.slow.is_empty() && std.perf.now_ns() > q.deadline { r.finish(q.last, share, w, mut out); return }
             let c = part.cores[g]
             if r.within(c.x - ox, c.y, c.r, b0, b1) { continue }
             if ox != 0.0 && moved != p {

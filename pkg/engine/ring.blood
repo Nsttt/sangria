@@ -16,6 +16,8 @@ const ROUND: f64 = 0.01
 const RING_TOL: f64 = 0.01
 /// Beyond this, f32 rows of a disc lose the hundredths of a pixel.
 const FAR: f64 = 4096.0
+/// Numbers in the edges of a part from which curves get few chords.
+const RING_ROOM: u64 = 4_000_000
 /// Outlines with more segments than this are not worth analysing.
 const RING_MAX: u64 = 512
 
@@ -242,6 +244,8 @@ fn ring_of(p: geo.Path, m: geo.Mat, even_odd: bool, view: geo.IRect, mut e: Vec<
     let r = disc_radius(q, flat, x, y, even_odd)
     if r > 0.0 { return Ring { kind: .Disc, even_odd: even_odd, x: x.to_f32(), y: y.to_f32(), r: r.to_f32() } }
     let from = e.len()
+    // With millions of edges for a few hundred clips, precision is not what matters.
+    let most = if from > RING_ROOM { 4.0 } else { 64.0 }
     let px = x0.to_f32()
     let py = y0.to_f32()
     for s in 0..flat.len() {
@@ -252,7 +256,7 @@ fn ring_of(p: geo.Path, m: geo.Mat, even_odd: bool, view: geo.IRect, mut e: Vec<
             let ay = c[1] - 2.0 * c[3] + c[5]
             let bx = c[2] - 2.0 * c[4] + c[6]
             let by = c[3] - 2.0 * c[5] + c[7]
-            steps = std.f64.clamp(std.f64.ceil((0.75 / RING_TOL * std.f64.max(ax * ax + ay * ay, bx * bx + by * by).sqrt()).sqrt()), 1.0, 64.0)
+            steps = std.f64.clamp(std.f64.ceil((0.75 / RING_TOL * std.f64.max(ax * ax + ay * ay, bx * bx + by * by).sqrt()).sqrt()), 1.0, most)
         }
         for k in 1..=steps.to_u64() {
             let t = k.to_f64() / steps

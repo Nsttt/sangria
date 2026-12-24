@@ -133,6 +133,7 @@ fn Ctx.find_strips(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) -> u64 {
     let high = 0.0
     let next_ = 0.0
     let inside: u64 = 0
+    let misses: u64 = 0
     while i < n {
         if !plain(items[i]) { i += 1; continue }
         let e = i
@@ -166,6 +167,9 @@ fn Ctx.find_strips(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) -> u64 {
                 if c.faint.contains(items[j].shape) { dashed += 1 }
                 j += 1
             }
+            if j < last { misses += 1 }
+            // Lines that are only nearly parallel would be looked at again and again.
+            if misses > 64 { return n + 2 }
             if j == i { if c.faint.contains(items[i].shape) { left += 1 }; i += 1; continue }
             let done = false
             if j - i > 1 {
