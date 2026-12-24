@@ -18,6 +18,7 @@ impl<C: ByteSink> Stage for Feed<C> {
     fn fresh(proto: Self) -> Self { Feed<C> { sink: [ByteSink.fresh(proto.sink[0])] } }
     fn work(mut _s: Self, mut _buf: Vec<u8>, _head: u64, _len: u64, _offset: u64) {}
     fn merge(mut s: Self, move _next: Self, mut buf: Vec<u8>, head: u64, len: u64) -> bool { ByteSink.take(mut s.sink[0], buf.view_of()[head..len]) }
+    fn slim(mut _s: Self, _buf: Vec<u8>, _head: u64, _len: u64) -> Option<Vec<u8>> { .None }
 }
 
 /// Decodes a zlib or raw DEFLATE stream of any size on every worker, in bounded memory (tens of megabytes
@@ -40,6 +41,7 @@ impl Stage for Gather {
         s.made += len - head
         true
     }
+    fn slim(mut _s: Self, _buf: Vec<u8>, _head: u64, _len: u64) -> Option<Vec<u8>> { .None }
 }
 
 /// Same result as [[inflate]], using every worker on large streams.
