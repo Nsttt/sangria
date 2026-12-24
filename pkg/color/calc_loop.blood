@@ -73,6 +73,10 @@ pub fn Loop.of(move k: Kernel) -> Loop {
 /// Whole and small enough for sums of these to stay exact.
 @inline priv fn whole_number(v: f64) -> bool { v == std.f64.trunc(v) && std.f64.abs(v) <= 4294967296.0 }
 
+/// In the period of a lane that stays as it is (1), bit `GAIN_BIT` + j says that counter j gains in every round.
+const GAIN_BIT: u64 = 40
+const PERIOD_MASK: u64 = 0xff_ffff_ffff
+
 /// Native code for a loop. Stream: for each variable in order, the offset of its lanes (state: current and saved; counter:
 /// its count; fixed: its value; steady: nothing), then the lanes for the period found (0 when none), then those for the
 /// rounds done. The head of the memory has the rounds of a chunk and the number of chunks.
@@ -158,6 +162,7 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
             _ => ()
         }
     }
+    if vars > 20 { return false }
     // Booleans are kept as numbers in memory: a state with one is left to the interpreter.
     for j in 0..vars { if l.roles[j].class == C_STATE && k.code[k.outs[j].to_u64()].flag { return false } }
     // Pointers.
@@ -183,8 +188,9 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
     a.put(0xaa02_03e5)
     let group = a.w.len()
     for v in 0..vectors { for j in 0..vars { let h = home[v.to_u64() * vars + j]; if h != NONE { a.rr(add_offset(LDR_Q, v), h, pointer(first[j])) } } }
-    // x3 chunks left, x17 rounds done
+    // x3 chunks left, x17 rounds done, x15 whether to be careful from the start
     a.put(0xf940_0c03)
+    a.put(0xf940_100f)
     a.put(0xd280_0011)
     let chunk = a.w.len()
     // x16 rounds of the chunk but the last
@@ -193,14 +199,50 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
     a.put(0xf100_0610)
     let over = a.w.len()
     a.put(0x5400_0000)
+    let sure = one_guard(l, guard)
+    let joined: Option<u64> = .None
+    if sure is .Some(flip) {
+        // While no lane has stopped, the rounds can do without the selections: run them bare, see that the condition held in
+        // every lane every time, and go back to the start of the chunk if it did not. x15 is 0 when this is worth trying.
+        let careful = a.w.len()
+        a.put(0xb500_0000 | 15)
+        for v in 0..vectors { for j in 0..vars { let h = home[v.to_u64() * vars + j]; if h != NONE { a.rr(add_offset(STR_Q, v), h, pointer(first[j])) } } }
+        let held = a.take()
+        a.put(V_ONES | held)
+        let bare = a.w.len()
+        for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Bare, 0, held) }
+        a.put(0xf100_0610)
+        a.branch_to(B_NE, bare)
+        a.put(0xf940_0810)
+        a.put(0xf100_0610)
+        // uminp, then x14 + 1 is 0 when every bit is set.
+        a.rrr(0x6ea0_ac00, held, held, held)
+        a.put(0x9e66_000e | (held << 5))
+        a.give(held)
+        a.put(0xb100_05df)
+        let failed = a.w.len()
+        a.put(0x5400_0001)
+        // Every lane counted every round.
+        let t = a.take()
+        a.put(0x4e08_0c00 | (16 << 5) | t)
+        for v in 0..vectors { for j in 0..vars { if l.roles[j].class == C_COUNTER && l.roles[j].flip == flip { let h = home[v.to_u64() * vars + j]; a.rrr(0x4ee0_8400, h, h, t) } } }
+        a.give(t)
+        joined = .Some(a.w.len())
+        a.put(0x1400_0000)
+        a.patch(failed)
+        a.put(0xd280_002f)
+        for v in 0..vectors { for j in 0..vars { let h = home[v.to_u64() * vars + j]; if h != NONE { a.rr(add_offset(LDR_Q, v), h, pointer(first[j])) } } }
+        a.patch(careful)
+    }
     let top = a.w.len()
-    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, false, 0, 0) }
+    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Careful, 0, 0) }
     a.put(0xf100_0610)
     a.branch_to(B_NE, top)
     a.patch(over)
+    if joined is .Some(at) { a.w[at] = a.w[at] | (a.w.len() - at).to_u32() }
     let live = a.take()
     a.put(V_ZERO | live)
-    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, true, period, live) }
+    for v in 0..vectors { a.round(l, guard, skip, mut r, home[v.to_u64() * vars..(v.to_u64() + 1) * vars], first, v, .Check, period, live) }
     // Done when no lane is still going.
     a.rrr(V_UMAXP, live, live, live)
     a.put(0x9e66_0010 | (live << 5))
@@ -222,8 +264,30 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
     a.finish()
     !a.failed
 }
-/// One round for vector `v` of the group. With `check`, also finds the lanes that repeat and notes their period.
-pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool], mut r: Alloc, home: [u32], first: [u32], v: u32, check: bool, period: u32, live: u32) {
+/// When every state variable is kept unless the same condition holds, and the counters depend on it too: whether that
+/// condition is inverted.
+priv fn one_guard(l: Loop, guard: [Option<(u32, u32, bool)>]) -> Option<bool> {
+    let cond = NONE
+    let flip = false
+    for j in 0..guard.len() {
+        if l.roles[j].class == C_STATE {
+            let g = guard[j] ?? (NONE, NONE, false)
+            if g.1 == NONE || (cond != NONE && (g.1 != cond || g.2 != flip)) { return .None }
+            cond = g.1
+            flip = g.2
+        }
+    }
+    for x in l.roles { if x.class == C_COUNTER && (x.cond != cond || x.flip != flip) { return .None } }
+    if cond == NONE { .None } else { .Some(flip) }
+}
+/// `Careful` keeps the lanes whose condition fails. `Check` also finds the lanes that repeat and notes their period, and
+/// `live` gathers those that do not. `Bare` lets every lane go on and clears the lanes of `live` whose condition fails.
+@derive(Copy, Eq) priv enum Round { Careful, Check, Bare }
+
+/// One round for vector `v` of the group.
+pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool], mut r: Alloc, home: [u32], first: [u32], v: u32, mode: Round, period: u32, live: u32) {
+    let check = mode is .Check
+    let bare = mode is .Bare
     let k = l.kernel
     let end = k.code.len().to_u32()
     for i in 0..k.code.len() {
@@ -284,23 +348,43 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
             a.put(V_ONES | same)
         }
     }
+    let gains = NONE
     for j in 0..l.roles.len() {
         let role = l.roles[j]
-        if role.class == C_COUNTER {
+        if role.class == C_COUNTER && !bare {
             let m = a.use_value(k, mut r, role.cond)
+            let t = a.take()
             if role.flip {
-                let t = a.take()
                 a.rr(V_MVN, t, m)
-                a.rrr(V_ISUB, home[j], home[j], t)
-                a.give(t)
-            } else {
-                a.rrr(V_ISUB, home[j], home[j], m)
+                m = t
             }
+            a.rrr(V_ISUB, home[j], home[j], m)
+            if check {
+                let bit = 1u64 << (GAIN_BIT + j)
+                let b = a.take()
+                a.literal(b, bit, bit)
+                a.rrr(V_AND, b, b, m)
+                if gains == NONE { gains = b } else {
+                    a.rrr(V_ORR, gains, gains, b)
+                    a.give(b)
+                }
+            }
+            a.give(t)
         }
     }
+    let tested = false
     for j in 0..l.roles.len() {
         if fresh[j] == NONE { continue }
         if guard[j] is .Some(g) {
+            if bare {
+                if !tested {
+                    let m = a.use_value(k, mut r, g.1)
+                    a.rrr(if g.2 { V_BIC } else { V_AND }, live, live, m)
+                    tested = true
+                }
+                a.mov(home[j], fresh[j])
+                continue
+            }
             let m = a.use_value(k, mut r, g.1)
             a.rrr(if g.2 { V_BIF } else { V_BIT }, home[j], fresh[j], m)
         } else {
@@ -335,6 +419,11 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
     a.rrr(V_AND, back, back, open)
     a.rrr(V_AND, same, same, open)
     a.rrr(V_ISUB, p, p, same)
+    if gains != NONE {
+        a.rrr(V_AND, gains, gains, same)
+        a.rrr(V_ORR, p, p, gains)
+        a.give(gains)
+    }
     a.put(0x4e08_0c00 | (17 << 5) | open)
     a.rrr(V_AND, back, back, open)
     a.rrr(V_ORR, p, p, back)

@@ -79,24 +79,32 @@ priv fn read_header(input: [u8], mut z: Flate) {
     z.mode = .Codes
 }
 
-/// Makes room for at least `SLACK` bytes past `pos`, guessing the final size from the input used.
+/// Output opened up at a time. New bytes have to be cleared, and in steps this small they are still in the cache when
+/// the decoder gets to them.
+priv const STEP: u64 = 64u64 << 10
+
+/// Makes room for at least `SLACK` bytes past `pos`, reserving what the input used so far says the whole will take.
 @overflow(wrap)
 priv fn make_room(mut out: Vec<u8>, pos: u64, base: u64, used: u64, total: u64, stop: u64) {
     let made = pos - base
-    let guess = if used == 0 { total * 4 } else { ((made.to_f64() / used.to_f64()) * total.to_f64() * 1.03).to_u64() }
-    let least = made + made / 4 + 4096
-    let most = made * 4 + (if made == 0 { total * 8 } else { 0u64 }) + 65_536
-    let want = if guess < least { least } else if guess > most { most } else { guess }
-    let cap = if stop > base { stop - base } else { 0u64 }
-    if want > cap { want = cap }
-    if want < made { want = made }
-    let size = base + want + SLACK * 2
-    if pos == 0 && out.cap() < size {
-        // Fresh pages come zeroed; filling them by hand would touch everything twice.
-        out = Vec.zeroed_u8(size)
-    } else {
-        out.resize_u8(size, 0)
+    let most = if stop > base { stop - base } else { 0u64 }
+    let next = made + made / 2 + STEP
+    if used == 0 && total * 4 + SLACK < next { next = total * 4 + SLACK }
+    if next > made + STEP { next = made + STEP }
+    if next > most { next = most }
+    if next < made { next = made }
+    let size = base + next + SLACK * 2
+    if out.cap() < size {
+        let guess = if used == 0 { total * 3 } else { ((made.to_f64() / used.to_f64()) * total.to_f64() * 1.05).to_u64() }
+        let low = made + made / 2
+        let high = made * 4 + total * 4
+        if guess < low { guess = low }
+        if guess > high { guess = high }
+        if guess > most { guess = most }
+        let whole = base + guess + SLACK * 2
+        out.reserve_u8((if whole > size { whole } else { size }) - out.len())
     }
+    out.resize_u8(size, 0)
 }
 
 /// Decodes from `pos` on until the stream ends or breaks, `pos` reaches `stop` (which it may pass

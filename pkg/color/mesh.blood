@@ -21,7 +21,7 @@ const MAX_CUTS: u64 = 64
 const MAX_CELLS: u64 = 4_000_000
 
 /// Big-endian bit fields. Past the end everything is 0 and `ended` is set.
-priv struct Bits { at: u64, ended: bool }
+@derive(Copy) priv struct Bits { at: u64, ended: bool }
 priv fn read_bits(d: [u8], mut b: Bits, n: u32) -> u32 {
     if n == 0 { return 0 }
     let end = b.at + n.to_u64()

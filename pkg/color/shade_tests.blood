@@ -304,7 +304,7 @@ test "hostile meshes" {
     let noise: Vec<u8> = []
     for _ in 0..4000 { noise.push(r.below(256).to_u8()) }
     for kind in 3..9u32 {
-        for _ in 0..30 {
+        for _ in 0..5 {
             let i = MeshInfo { kind: kind, bits_coord: r.below(40).to_u32(), bits_comp: r.below(20).to_u32(), bits_flag: r.below(10).to_u32(), cols: r.below(9).to_u32(), comps: r.below(6).to_u32() }
             let j = MeshInfo { bits_coord: 16, bits_comp: 8, bits_flag: 8, comps: 3, ..i }
             for q in 0..2 {

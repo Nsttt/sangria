@@ -1,0 +1,149 @@
+/// Compiled programs against the direct interpreter: every engine must give the same bits.
+namespace jit
+
+test "every operator gives what the direct interpreter gives" {
+    provide { Native, Arm } {
+        let one: Vec<str> = ["abs", "ceiling", "cos", "cvi", "cvr", "floor", "ln", "log", "neg", "round", "sin", "sqrt", "truncate", "not"]
+        for op in one { assert differ("{ $op exch $op }", [-300.0, 300.0, 0.0, 3.0], 2, 600, 1) == "" }
+        let two: Vec<str> = ["add", "atan", "div", "exp", "idiv", "mod", "mul", "sub", "and", "bitshift", "or", "xor"]
+        for op in two {
+            assert differ("{ $op }", [-300.0, 300.0, -4.0, 40.0], 1, 600, 2) == ""
+            assert differ("{ 7 $op exch 7 exch $op }", [-300.0, 300.0, -4.0, 40.0], 2, 600, 3) == ""
+        }
+        let tests: Vec<str> = ["eq", "ge", "gt", "le", "lt", "ne"]
+        for op in tests {
+            assert differ("{ 2 copy $op {1 0} {0 1} ifelse 4 2 roll $op not {2} {3} ifelse }", [0.0, 3.0, 0.0, 3.0], 3, 600, 4) == ""
+            assert differ("{ 2 copy $op 3 1 roll 1.5 $op 2 copy and 3 1 roll 2 copy or 3 1 roll xor {1} {0} ifelse 3 1 roll {2} {3} ifelse exch {4} {5} ifelse add mul }", [0.0, 3.0, 0.0, 3.0], 1, 600, 5) == ""
+        }
+    }
+}
+
+/// The programs of the arena's kind: iterated maps with escapes, traps and counters, written in several equivalent ways.
+priv fn fractal(rounds: u64, seed: u64, trap: bool) -> str {
+    let r = std.rand.seeded(seed)
+    let s = "{ 0 0 0\n"
+    let tests: Vec<str> = ["4 lt", "4 ge not", "4 exch gt"]
+    let squares: Vec<str> = ["dup mul exch dup mul exch sub", "dup mul exch dup mul sub neg", "dup mul exch 1 copy mul 2 1 roll sub"]
+    let ones: Vec<str> = ["1 add", "-1 sub", "1 exch add"]
+    let k = 1.9 + 0.01 * r.below(20).to_f64()
+    for i in 0..rounds {
+        s.push("2 copy dup mul exch dup mul add ${tests[r.below(3)]} { 2 copy mul $k mul 3 1 roll ${squares[r.below(3)]} ")
+        s.push("4 index add exch 3 index add 3 -1 roll ${ones[r.below(3)]} 3 1 roll } if\n")
+        if trap && i >= rounds / 5 { s.push("2 copy 16000 mul sin exch 16000 mul sin mul .85 gt { exch pop 100 exch } if\n") }
+    }
+    s.push("pop pop 3 1 roll pop pop dup $rounds ge {pop 0 0 0} {sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch 110 add sin 1 add 2 div} ifelse }")
+    s
+}
+test "loops stop at proven cycles and give what every round gives" {
+    provide { Native, Arm } {
+        for seed in 1..5u64 {
+            let s = fractal(300 + 97 * seed, seed, seed % 2 == 0)
+            let p = color.Program.compile_in(s, [-1.6, 0.6, -1.1, 1.1], 3)?
+            assert p.longest_loop() > 200
+            p.install()
+            assert p.is_native()
+            assert differ(s, [-1.6, 0.6, -1.1, 1.1], 3, 600, seed) == ""
+        }
+    }
+}
+/// Rounds of a Feistel network modulo p and then on 12 bits.
+priv fn feistel(rounds: u64, seed: u64) -> str {
+    let r = std.rand.seeded(seed)
+    let s = "{ cvi exch cvi exch\n"
+    let primes: Vec<u64> = [3001, 4093, 97, 251, 1009, 7919]
+    let p = primes[seed % 6]
+    for i in 0..rounds {
+        let half = i >= rounds / 2
+        let top = if half { 4096u64 } else { p }
+        let k = r.below(top)
+        s.push(if r.below(2) == 0 { "dup dup mul $k add " } else { "dup ${r.below(top)} mul $k ${if r.below(2) == 0 { "add" } else { "exch add" }} " })
+        s.push(if r.below(2) == 0 { "3 -1 roll " } else { "3 2 roll " })
+        s.push(if half && r.below(2) == 0 { "xor " } else if r.below(3) == 0 { "exch add " } else { "add " })
+        s.push(if half { if r.below(2) == 0 { "4095 and\n" } else { "4096 mod\n" } } else { "$p mod\n" })
+    }
+    s.push("exch 4095 div exch 4095 div 1 2 index sub }")
+    s
+}
+test "integer rounds in 16-bit lanes are exact" {
+    provide { Native, Arm } {
+        for seed in 0..12u64 {
+            let s = feistel(130 + 7 * seed, seed)
+            assert differ(s, [0.0, 1000.0, 0.0, 1000.0], 3, 300, seed) == ""
+        }
+    }
+}
+
+/// Random code for a stack that starts with `depth` values and ends with `depth` again. `whole` keeps to integers.
+priv fn random_code(mut r: std.rand.Rng, depth: u64, ops: u64, whole: bool, nest: u64, mut s: str) {
+    let d = depth
+    let one: Vec<str> = if whole { ["abs", "neg", "cvi", "not", "round", "floor", "7 and", "12 xor", "5 or", "2 bitshift", "-1 bitshift", "97 mod", "4093 mod", "64 mod", "3 idiv", "3 mul 11 add", "dup mul 4096 mod", "1 sub"] } else {
+        ["abs", "neg", "ceiling", "cos", "cvr", "floor", "round", "sin", "sqrt", "truncate", "cvi", "1 add", "-1 sub", "2 mul", ".5 mul", "3 div", "8 div", "dup mul", "90 mul sin", "ln", "0.7 exp", "1 exch sub", "2 exch div", "100 cvi mod"]
+    }
+    let two: Vec<str> = if whole { ["add", "sub", "mul", "and", "or", "xor", "idiv", "mod", "add 4096 mod", "exch sub", "mul 251 mod"] } else { ["add", "sub", "mul", "div", "atan", "exch sub", "sub neg", "add 2 div", "idiv", "mul 1 add"] }
+    let tests: Vec<str> = ["lt", "ge", "gt", "le", "eq", "ne", "lt not", "gt not", "2 copy lt 3 1 roll gt or", "2 copy le 3 1 roll 3 lt exch 5 gt and xor"]
+    for _ in 0..ops {
+        let k = r.below(12)
+        if k < 3 { s.push("${one[r.below(one.len())]} ") } else if k < 6 && d >= depth + 1 && d >= 2 {
+            s.push("${two[r.below(two.len())]} ")
+            d -= 1
+        } else if k == 6 && d < 12 {
+            s.push("dup ")
+            d += 1
+        } else if k == 7 && d < 12 {
+            s.push("${r.below(d)} index ")
+            d += 1
+        } else if k == 8 && d >= 2 {
+            let n = 2 + r.below(d - 1)
+            s.push("$n ${r.range_i32(-5, 6)} roll ")
+        } else if k == 9 && d < 12 {
+            s.push(if whole { "${r.below(300)} " } else { "${r.range_f64(-3.0, 3.0)} " })
+            d += 1
+        } else if k == 10 && d < 11 && nest > 0 {
+            s.push("2 copy ${tests[r.below(tests.len())]} { ")
+            if d >= 2 {
+                random_code(mut r, d, 1 + r.below(6), whole, nest - 1, mut s)
+                if r.below(2) == 0 {
+                    s.push("} { ")
+                    random_code(mut r, d, 1 + r.below(6), whole, nest - 1, mut s)
+                    s.push("} ifelse ")
+                } else {
+                    s.push("} if ")
+                }
+            } else {
+                s.push("} if ")
+            }
+        } else if d >= 2 { s.push("exch ") }
+    }
+    while d > depth {
+        s.push(if whole { "add " } else { "sub " })
+        d -= 1
+    }
+    s.push("\n")
+}
+test "random programs, short and long, straight and repeated" {
+    provide { Native, Arm } {
+        let failed: Vec<str> = []
+        for seed in 0..60u64 {
+            let r = std.rand.seeded(seed * 7919 + 1)
+            let whole = seed % 3 == 0
+            let s = if whole { "{ cvi exch cvi exch 5 " } else { "{ 1 " }
+            let style = seed % 4
+            if style == 0 { random_code(mut r, 3, 12, whole, 2, mut s) } else if style == 1 { random_code(mut r, 3, 160, whole, 3, mut s) } else {
+                // The same few blocks again and again.
+                let block: str = ""
+                random_code(mut r, 3, 6 + r.below(10), whole, 2, mut block)
+                let other: str = ""
+                random_code(mut r, 3, 6 + r.below(6), whole, 1, mut other)
+                for i in 0..60 + r.below(60) {
+                    s.push(block)
+                    if style == 3 || i == 40 { s.push(other) }
+                }
+            }
+            s.push("}")
+            let e = differ(s, [-3.0, 200.0, 0.0, 100.0], 3, 260, seed)
+            if e != "" && failed.len() < 3 { failed.push(e) }
+        }
+        let first = if failed.is_empty() { "" } else { failed[0].clone() }
+        assert first == ""
+    }
+}

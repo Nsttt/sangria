@@ -75,10 +75,14 @@ pub fn ccitt(input: [u8], p: Fax, max_out: u64, mut out: Vec<u8>) -> bool {
     let white: u8 = if p.black_is_1 { 0 } else { 255 }
     let lines = true
     while p.rows <= 0 || n < p.rows.to_u64() {
-        // An end-of-line code may straddle the byte boundary that `byte_align` promises, so look for it first.
-        if p.byte_align && eol_here(input, r.bit) == 0 { r.bit = (r.bit + 7) & ~7 }
         // Nothing but fill left, or nothing at all: the page ended without saying so.
-        if r.bit >= end || eol_here(input, r.bit) == NOWHERE { return clean && !p.end_of_block }
+        let ahead = eol_here(input, r.bit)
+        if r.bit >= end || ahead == NOWHERE { return clean && !p.end_of_block }
+        // Two such codes in a row end the page, wherever they are.
+        if ahead != 0 && (peek_be(input, ahead + (if p.k > 0 { 1u64 } else { 0u64 })) >> 52) == 1 { return clean }
+        // Some writers align the end of the end-of-line code instead of its start. Fill in front of a row can look
+        // like that too, so it only counts when such codes are promised.
+        if p.byte_align && !(p.end_of_line && ahead != 0 && ahead % 8 == 0) { r.bit = (r.bit + 7) & ~7 }
         // End-of-line codes, with any fill in front, may come before every row; two in a row end the page.
         let flat = p.k >= 0
         let codes: u64 = 0

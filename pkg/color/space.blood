@@ -342,7 +342,7 @@ pub fn Space.rgb_many(s: Space, xs: [f32], n: u64, mut out: Vec<f32>) {
             let mid: Vec<f32> = []
             func.view().eval_many(xs, n, mut mid)
             let want = alt.view().comps().to_u64() * n
-            while mid.len() < want { mid.push(0.0) }
+            pad_zeros(mut mid, want)
             alt.view().rgb_many(mid, n, mut out)
         }
         .Rgb => for i in 0..3 * n { out.push(clamp01(xs[i])) }
@@ -356,6 +356,32 @@ pub fn Space.rgb_many(s: Space, xs: [f32], n: u64, mut out: Vec<f32>) {
                 put(mut out, n, i, icc_rgb(model, k, c))
             }
         }
+        .Lab { white, .. } => {
+            for _ in 0..3 * n { out.push(0.0) }
+            let w = white_of(white)
+            let k = Linear.new(w)
+            let (alo, ahi) = comp_range(s, 1)
+            let (blo, bhi) = comp_range(s, 2)
+            for i in 0..n {
+                let m = (std.num.clamp(finite(xs[i]), 0.0, 100.0) + 16.0) / 116.0
+                let a = std.num.clamp(finite(xs[n + i]), alo, ahi)
+                let b = std.num.clamp(finite(xs[2 * n + i]), blo, bhi)
+                put(mut out, n, i, k.srgb(w[0] * lab_inverse(m + a / 500.0), lab_inverse(m), w[2] * lab_inverse(m - b / 200.0)))
+            }
+        }
+        .CalRgb { gamma, matrix, white } if matrix.len() >= 9 => {
+            for _ in 0..3 * n { out.push(0.0) }
+            let k = Linear.new(white_of(white))
+            let g: [Vec<f32>; 3] = [gamma_curve(at_or(gamma, 0, 1.0)), gamma_curve(at_or(gamma, 1, 1.0)), gamma_curve(at_or(gamma, 2, 1.0))]
+            for i in 0..n {
+                let a = curve_at(g[0], xs[i].to_f64())
+                let b = curve_at(g[1], xs[n + i].to_f64())
+                let c = curve_at(g[2], xs[2 * n + i].to_f64())
+                put(mut out, n, i, k.srgb(
+                    matrix[0] * a + matrix[3] * b + matrix[6] * c, matrix[1] * a + matrix[4] * b + matrix[7] * c, matrix[2] * a + matrix[5] * b + matrix[8] * c,
+                ))
+            }
+        }
         _ => {
             for _ in 0..3 * n { out.push(0.0) }
             let c: [f64; 32] = [0.0; 32]
@@ -365,6 +391,36 @@ pub fn Space.rgb_many(s: Space, xs: [f32], n: u64, mut out: Vec<f32>) {
             }
         }
     }
+}
+@inline priv fn finite(v: f32) -> f64 { if v == v { v.to_f64() } else { 0.0 } }
+/// x^gamma on the points [[curve_at]] wants.
+priv fn gamma_curve(gamma: f64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0..CURVE + 1 { v.push(std.f64.pow(i.to_f64() / CURVE.to_f64(), gamma).to_f32()) }
+    v
+}
+/// XYZ to sRGB with everything that does not depend on the color worked out: the matrix and a table of the transfer curve.
+priv struct Linear { m: [f64; 9], encode: Vec<f32> }
+priv fn Linear.new(white: [f64; 3]) -> Linear {
+    let k = Linear { m: [0.0; 9], encode: [] }
+    for i in 0..3u64 {
+        let (r, g, b) = xyz_to_linear(if i == 0 { 1.0 } else { 0.0 }, if i == 1 { 1.0 } else { 0.0 }, if i == 2 { 1.0 } else { 0.0 }, white)
+        k.m[i] = r
+        k.m[3 + i] = g
+        k.m[6 + i] = b
+    }
+    for i in 0..4097u64 { k.encode.push(srgb_encode(i.to_f64() / 4096.0).to_f32()) }
+    k
+}
+@inline priv fn Linear.level(k: Linear, v: f64) -> f32 {
+    let p = unit(v) * 4096.0
+    let i = std.num.min(p.to_u64(), 4095)
+    let a = k.encode[i]
+    a + (k.encode[i + 1] - a) * (p - i.to_f64()).to_f32()
+}
+@inline priv fn Linear.srgb(k: Linear, x: f64, y: f64, z: f64) -> [f32; 3] {
+    let m = k.m
+    [k.level(m[0] * x + m[1] * y + m[2] * z), k.level(m[3] * x + m[4] * y + m[5] * z), k.level(m[6] * x + m[7] * y + m[8] * z)]
 }
 @inline priv fn clamp01(v: f32) -> f32 { if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 } }
 @inline priv fn put(mut out: [f32], n: u64, i: u64, c: [f32; 3]) {

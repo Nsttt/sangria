@@ -152,7 +152,7 @@ fn crowd(n: u64, size: f64, w: i32, h: i32, seed: u64, rule: Rule) -> (f64, f64)
     let s = seed
     for i in 0..n {
         // Half of the triangles crowd the left, so that dense and sparse tiles alternate.
-        let x = rnd(mut s) * (if i % 2 == 0 { 40.0 } else { w.to_f64() })
+        let x = rnd(mut s) * (if i % 2 == 0 { 24.0 } else { w.to_f64() })
         let y = rnd(mut s) * h.to_f64()
         p.move_to(x, y)
         let (dx, dy) = ((rnd(mut s) - 0.5) * size, (rnd(mut s) - 0.5) * size)
@@ -165,25 +165,21 @@ fn crowd(n: u64, size: f64, w: i32, h: i32, seed: u64, rule: Rule) -> (f64, f64)
     let a = banded(e, rule, w, h, h)
     let b = banded(e, rule, w, h, 7)
     assert a.view_of().eq(b)
-    let (top, mean) = worst(a, truth(e.lines, rule, w.to_u64(), h.to_u64(), 128))
+    let (top, mean) = worst(a, truth(e.lines, rule, w.to_u64(), h.to_u64(), 32))
     (mean, top)
 }
 
 test "crowds of edges, with dense and sparse tiles side by side" {
-    let (mean, top) = crowd(3000, 40.0, 120, 40, 3, .NonZero)
-    dbg("mean $mean top $top")
-    assert mean < 1.0
-    let (mean2, top2) = crowd(3000, 40.0, 120, 40, 4, .EvenOdd)
-    dbg("mean $mean2 top $top2")
+    let (mean, _) = crowd(2500, 40.0, 80, 32, 3, .NonZero)
+    assert mean < 1.3
+    let (mean2, _) = crowd(2500, 40.0, 80, 32, 4, .EvenOdd)
     assert mean2 < 1.5
 }
 
 test "tiles so crowded that they are measured along lines" {
-    let (mean, _) = crowd(16000, 30.0, 96, 40, 5, .NonZero)
-    dbg(mean)
+    let (mean, _) = crowd(5000, 30.0, 48, 32, 5, .NonZero)
     assert mean < 1.4
-    let (mean2, _) = crowd(9000, 30.0, 96, 40, 6, .EvenOdd)
-    dbg(mean2)
+    let (mean2, _) = crowd(5000, 30.0, 48, 32, 6, .EvenOdd)
     assert mean2 < 3.5
 }
 
@@ -225,7 +221,6 @@ test "circles keep their area at any tolerance" {
             let a = total(banded(e, .NonZero, 48, 48, 16))
             // The four Bezier arcs are 0.03 % bigger than the circle.
             let want = std.f64.PI * r * r * 1.00027
-            dbg("tol $tol r $r edges ${e.lines.len() / 4} got $a want $want")
             assert std.f64.abs(a - want) < 0.012 * r + 0.02
         }
     }

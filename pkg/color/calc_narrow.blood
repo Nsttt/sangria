@@ -29,11 +29,13 @@ const H_OR: u8 = 16
 const H_XOR: u8 = 17
 
 /// How a lane stands for its value: exactly; right in the low `bits` bits, the value being below 2^bits; or as any
-/// number of size up to `bound` that is congruent to the value (in 0..p) modulo p.
+/// number of size up to `bound` that is congruent to the value (in 0..p) modulo p. In the last two forms the lane may lack
+/// the constant `off` (then `shifted` is set, whatever `off` is worth, so that the code does not depend on constants):
+/// constants go along with the value until a product or a bit operation needs them.
 const EXACT: u8 = 0
 const LOW: u8 = 1
 const RESIDUE: u8 = 2
-@derive(Copy, Eq) pub struct Rep { form: u8, p: i32, bits: u32, bound: f64 }
+@derive(Copy, Eq) pub struct Rep { form: u8, p: i32, bits: u32, bound: f64, shifted: bool = false, off: i32 = 0 }
 const REP_EXACT: Rep = Rep { form: 0, p: 0, bits: 0, bound: 0.0 }
 
 const MAX_ELEMS: u64 = 24
@@ -64,14 +66,18 @@ pub struct Narrow {
     inputs: Vec<u32>
     /// Per node: the lane with its low bits and how many of them are right.
     low: Vec<(u32, u32)>
-    /// Per node: the lane with a residue of it and its bound.
-    residue: Vec<(u32, f64)>
+    /// Per node: a lane with its low bits except for a constant.
+    loose: Vec<Loose>
+    /// Per node: somebody needs it with its constant. Then the constant goes in at the start of the sum, where nothing waits.
+    eager: Vec<bool>
+    /// Per node: a residue of it.
+    residue: Vec<Residue>
     failed: bool
 }
 pub fn Narrow.new() -> Narrow {
     Narrow {
         shapes: [], index: Map.new(), instances: [], consts: [], lists: [], reps: [], after: [], valid: false, code: [], elems: [],
-        keys: [], fulls: [], inputs: [], low: [], residue: [], failed: false,
+        keys: [], fulls: [], inputs: [], low: [], loose: [], eager: [], residue: [], failed: false,
     }
 }
 pub fn Narrow.emit(mut w: Narrow, op: u8, a: u32, b: u32, c: u32, imm: u32) -> u32 {
@@ -96,14 +102,23 @@ pub fn Narrow.full(mut w: Narrow, v: i64) -> u32 {
     w.emit(H_FULL, 0, 0, 0, i)
 }
 
+/// The low `bits` bits of `lane` + `off` are right.
+@derive(Copy) priv struct Loose { lane: u32, bits: u32, shifted: bool, off: i64 }
+const NO_LOOSE: Loose = Loose { lane: 0xffff_ffff, bits: 0, shifted: false, off: 0 }
+/// `lane` + `off` is congruent to a value and `lane` is at most `bound` in size.
+@derive(Copy) priv struct Residue { lane: u32, bound: f64, shifted: bool, off: i64 }
+const NO_RESIDUE: Residue = Residue { lane: 0xffff_ffff, bound: 0.0, shifted: false, off: 0 }
+
 /// A sum taken apart: `whole` plus variables and products with their signs.
-pub struct Sum { whole: i64, terms: Vec<Term> }
+/// Longer sums are left to f64 code.
+const MAX_TERMS: u64 = 8
+pub struct Sum { whole: i64, count: u64, terms: [Term; 8] }
 /// `a`, `a` times node `b`, or `a` times `k`.
 @derive(Copy) pub struct Term { a: u32, b: u32, k: i64, minus: bool }
 
 priv fn sum_of(g: Graph, id: u32, minus: bool, mut s: Sum, depth: u32) -> bool {
     let n = g.node(id)
-    if n.kind != INT || depth > 8 || s.terms.len() > 8 { return false }
+    if n.kind != INT || depth > 8 { return false }
     match n.op {
         G_K => {
             let v = n.k.to_i64()
@@ -116,15 +131,35 @@ priv fn sum_of(g: Graph, id: u32, minus: bool, mut s: Sum, depth: u32) -> bool {
         G_MUL => {
             let y = g.node(n.b)
             if g.node(n.a).kind != INT || y.kind != INT { return false }
-            s.terms.push(if y.op == G_K { Term { a: n.a, b: NONE, k: y.k.to_i64(), minus: minus } } else { Term { a: n.a, b: n.b, k: 0, minus: minus } })
-            true
+            add_term(mut s, if y.op == G_K { Term { a: n.a, b: NONE, k: y.k.to_i64(), minus: minus } } else { Term { a: n.a, b: n.b, k: 0, minus: minus } })
         }
         _ => {
-            s.terms.push(Term { a: id, b: NONE, k: 1, minus: minus })
-            true
+            add_term(mut s, Term { a: id, b: NONE, k: 1, minus: minus })
         }
     }
 }
+priv fn add_term(mut s: Sum, t: Term) -> bool {
+    if s.count >= MAX_TERMS { return false }
+    s.terms[s.count] = t
+    s.count += 1
+    true
+}
+/// Plain terms, then products by constants, then products: the order of the operands in the graph depends on the constants, and
+/// the code must not.
+priv fn taken_apart(g: Graph, id: u32, mut s: Sum) -> bool {
+    if !sum_of(g, id, false, mut s, 0) { return false }
+    for i in 1..s.count {
+        let j = i
+        while j > 0 && term_class(s.terms[j]) < term_class(s.terms[j - 1]) {
+            let t = s.terms[j]
+            s.terms[j] = s.terms[j - 1]
+            s.terms[j - 1] = t
+            j -= 1
+        }
+    }
+    true
+}
+@inline priv fn term_class(t: Term) -> u32 { if t.b != NONE { 2 } else if t.k == 1 { 0 } else { 1 } }
 @inline priv fn is_plain(t: Term) -> bool { t.b == NONE && t.k == 1 }
 @inline priv fn log2_mask(v: f64) -> u32 { 64 - v.to_u64().leading_zeros().to_u32() }
 
@@ -141,21 +176,24 @@ pub fn Narrow.ring(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> u
         G_IN => {
             let rep = w.reps[n.a.to_u64()]
             let x = w.input(n.a)
-            if rep.form == EXACT { x } else if rep.form == RESIDUE { w.canonical(x, rep.p, rep.bound) } else if bits <= rep.bits {
-                good = rep.bits
-                x
-            } else {
-                let m = w.full((1i64 << rep.bits.to_i64()) - 1)
-                w.emit(H_AND, x, m, 0, 0)
+            if rep.form == EXACT { x } else if rep.form == RESIDUE { w.canonical(Residue { lane: x, bound: rep.bound, shifted: rep.shifted, off: rep.off.to_i64() }, rep.p) } else {
+                let y = w.tight(g, id, rep.bits, depth)
+                if bits <= rep.bits {
+                    good = rep.bits
+                    y
+                } else {
+                    let m = w.full((1i64 << rep.bits.to_i64()) - 1)
+                    w.emit(H_AND, y, m, 0, 0)
+                }
             }
         }
         G_ADD | G_SUB | G_NEG | G_MUL => {
             good = bits
-            w.ring_sum(g, id, bits, depth)
+            w.tight(g, id, bits, depth)
         }
         G_MOD => {
-            let (r, bound) = w.modulo(g, id, depth)
-            if w.failed { NONE } else { w.canonical(r, g.node(n.b).k.to_i32(), bound) }
+            let r = w.modulo(g, id, depth)
+            if w.failed { NONE } else { w.canonical(r, g.node(n.b).k.to_i32()) }
         }
         G_IAND => {
             let (x, m) = if g.is_const(n.b) { (n.a, n.b) } else { (n.b, n.a) }
@@ -163,7 +201,7 @@ pub fn Narrow.ring(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> u
                 let k = std.num.min(log2_mask(g.node(m).k), 16)
                 if bits <= k {
                     good = bits
-                    w.ring(g, x, bits, depth + 1)
+                    w.tight(g, id, bits, depth)
                 } else {
                     let l = w.ring(g, x, k, depth + 1)
                     let f = w.full((1i64 << k.to_i64()) - 1)
@@ -185,8 +223,10 @@ pub fn Narrow.ring(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> u
     v
 }
 pub fn Narrow.pair(mut w: Narrow, g: Graph, op: u8, n: Node, bits: u32, depth: u32) -> u32 {
-    let a = w.ring(g, n.a, bits, depth + 1)
-    let b = w.ring(g, n.b, bits, depth + 1)
+    // Variables before sums, for the same reason.
+    let late = g.node(n.a).op == G_ADD && g.node(n.b).op != G_ADD
+    let a = w.ring(g, if late { n.b } else { n.a }, bits, depth + 1)
+    let b = w.ring(g, if late { n.a } else { n.b }, bits, depth + 1)
     w.emit(op, std.num.min(a, b), std.num.max(a, b), 0, 0)
 }
 pub fn Narrow.input(mut w: Narrow, slot: u32) -> u32 {
@@ -194,20 +234,72 @@ pub fn Narrow.input(mut w: Narrow, slot: u32) -> u32 {
     if w.inputs[i] == NONE { w.inputs[i] = w.emit(H_IN, 0, 0, 0, slot) }
     w.inputs[i]
 }
-pub fn Narrow.ring_sum(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> u32 {
-    let s = Sum { whole: 0, terms: [] }
-    if !sum_of(g, id, false, mut s, 0) { w.failed = true; return NONE }
-    let acc = NONE
-    // Operands first, so that the order of the code does not depend on the constants.
-    let xs: Vec<(u32, u32)> = []
-    for t in s.terms { xs.push((w.ring(g, t.a, bits, depth + 1), if t.b == NONE { 0 } else { w.ring(g, t.b, bits, depth + 1) })) }
-    if w.failed { return NONE }
-    for i in 0..s.terms.len() { if is_plain(s.terms[i]) && !s.terms[i].minus && acc == NONE { acc = xs[i].0; s.terms[i].k = 0 } }
-    if (s.whole & 0xffff) != 0 || acc == NONE {
-        let f = w.full(s.whole)
-        acc = if acc == NONE { f } else { w.emit(H_ADD, acc, f, 0, 0) }
+/// The low bits of a node, but for a constant.
+pub fn Narrow.loosely(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> Loose {
+    let i = id.to_u64()
+    if w.failed || depth > 24 { w.failed = true; return NO_LOOSE }
+    if w.loose[i].lane != NONE && w.loose[i].bits >= bits { return w.loose[i] }
+    if w.low[i].0 != NONE && w.low[i].1 >= bits { return Loose { lane: w.low[i].0, bits: w.low[i].1, shifted: false, off: 0 } }
+    let n = g.node(id)
+    let v = NO_LOOSE
+    if n.op == G_IN && w.reps[n.a.to_u64()].form == LOW && bits <= w.reps[n.a.to_u64()].bits {
+        let rep = w.reps[n.a.to_u64()]
+        v = Loose { lane: w.input(n.a), bits: rep.bits, shifted: rep.shifted, off: rep.off.to_i64() }
+    } else if n.op == G_ADD || n.op == G_SUB || n.op == G_NEG || n.op == G_MUL {
+        v = w.ring_sum(g, id, bits, depth)
+    } else if n.op == G_IAND && w.mask_bits(g, n) >= bits {
+        v = w.loosely(g, if g.is_const(n.b) { n.a } else { n.b }, bits, depth + 1)
+    } else {
+        v = Loose { lane: w.ring(g, id, bits, depth + 1), bits: bits, shifted: false, off: 0 }
     }
-    for i in 0..s.terms.len() {
+    w.loose[i] = v
+    v
+}
+/// Bits that `n`, an `and`, keeps from its other operand when one is a constant of ones; 0 otherwise.
+pub fn Narrow.mask_bits(w: Narrow, g: Graph, n: Node) -> u32 {
+    let m = if g.is_const(n.b) { n.b } else { n.a }
+    if g.is_const(m) && is_mask(g.node(m).k) { std.num.min(log2_mask(g.node(m).k), 16) } else { 0 }
+}
+/// The low bits of a node with its constant in place.
+pub fn Narrow.tight(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> u32 {
+    let v = w.loosely(g, id, bits, depth)
+    if w.failed || !v.shifted { return v.lane }
+    let f = w.full(v.off)
+    let x = w.emit(H_ADD, v.lane, f, 0, 0)
+    w.loose[id.to_u64()] = Loose { lane: x, bits: v.bits, shifted: false, off: 0 }
+    x
+}
+/// The low bits of a sum, all but its constants.
+pub fn Narrow.ring_sum(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) -> Loose {
+    let s = Sum { whole: 0, count: 0, terms: [Term { a: 0, b: NONE, k: 0, minus: false }; 8] }
+    if !taken_apart(g, id, mut s) { w.failed = true; return NO_LOOSE }
+    let off = s.whole
+    // Operands first, so that the order of the code does not depend on the constants.
+    let xs: [(u32, u32); 8] = [(0, 0); 8]
+    for i in 0..s.count {
+        let t = s.terms[i]
+        if t.b != NONE {
+            let a = w.ring(g, t.a, bits, depth + 1)
+            xs[i] = (a, w.ring(g, t.b, bits, depth + 1))
+        } else {
+            let v = w.loosely(g, t.a, bits, depth + 1)
+            xs[i] = (v.lane, 0)
+            let k = (if t.minus { 0 - t.k } else { t.k }) & 0xffff
+            off = (off + k * v.off) & 0xffff
+        }
+    }
+    if w.failed { return NO_LOOSE }
+    let acc = NONE
+    for i in 0..s.count { if is_plain(s.terms[i]) && !s.terms[i].minus && acc == NONE { acc = xs[i].0; s.terms[i].k = 0 } }
+    let shifted = acc != NONE && !w.eager[id.to_u64()]
+    if acc == NONE {
+        acc = w.full(off)
+    } else if !shifted {
+        let f = w.full(off)
+        acc = w.emit(H_ADD, acc, f, 0, 0)
+    }
+    if !shifted { off = 0 }
+    for i in 0..s.count {
         let t = s.terms[i]
         let (a, b) = xs[i]
         if t.b != NONE {
@@ -219,7 +311,7 @@ pub fn Narrow.ring_sum(mut w: Narrow, g: Graph, id: u32, bits: u32, depth: u32) 
             acc = w.emit(H_MLAE, acc, a, 0, e)
         }
     }
-    acc
+    Loose { lane: acc, bits: bits, shifted: shifted, off: off }
 }
 
 const E_P: u8 = 1
@@ -246,59 +338,104 @@ pub fn Narrow.reduce(mut w: Narrow, x: u32, p: i32, bound: f64) -> (u32, f64) {
     let e = w.elem(E_P, p, p)
     (w.emit(H_MLSE, x, q, 0, e), std.f64.ceil(pf * (0.5 + bound / 65536.0)) + 1.0)
 }
-pub fn Narrow.canonical(mut w: Narrow, x: u32, p: i32, bound: f64) -> u32 {
-    let r = x
-    if bound >= p.to_f64() {
-        let (y, b) = w.reduce(x, p, bound)
-        if b >= p.to_f64() { w.failed = true; return NONE }
-        r = y
+/// The same residue with nothing missing.
+pub fn Narrow.settled(mut w: Narrow, r: Residue, p: i32) -> Residue {
+    if !r.shifted { return r }
+    let half = std.f64.ceil(p.to_f64() / 2.0)
+    let q = r
+    if r.bound + half > 32767.0 {
+        let y = w.reduce(r.lane, p, r.bound)
+        q.lane = y.0
+        q.bound = y.1
     }
-    let s = w.emit(H_SIGN, r, 0, 0, 0)
+    let f = w.full(centered(r.off, p).to_i64())
+    Residue { lane: w.emit(H_ADD, q.lane, f, 0, 0), bound: q.bound + half, shifted: false, off: 0 }
+}
+/// The value in 0..p.
+pub fn Narrow.canonical(mut w: Narrow, x: Residue, p: i32) -> u32 {
+    let r = w.settled(x, p)
+    let lane = r.lane
+    if r.bound >= p.to_f64() {
+        let (y, b) = w.reduce(lane, p, r.bound)
+        if b >= p.to_f64() { w.failed = true; return NONE }
+        lane = y
+    }
+    let s = w.emit(H_SIGN, lane, 0, 0, 0)
     let f = w.full(p.to_i64())
     let m = w.emit(H_AND, s, f, 0, 0)
-    w.emit(H_ADD, r, m, 0, 0)
+    w.emit(H_ADD, lane, m, 0, 0)
 }
-/// A lane congruent to node `id` modulo p, with its bound.
-pub fn Narrow.leaf(mut w: Narrow, g: Graph, id: u32, p: i32, depth: u32) -> (u32, f64) {
+/// A residue of node `id` modulo p.
+pub fn Narrow.leaf(mut w: Narrow, g: Graph, id: u32, p: i32, depth: u32) -> Residue {
     let n = g.node(id)
     if n.op == G_MOD && g.is_const(n.b) && g.node(n.b).k == p.to_f64() { return w.modulo(g, id, depth + 1) }
     if n.op == G_IN {
         let rep = w.reps[n.a.to_u64()]
-        if rep.form == RESIDUE && rep.p == p { return (w.input(n.a), rep.bound) }
+        if rep.form == RESIDUE && rep.p == p {
+            let i = id.to_u64()
+            if w.residue[i].lane == NONE { w.residue[i] = Residue { lane: w.input(n.a), bound: rep.bound, shifted: rep.shifted, off: rep.off.to_i64() } }
+            return w.residue[i]
+        }
     }
     let bound = std.f64.max(std.f64.abs(n.lo), std.f64.abs(n.hi))
-    if !(bound <= NARROW) { w.failed = true; return (NONE, 0.0) }
-    (w.ring(g, id, 16, depth + 1), bound)
+    if !(bound <= NARROW) { w.failed = true; return NO_RESIDUE }
+    Residue { lane: w.ring(g, id, 16, depth + 1), bound: bound, shifted: false, off: 0 }
+}
+/// A residue of node `id` that can be a factor: nothing missing and at most `most` in size. It replaces the one there was.
+pub fn Narrow.factor(mut w: Narrow, g: Graph, id: u32, p: i32, most: f64, depth: u32) -> Residue {
+    let r = w.leaf(g, id, p, depth)
+    if w.failed { return NO_RESIDUE }
+    let q = w.settled(r, p)
+    if q.bound > most {
+        let y = w.reduce(q.lane, p, q.bound)
+        q.lane = y.0
+        q.bound = y.1
+    }
+    if w.residue[id.to_u64()].lane != NONE { w.residue[id.to_u64()] = q }
+    q
 }
 priv fn centered(k: i64, p: i32) -> i32 {
     let m = (k % p.to_i64()).to_i32()
     if m * 2 > p { m - p } else if m * 2 < 0 - p { m + p } else { m }
 }
 /// Node `id` is `u mod p` with u never negative: a residue of u.
-pub fn Narrow.modulo(mut w: Narrow, g: Graph, id: u32, depth: u32) -> (u32, f64) {
+pub fn Narrow.modulo(mut w: Narrow, g: Graph, id: u32, depth: u32) -> Residue {
     let i = id.to_u64()
-    if w.failed || depth > 24 { w.failed = true; return (NONE, 0.0) }
-    if w.residue[i].0 != NONE { return w.residue[i] }
+    if w.failed || depth > 24 { w.failed = true; return NO_RESIDUE }
+    if w.residue[i].lane != NONE { return w.residue[i] }
     let n = g.node(id)
     let u = g.node(n.a)
     let pf = std.f64.abs(g.node(n.b).k)
-    if !g.is_const(n.b) || u.kind != INT || u.lo < 0.0 || !(pf >= 3.0 && pf <= 16384.0) || pf != g.node(n.b).k { w.failed = true; return (NONE, 0.0) }
+    if !g.is_const(n.b) || u.kind != INT || u.lo < 0.0 || !(pf >= 3.0 && pf <= 16384.0) || pf != g.node(n.b).k { w.failed = true; return NO_RESIDUE }
     let p = pf.to_i32()
     let most = std.f64.min(16383.0, 32767.0 / (1u64 << least_shift(pf)).to_f64())
-    let s = Sum { whole: 0, terms: [] }
-    if !sum_of(g, n.a, false, mut s, 0) { w.failed = true; return (NONE, 0.0) }
-    let xs: Vec<(u32, f64)> = []
-    let ys: Vec<(u32, f64)> = []
-    for t in s.terms {
-        xs.push(w.leaf(g, t.a, p, depth))
-        ys.push(if t.b == NONE { (0, 0.0) } else { w.leaf(g, t.b, p, depth) })
+    let s = Sum { whole: 0, count: 0, terms: [Term { a: 0, b: NONE, k: 0, minus: false }; 8] }
+    if !taken_apart(g, n.a, mut s) { w.failed = true; return NO_RESIDUE }
+    // Factors of products first: making them ready may replace a residue that is also a plain term.
+    let xs: [Residue; 8] = [NO_RESIDUE; 8]
+    let ys: [Residue; 8] = [NO_RESIDUE; 8]
+    let products: u32 = 0
+    for j in 0..s.count {
+        let t = s.terms[j]
+        if t.b == NONE { continue }
+        products += 1
+        xs[j] = w.factor(g, t.a, p, most, depth)
+        ys[j] = if t.a == t.b { xs[j] } else { w.factor(g, t.b, p, most, depth) }
     }
-    if w.failed { return (NONE, 0.0) }
+    let off = centered(s.whole, p).to_i64()
+    for j in 0..s.count {
+        let t = s.terms[j]
+        if t.b != NONE { continue }
+        xs[j] = w.leaf(g, t.a, p, depth)
+        off = centered(off + centered(if t.minus { 0 - t.k } else { t.k }, p).to_i64() * xs[j].off, p).to_i64()
+    }
+    if w.failed { return NO_RESIDUE }
     let acc = NONE
-    let size = 0.0
-    for j in 0..s.terms.len() {
+    let size: f64 = 0.0
+    for j in 0..s.count {
         if !is_plain(s.terms[j]) { continue }
-        let (x, bx) = xs[j]
+        let x = xs[j].lane
+        let bx = xs[j].bound
         if bx > most { let r = w.reduce(x, p, bx); x = r.0; bx = r.1 }
         if acc == NONE && !s.terms[j].minus {
             acc = x
@@ -310,19 +447,26 @@ pub fn Narrow.modulo(mut w: Narrow, g: Graph, id: u32, depth: u32) -> (u32, f64)
         acc = w.emit(if s.terms[j].minus { H_SUB } else { H_ADD }, acc, x, 0, 0)
         size += bx
     }
-    // The constant always takes its instruction, so rounds that differ in it share their code.
-    let k = centered(s.whole, p)
-    let f = w.full(k.to_i64())
-    let half = std.f64.ceil(pf / 2.0)
-    if size + half > 32767.0 { let r = w.reduce(acc, p, size); acc = r.0; size = r.1 }
-    acc = if acc == NONE { f } else { w.emit(H_ADD, acc, f, 0, 0) }
-    size += half
-    let products: u32 = 0
-    for j in 0..s.terms.len() {
+    // Without a plain term the constant starts the sum; with one, the result just remembers it.
+    let shifted = acc != NONE && !w.eager[i]
+    if !shifted {
+        let f = w.full(off)
+        let half = std.f64.ceil(pf / 2.0)
+        if acc == NONE {
+            acc = f
+            size = half
+        } else {
+            if size + half > 32767.0 { let r = w.reduce(acc, p, size); acc = r.0; size = r.1 }
+            acc = w.emit(H_ADD, acc, f, 0, 0)
+            size += half
+        }
+        off = 0
+    }
+    for j in 0..s.count {
         let t = s.terms[j]
-        if t.b != NONE { products += 1; continue }
-        if t.k == 1 { continue }
-        let (x, bx) = xs[j]
+        if t.b != NONE || t.k == 1 { continue }
+        let x = xs[j].lane
+        let bx = xs[j].bound
         let c = centered(if t.minus { 0 - t.k } else { t.k }, p)
         let grow = std.f64.ceil(pf * (0.5 + bx / 65536.0)) + 1.0
         if size + grow > 32767.0 { let r = w.reduce(acc, p, size); acc = r.0; size = r.1 }
@@ -336,15 +480,10 @@ pub fn Narrow.modulo(mut w: Narrow, g: Graph, id: u32, depth: u32) -> (u32, f64)
     }
     if products > 0 {
         let shift: u32 = 7
-        for j in 0..s.terms.len() {
-            if s.terms[j].b == NONE { continue }
-            if xs[j].1 > most { xs[j] = w.reduce(xs[j].0, p, xs[j].1) }
-            if ys[j].1 > most { ys[j] = if s.terms[j].a == s.terms[j].b { xs[j] } else { w.reduce(ys[j].0, p, ys[j].1) } }
-            shift = std.num.min(shift, largest_shift(std.f64.max(xs[j].1, ys[j].1)))
-        }
+        for j in 0..s.count { if s.terms[j].b != NONE { shift = std.num.min(shift, largest_shift(std.f64.max(xs[j].bound, ys[j].bound))) } }
         let m = round_half_up(1073741824.0 / (1u64 << (2 * shift)).to_f64() / pf)
-        if m > 32767.0 || size > most * 2.0 {
-            if m > 32767.0 { w.failed = true; return (NONE, 0.0) }
+        if m > 32767.0 { w.failed = true; return NO_RESIDUE }
+        if size > most * 2.0 {
             let r = w.reduce(acc, p, size)
             acc = r.0
             size = r.1
@@ -354,11 +493,11 @@ pub fn Narrow.modulo(mut w: Narrow, g: Graph, id: u32, depth: u32) -> (u32, f64)
         let high = NONE
         let top = size / unit + 1.0
         let err: f64 = 0.5
-        for j in 0..s.terms.len() {
+        for j in 0..s.count {
             let t = s.terms[j]
             if t.b == NONE { continue }
-            let a = w.emit(H_SHL, xs[j].0, 0, 0, shift)
-            let b = if t.a == t.b { a } else { w.emit(H_SHL, ys[j].0, 0, 0, shift) }
+            let a = w.emit(H_SHL, xs[j].lane, 0, 0, shift)
+            let b = if t.a == t.b { a } else { w.emit(H_SHL, ys[j].lane, 0, 0, shift) }
             let h = w.emit(H_HIGH, a, b, 0, 0)
             if high == NONE && t.minus {
                 let z = w.full(0)
@@ -366,25 +505,25 @@ pub fn Narrow.modulo(mut w: Narrow, g: Graph, id: u32, depth: u32) -> (u32, f64)
             } else {
                 high = if high == NONE { h } else { w.emit(if t.minus { H_SUB } else { H_ADD }, high, h, 0, 0) }
             }
-            top += xs[j].1 * ys[j].1 / unit + 1.0
+            top += xs[j].bound * ys[j].bound / unit + 1.0
             err += 0.5
         }
-        if top > 32767.0 { w.failed = true; return (NONE, 0.0) }
+        if top > 32767.0 { w.failed = true; return NO_RESIDUE }
         high = w.emit(H_SHRADD, high, acc, 0, 15 - 2 * shift)
         let me = w.elem(E_QUOTIENT + shift.to_u8(), p, m.to_i32())
         let pe = w.elem(E_P, p, p)
         let q = w.emit(H_HIGHE, high, 0, 0, me)
-        for j in 0..s.terms.len() {
+        for j in 0..s.count {
             let t = s.terms[j]
-            if t.b != NONE { acc = w.emit(if t.minus { H_MLS } else { H_MLA }, acc, xs[j].0, ys[j].0, 0) }
+            if t.b != NONE { acc = w.emit(if t.minus { H_MLS } else { H_MLA }, acc, xs[j].lane, ys[j].lane, 0) }
         }
         acc = w.emit(H_MLSE, acc, q, 0, pe)
         size = std.f64.ceil(pf * (0.5 + err * m / 32768.0 + top / 65536.0)) + 1.0
-        if size > 32767.0 { w.failed = true; return (NONE, 0.0) }
+        if size > 32767.0 { w.failed = true; return NO_RESIDUE }
     }
     if size > most { let r = w.reduce(acc, p, size); acc = r.0; size = r.1 }
     if size > most { w.failed = true }
-    w.residue[i] = (acc, size)
+    w.residue[i] = Residue { lane: acc, bound: size, shifted: shifted, off: off }
     w.residue[i]
 }
 
@@ -409,17 +548,40 @@ pub fn Narrow.build(mut w: Narrow, g: Graph, outs: Vec<u32>) -> bool {
     w.fulls.clear()
     w.inputs.clear()
     w.low.clear()
+    w.loose.clear()
     w.residue.clear()
     w.failed = false
     for _ in 0..w.reps.len() { w.inputs.push(NONE) }
     for _ in 0..g.nodes.len() {
         w.low.push((NONE, 0))
-        w.residue.push((NONE, 0.0))
+        w.loose.push(NO_LOOSE)
+        w.residue.push(NO_RESIDUE)
+    }
+    w.eager.clear()
+    for _ in 0..g.nodes.len() { w.eager.push(false) }
+    let i = g.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = g.nodes[i]
+        let mixes = (n.op == G_MUL && !g.is_const(n.b)) || n.op == G_IXOR || n.op == G_IOR || (n.op == G_IAND && w.mask_bits(g, n) == 0)
+        // A mask passes on what is asked of it.
+        if mixes || (n.op == G_IAND && w.eager[i]) {
+            w.eager[n.a.to_u64()] = true
+            w.eager[n.b.to_u64()] = true
+        }
     }
     let results: Vec<u32> = []
     let next: Vec<Rep> = []
     let after = w.lists.len()
+    // Results always count as lacking a constant, 0 if need be: fewer kinds of state make fewer distinct shapes, and code that
+    // fits in the instruction cache matters more than an addition.
+    // Everything once first: some lanes get their constants while others are computed.
     for o in outs {
+        let n = g.node(o)
+        if n.op == G_MOD { let _ = w.modulo(g, o, 0) } else if n.op == G_IAND && w.mask_bits(g, n) > 0 { let _ = w.loosely(g, o, std.num.min(w.mask_bits(g, n), 15), 0) }
+    }
+    for o in outs {
+        if w.failed { break }
         let n = g.node(o)
         if n.op == G_IN {
             next.push(w.reps[n.a.to_u64()])
@@ -428,22 +590,21 @@ pub fn Narrow.build(mut w: Narrow, g: Graph, outs: Vec<u32>) -> bool {
         }
         w.lists.push(NONE)
         if n.op == G_MOD {
-            let (v, bound) = w.modulo(g, o, 0)
-            results.push(v)
-            next.push(Rep { form: RESIDUE, p: g.node(n.b).k.to_i32(), bits: 0, bound: bound })
-        } else {
-            let m = if g.is_const(n.b) { n.b } else { n.a }
-            if n.op == G_IAND && g.is_const(m) && is_mask(g.node(m).k) && g.node(m).k <= 32767.0 {
-                let bits = log2_mask(g.node(m).k)
-                results.push(w.ring(g, if m == n.b { n.a } else { n.b }, bits, 0))
-                next.push(Rep { form: LOW, p: 0, bits: bits, bound: 0.0 })
-            } else {
-                if !is_narrow(n) { w.failed = true; break }
-                results.push(w.ring(g, o, 16, 0))
-                next.push(REP_EXACT)
-            }
+            let r = w.modulo(g, o, 0)
+            results.push(r.lane)
+            next.push(Rep { form: RESIDUE, p: g.node(n.b).k.to_i32(), bits: 0, bound: r.bound, shifted: true, off: r.off.to_i32() })
+            continue
         }
-        if w.failed { break }
+        let bits = if n.op == G_IAND { w.mask_bits(g, n) } else { 0 }
+        if bits > 0 && bits < 16 {
+            let v = w.loosely(g, o, bits, 0)
+            results.push(v.lane)
+            next.push(Rep { form: LOW, p: 0, bits: bits, bound: 0.0, shifted: true, off: (v.off & ((1i64 << bits.to_i64()) - 1)).to_i32() })
+        } else {
+            if !is_narrow(n) { w.failed = true; break }
+            results.push(w.ring(g, o, 16, 0))
+            next.push(REP_EXACT)
+        }
     }
     if w.failed {
         w.lists.truncate(after)

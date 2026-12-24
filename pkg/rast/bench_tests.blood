@@ -16,7 +16,7 @@ fn letter(x: f64, y: f64, k: f64) -> geo.Path {
     p.cubic_to(x + 8.5 * k, y + 3.0 * k, x + 7.0 * k, y + 1.4 * k, x + 5.0 * k, y + 1.4 * k)
     p.cubic_to(x + 3.0 * k, y + 1.4 * k, x + 1.5 * k, y + 3.0 * k, x + 1.5 * k, y + 5.0 * k)
     p.close()
-    p.move_to(x + 9.0 * k, y); p.line_to(x + 10.5 * k, y); p.line_to(x + 10.5 * k, y + 14.0 * k); p.line_to(x + 9.0 * k, y + 14.0 * k); p.close()
+    p.move_to(x + 10.4 * k, y); p.line_to(x + 11.9 * k, y); p.line_to(x + 11.9 * k, y + 14.0 * k); p.line_to(x + 10.4 * k, y + 14.0 * k); p.close()
     p
 }
 
@@ -31,7 +31,7 @@ fn bench_glyphs_flatten_fill(mut b: std.perf.Bencher) -> u64 {
     let sum: u64 = 0
     while b.step() {
         for p in ps {
-            fill(flatten(p, geo.Mat.identity(), 0.02), .NonZero, PAGE, true, mut s, mut m)
+            fill(flatten(p, geo.Mat.identity(), 0.05), .NonZero, PAGE, true, mut s, mut m)
             sum += m.data[m.data.len() / 2].to_u64()
         }
     }
@@ -40,7 +40,7 @@ fn bench_glyphs_flatten_fill(mut b: std.perf.Bencher) -> u64 {
 
 fn bench_glyphs_fill(mut b: std.perf.Bencher) -> u64 {
     let ps: Vec<Edges> = []
-    for i in 0..1000 { ps.push(flatten(letter((i % 40).to_f64() * 24.3 + 0.37, (i / 40).to_f64() * 38.7 + 0.61, 1.0), geo.Mat.identity(), 0.02)) }
+    for i in 0..1000 { ps.push(flatten(letter((i % 40).to_f64() * 24.3 + 0.37, (i / 40).to_f64() * 38.7 + 0.61, 1.0), geo.Mat.identity(), 0.05)) }
     let s = Scratch.new()
     let m = Mask.new()
     let sum: u64 = 0
@@ -61,7 +61,7 @@ fn page_star() -> Edges {
         if i == 0 { p.move_to(500.0 + 490.0 * cs, 500.0 + 490.0 * sn) } else { p.line_to(500.0 + 490.0 * cs, 500.0 + 490.0 * sn) }
     }
     p.close()
-    flatten(p, geo.Mat.identity(), 0.02)
+    flatten(p, geo.Mat.identity(), 0.05)
 }
 
 fn bench_page_polygon_mask(mut b: std.perf.Bencher) -> u64 {
@@ -109,12 +109,12 @@ fn dots(n: u64) -> geo.Path {
 fn bench_million_dots_flatten(mut b: std.perf.Bencher) -> u64 {
     let p = dots(1_000_000)
     let sum: u64 = 0
-    while b.step() { sum += flatten(p, geo.Mat.identity(), 0.02).lines.len() }
+    while b.step() { sum += flatten(p, geo.Mat.identity(), 0.05).lines.len() }
     sum
 }
 
 fn bench_million_dots_fill(mut b: std.perf.Bencher) -> u64 {
-    let e = flatten(dots(1_000_000), geo.Mat.identity(), 0.02)
+    let e = flatten(dots(1_000_000), geo.Mat.identity(), 0.05)
     let s = Scratch.new()
     let m = Mask.new()
     let sum: u64 = 0
@@ -147,6 +147,38 @@ fn needles(n: u64) -> geo.Path {
 fn bench_needles_flatten(mut b: std.perf.Bencher) -> u64 {
     let p = needles(333_334)
     let sum: u64 = 0
-    while b.step() { sum += flatten(p, geo.Mat.identity(), 0.02).lines.len() }
+    while b.step() { sum += flatten(p, geo.Mat.identity(), 0.05).lines.len() }
+    sum
+}
+
+fn bench_needles_fill(mut b: std.perf.Bencher) -> u64 {
+    let e = flatten(needles(333_334), geo.Mat.identity(), 0.05)
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        fill(e, .NonZero, PAGE, true, mut s, mut m)
+        sum += m.data[m.data.len() / 2].to_u64()
+    }
+    sum
+}
+
+/// 1000 dashed curves with round caps and joins, outline and fill.
+fn bench_dashed_curves(mut b: std.perf.Bencher) -> u64 {
+    let p = geo.Path.new()
+    let r: u64 = 4
+    for _ in 0..1000 {
+        p.move_to(rnd(mut r) * 900.0 + 20.0, rnd(mut r) * 900.0 + 20.0)
+        let (x, y) = (rnd(mut r) * 900.0, rnd(mut r) * 900.0)
+        p.cubic_to(x, y, x + 60.0, y - 40.0, x + 90.0, y + 30.0)
+    }
+    let st = Stroke { width: 1.5, cap: .Round, join: .Round, dash: [6.0, 4.0] }
+    let s = Scratch.new()
+    let m = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        fill(stroke(p, st, geo.Mat.identity(), 0.05, 0.0), .NonZero, PAGE, true, mut s, mut m)
+        sum += m.data[m.data.len() / 2].to_u64()
+    }
     sum
 }

@@ -1,0 +1,42 @@
+/// Checks a calculator function in every engine against the direct interpreter.
+namespace jit
+
+/// Runs `src` on `n` points of `domain` in the three ways. Returns "" when they agree.
+priv fn differ(src: str, domain: [f64], outputs: u32, n: u64, seed: u64) -> str needs { color.Jit } {
+    let inputs = domain.len() / 2
+    let r = std.rand.seeded(seed)
+    let xs: Vec<f64> = []
+    for j in 0..inputs {
+        for i in 0..n {
+            let t = if i == 0 { 0.0 } else if i == 1 { 1.0 } else { r.unit() }
+            let v = domain[2 * j] + (domain[2 * j + 1] - domain[2 * j]) * t
+            xs.push(if i % 3 == 2 { std.f64.floor(v) } else { v })
+        }
+    }
+    let want: Vec<f64> = []
+    let r1 = try color.run_as_written(src, xs, n, outputs, mut want)
+    if r1 is .Err(_) { return "does not lex: $src" }
+    let engines: [color.Engine; 3] = [.Interpret, .Auto, .Native]
+    for e in engines {
+        let p = try color.Program.compile_with(src, domain, outputs, e)
+        let .Ok(p) = p else { return "does not compile: $src" }
+        for pass in 0..2 {
+            if pass == 1 { p.install() }
+            let ws = color.Work.new()
+            let got: Vec<f64> = []
+            p.run(xs, n, mut ws, mut got)
+            if got.len() != want.len() { return "wrong number of results: $src" }
+            for i in 0..got.len() {
+                let same = got[i].to_bits() == want[i].to_bits() || (got[i] != got[i] && want[i] != want[i])
+                if !same {
+                    let k = i % n
+                    let x = xs[k]
+                    let e0 = if e is .Interpret { "interpreter" } else if e is .Auto { "auto" } else { "native" }
+                    return "$e0 pass $pass point $k (${x}) output ${i / n}: ${got[i]} instead of ${want[i]} in $src"
+                }
+            }
+        }
+    }
+    ""
+}
+

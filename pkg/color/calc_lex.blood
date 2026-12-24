@@ -123,19 +123,17 @@ const MAX_STRETCHES: u64 = 16
 priv fn repeat_stretches(src: [u8], i: u64, seen: [Stretch], mut t: Tokens) -> u64 {
     let at = i
     loop {
-        let hit = false
-        for s in seen {
+        let len: u64 = for s in seen {
             if at + s.len < src.len() && is_break(src[at + s.len]) && src[s.from..s.from + s.len].eq(src[at..at + s.len]) {
                 for j in s.first..s.first + s.count {
                     t.op.push(t.op[j])
                     t.val.push(t.val[j])
                 }
-                at += s.len
-                hit = true
-                break
+                break s.len
             }
-        }
-        if !hit { return at }
+        } else { 0 }
+        if len == 0 { return at }
+        at += len
     }
 }
 

@@ -3,6 +3,9 @@ namespace rast
 
 /// Exact area coverage inside `clip`; `out.box` is `e.box` meet `clip`. Overlapping subpaths follow `rule`
 /// exactly. Without `anti_alias` a pixel is all or nothing: painted when at least half of it is covered.
+///
+/// Bands of any height give the same pixels as long as their clips have the same columns. (With other columns
+/// they still do, except where some hundred edges cross every pixel and coverage is measured along lines.)
 pub fn fill(e: Edges, rule: Rule, clip: geo.IRect, anti_alias: bool, mut s: Scratch, mut out: Mask) {
     let box = usable(e, clip)
     out.box = box

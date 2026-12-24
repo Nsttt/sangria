@@ -117,7 +117,7 @@ pub fn Graph.boolean(mut g: Graph, v: bool) -> u32 {
 @inline pub fn Graph.is_const(g: Graph, i: u32) -> bool { g.nodes[i.to_u64()].op == G_K }
 
 /// A node with a known kind and bounds.
-pub fn Graph.make(mut g: Graph, op: u8, a: u32, b: u32, c: u32, kind: u8, lo: f64, hi: f64) -> u32 {
+pub fn Graph.derived(mut g: Graph, op: u8, a: u32, b: u32, c: u32, kind: u8, lo: f64, hi: f64) -> u32 {
     let l = lo
     let h = hi
     // An integer result past 32 bits becomes a real.
@@ -141,7 +141,7 @@ pub fn Graph.unary(mut g: Graph, op: u8, a: u32) -> u32 {
             if n.op == G_NEG { return n.a }
             // Zeros have no sign, so -(a - b) is b - a.
             if n.op == G_SUB { return g.binary(G_SUB, n.b, n.a) }
-            g.make(op, a, a, 0, k, -n.hi, -n.lo)
+            g.derived(op, a, a, 0, k, -n.hi, -n.lo)
         }
         G_ABS => {
             if n.lo >= 0.0 { return a }
@@ -151,26 +151,26 @@ pub fn Graph.unary(mut g: Graph, op: u8, a: u32) -> u32 {
                 let (x, y) = g.order(n.a, n.b)
                 if x != n.a {
                     let s = g.binary(G_SUB, x, y)
-                    return g.make(op, s, s, 0, k, 0.0, top)
+                    return g.derived(op, s, s, 0, k, 0.0, top)
                 }
             }
-            g.make(op, a, a, 0, k, 0.0, top)
+            g.derived(op, a, a, 0, k, 0.0, top)
         }
         G_FLOOR | G_CEIL | G_TRUNC | G_ROUND => {
             if k == INT { return a }
             let lo = fold1(op, n.lo)
             let hi = fold1(op, n.hi)
             // The result is whole; it only counts as an integer when it fits in one.
-            g.make(op, a, a, 0, INT, lo, hi)
+            g.derived(op, a, a, 0, INT, lo, hi)
         }
-        G_SIN => if n.bounded() { g.make(op, a, a, 0, REAL, -1.0000000000000002, 1.0000000000000002) } else { g.make(op, a, a, 0, REAL, -free, free) }
-        G_SQRT => g.make(op, a, a, 0, REAL, if n.lo >= 0.0 { n.lo.sqrt() } else { -free }, if n.lo >= 0.0 { n.hi.sqrt() } else { free })
+        G_SIN => if n.bounded() { g.derived(op, a, a, 0, REAL, -1.0000000000000002, 1.0000000000000002) } else { g.derived(op, a, a, 0, REAL, -free, free) }
+        G_SQRT => g.derived(op, a, a, 0, REAL, if n.lo >= 0.0 { n.lo.sqrt() } else { -free }, if n.lo >= 0.0 { n.hi.sqrt() } else { free })
         G_NOT => {
             if n.op == G_K { return g.boolean(n.k == 0.0) }
             if n.op == G_NOT { return n.a }
-            g.make(op, a, a, 0, BOOL, 0.0, 1.0)
+            g.derived(op, a, a, 0, BOOL, 0.0, 1.0)
         }
-        _ => g.make(op, a, a, 0, REAL, -free, free)
+        _ => g.derived(op, a, a, 0, REAL, -free, free)
     }
 }
 priv fn fold1(op: u8, a: f64) -> f64 {
@@ -234,7 +234,7 @@ pub fn Graph.binary(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
             if y.op == G_K && y.k == 0.0 { return a }
             let (p, q) = g.order(a, b)
             if a == b { return g.twice(a) }
-            g.make(op, p, q, 0, whole, x.lo + y.lo, x.hi + y.hi)
+            g.derived(op, p, q, 0, whole, x.lo + y.lo, x.hi + y.hi)
         }
         G_SUB => {
             if y.op == G_K {
@@ -242,7 +242,7 @@ pub fn Graph.binary(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
                 let m = g.number(-y.k)
                 return g.binary(G_ADD, a, m)
             }
-            g.make(op, a, b, 0, whole, x.lo - y.hi, x.hi - y.lo)
+            g.derived(op, a, b, 0, whole, x.lo - y.hi, x.hi - y.lo)
         }
         G_MUL => {
             if y.op == G_K { return g.scale(a, y.k) }
@@ -251,8 +251,8 @@ pub fn Graph.binary(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
             let r = [times(x.lo, y.lo), times(x.lo, y.hi), times(x.hi, y.lo), times(x.hi, y.hi)]
             let lo = min4(r[0], r[1], r[2], r[3])
             let hi = max4(r[0], r[1], r[2], r[3])
-            if !x.bounded() || !y.bounded() { return g.make(op, p, q, 0, REAL, if a == b { 0.0 } else { -free }, free) }
-            g.make(op, p, q, 0, whole, if a == b && lo < 0.0 { 0.0 } else { lo }, hi)
+            if !x.bounded() || !y.bounded() { return g.derived(op, p, q, 0, REAL, if a == b { 0.0 } else { -free }, free) }
+            g.derived(op, p, q, 0, whole, if a == b && lo < 0.0 { 0.0 } else { lo }, hi)
         }
         G_DIV => {
             if y.op == G_K {
@@ -260,18 +260,18 @@ pub fn Graph.binary(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
                 if y.k != 0.0 {
                     let u = x.lo / y.k
                     let v = x.hi / y.k
-                    return g.make(op, a, b, 0, REAL, std.f64.min(u, v), std.f64.max(u, v))
+                    return g.derived(op, a, b, 0, REAL, std.f64.min(u, v), std.f64.max(u, v))
                 }
             }
-            g.make(op, a, b, 0, REAL, -free, free)
+            g.derived(op, a, b, 0, REAL, -free, free)
         }
         G_IDIV => {
             let t = std.f64.max(std.f64.abs(x.lo), std.f64.abs(x.hi))
-            g.make(op, a, b, 0, INT, if x.lo >= 0.0 && y.lo >= 0.0 { 0.0 } else { -t }, t)
+            g.derived(op, a, b, 0, INT, if x.lo >= 0.0 && y.lo >= 0.0 { 0.0 } else { -t }, t)
         }
         G_MOD => {
             // Past 2^53 the quotient is rounded and the remainder can be anything.
-            if !(std.f64.abs(x.lo) <= 9007199254740992.0 && std.f64.abs(x.hi) <= 9007199254740992.0) { return g.make(op, a, b, 0, REAL, -free, free) }
+            if !(std.f64.abs(x.lo) <= 9007199254740992.0 && std.f64.abs(x.hi) <= 9007199254740992.0) { return g.derived(op, a, b, 0, REAL, -free, free) }
             if y.op == G_K && x.kind == INT && x.lo >= 0.0 {
                 let d = std.f64.abs(y.k)
                 if x.hi < d { return a }
@@ -282,14 +282,14 @@ pub fn Graph.binary(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
             }
             let t = std.f64.max(std.f64.abs(y.lo), std.f64.abs(y.hi)) - 1.0
             let most = std.f64.max(std.f64.min(t, std.f64.max(std.f64.abs(x.lo), std.f64.abs(x.hi))), 0.0)
-            g.make(op, a, b, 0, INT, if x.lo >= 0.0 { 0.0 } else { -most }, if x.hi <= 0.0 { 0.0 } else { most })
+            g.derived(op, a, b, 0, INT, if x.lo >= 0.0 { 0.0 } else { -most }, if x.hi <= 0.0 { 0.0 } else { most })
         }
         G_IAND => {
             let (p, q) = g.order(a, b)
             if y.op == G_K && is_mask(y.k) && x.kind == INT && x.lo >= 0.0 && x.hi <= y.k { return a }
             if x.op == G_K && is_mask(x.k) && y.kind == INT && y.lo >= 0.0 && y.hi <= x.k { return b }
             let hi = if x.lo >= 0.0 && y.lo >= 0.0 { std.f64.min(x.hi, y.hi) } else if x.lo >= 0.0 { x.hi } else if y.lo >= 0.0 { y.hi } else { I32_HI }
-            g.make(op, p, q, 0, INT, if x.lo >= 0.0 || y.lo >= 0.0 { 0.0 } else { I32_LO }, std.f64.min(hi, I32_HI))
+            g.derived(op, p, q, 0, INT, if x.lo >= 0.0 || y.lo >= 0.0 { 0.0 } else { I32_LO }, std.f64.min(hi, I32_HI))
         }
         G_IOR | G_IXOR => {
             let (p, q) = g.order(a, b)
@@ -297,17 +297,17 @@ pub fn Graph.binary(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
                 let m = std.f64.max(x.hi, y.hi).to_u64()
                 let top: u64 = 1
                 while top <= m { top *= 2 }
-                return g.make(op, p, q, 0, INT, 0.0, (top - 1).to_f64())
+                return g.derived(op, p, q, 0, INT, 0.0, (top - 1).to_f64())
             }
-            g.make(op, p, q, 0, INT, I32_LO, I32_HI)
+            g.derived(op, p, q, 0, INT, I32_LO, I32_HI)
         }
-        G_SHIFT => g.make(op, a, b, 0, INT, I32_LO, I32_HI)
-        G_LT => g.make(op, a, b, 0, BOOL, 0.0, 1.0)
+        G_SHIFT => g.derived(op, a, b, 0, INT, I32_LO, I32_HI)
+        G_LT => g.derived(op, a, b, 0, BOOL, 0.0, 1.0)
         G_EQ => {
             let (p, q) = g.order(a, b)
-            g.make(op, p, q, 0, BOOL, 0.0, 1.0)
+            g.derived(op, p, q, 0, BOOL, 0.0, 1.0)
         }
-        _ => g.make(op, a, b, 0, REAL, -free, free)
+        _ => g.derived(op, a, b, 0, REAL, -free, free)
     }
 }
 /// x + x and 2 x round the same way.
@@ -320,9 +320,9 @@ pub fn Graph.scale(mut g: Graph, a: u32, k: f64) -> u32 {
     let u = times(x.lo, k)
     let v = times(x.hi, k)
     let whole = if x.kind == INT && g.node(kn).kind == INT { INT } else { REAL }
-    if !x.bounded() { return g.make(G_MUL, a, kn, 0, REAL, if k > 0.0 && x.lo >= 0.0 { 0.0 } else { std.f64.NEG_INFINITY }, std.f64.INFINITY) }
+    if !x.bounded() { return g.derived(G_MUL, a, kn, 0, REAL, if k > 0.0 && x.lo >= 0.0 { 0.0 } else { std.f64.NEG_INFINITY }, std.f64.INFINITY) }
     // The constant always goes second.
-    g.make(G_MUL, a, kn, 0, whole, std.f64.min(u, v), std.f64.max(u, v))
+    g.derived(G_MUL, a, kn, 0, whole, std.f64.min(u, v), std.f64.max(u, v))
 }
 /// Boolean `and`, `or` and `xor`.
 pub fn Graph.logic(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
@@ -338,7 +338,7 @@ pub fn Graph.logic(mut g: Graph, op: u8, a: u32, b: u32) -> u32 {
         }
     }
     let (p, q) = g.order(a, b)
-    g.make(op, p, q, 0, BOOL, 0.0, 1.0)
+    g.derived(op, p, q, 0, BOOL, 0.0, 1.0)
 }
 /// `cond` ? `a` : `b`. The three are nodes and `a` and `b` are both booleans or both numbers.
 pub fn Graph.select(mut g: Graph, cond: u32, a: u32, b: u32) -> u32 {
@@ -350,8 +350,8 @@ pub fn Graph.select(mut g: Graph, cond: u32, a: u32, b: u32) -> u32 {
     let y = g.node(b)
     if x.op == G_SEL && x.a == cond { return g.select(cond, x.b, b) }
     if y.op == G_SEL && y.a == cond { return g.select(cond, a, y.c) }
-    if x.kind == BOOL { return g.make(G_SEL, cond, a, b, BOOL, 0.0, 1.0) }
-    g.make(G_SEL, cond, a, b, if x.kind == INT && y.kind == INT { INT } else { REAL }, std.f64.min(x.lo, y.lo), std.f64.max(x.hi, y.hi))
+    if x.kind == BOOL { return g.derived(G_SEL, cond, a, b, BOOL, 0.0, 1.0) }
+    g.derived(G_SEL, cond, a, b, if x.kind == INT && y.kind == INT { INT } else { REAL }, std.f64.min(x.lo, y.lo), std.f64.max(x.hi, y.hi))
 }
 
 /// A boolean used as a number is 1 or 0.

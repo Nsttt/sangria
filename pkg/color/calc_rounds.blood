@@ -33,6 +33,8 @@ pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, fast: boo
         for j in 0..l.roles.len() { for w in 0..2u64 { for i in n..m { mem[row(l, base, j, w) + i] = mem[row(l, base, j, w)] } } }
         mem[HEAD_STEPS] = std.f64.from_bits(k)
         mem[HEAD_CHUNKS] = std.f64.from_bits(chunks)
+        // In short stages many lanes stop, and going back costs more than it saves.
+        mem[HEAD_CAREFUL] = std.f64.from_bits(if chunks < 4 { 1 } else { 0 })
         p.enter(mut mem, l.chain, m)
         return
     }
@@ -42,7 +44,7 @@ pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, fast: boo
     for _ in 0..chunks {
         for i in 0..k {
             if i + 1 == k {
-                for j in 0..l.roles.len() { if l.roles[j].class == C_STATE { mem.copy_within(row(l, base, j, 2), row(l, base, j, 0), n) } }
+                for j in 0..l.roles.len() { if l.roles[j].class == C_STATE || l.roles[j].class == C_COUNTER { mem.copy_within(row(l, base, j, 2), row(l, base, j, 0), n) } }
             }
             l.kernel.interpret(mut mem, binds, p.temp, n)
         }
@@ -58,7 +60,13 @@ pub fn Program.chunk(p: Program, l: Loop, k: u64, chunks: u64, n: u64, fast: boo
                 if v != mem[row(l, base, j, 2) + i].to_bits() { same = false }
                 if v != mem[row(l, base, j, 1) + i].to_bits() { back = false }
             }
-            if same || back { mem[period + i] = std.f64.from_bits(if same { 1 } else { done }) } else { busy = true }
+            if same {
+                let found: u64 = 1
+                for j in 0..l.roles.len() {
+                    if l.roles[j].class == C_COUNTER && mem[row(l, base, j, 0) + i] != mem[row(l, base, j, 2) + i] { found |= 1u64 << (GAIN_BIT + j) }
+                }
+                mem[period + i] = std.f64.from_bits(found)
+            } else if back { mem[period + i] = std.f64.from_bits(done) } else { busy = true }
         }
         if !busy { break }
     }
@@ -102,28 +110,20 @@ pub fn Program.run_loop(p: Program, s: Step, n: u64, mut ws: Work) needs { Jit }
         let chunks = std.num.max(std.num.min(stage, left) / k, 1)
         for j in 0..vars { if l.roles[j].class == C_STATE { ws.mem.copy_within(row(l, base, j, 1), row(l, base, j, 0), live) } }
         p.chunk(l, k, chunks, live, ws.fast, mut ws.mem, base)
-        let keep: u64 = 0
+        // Lanes that go on, lanes that will never change again, and lanes in longer cycles, which wait apart.
+        ws.stay.clear()
+        ws.done.clear()
         for i in 0..live {
             let period = ws.mem[row_period(l, base) + i].to_bits()
-            let id = ws.ids[i]
-            if period == 0 {
-                if keep != i {
-                    for j in 0..vars { ws.mem[row(l, base, j, 0) + keep] = ws.mem[row(l, base, j, 0) + i] }
-                    ws.ids[keep] = id
-                }
-                keep += 1
-                continue
-            }
-            let rest = left - ws.mem[row_rounds(l, base) + i].to_bits()
-            if !l.counters && rest % period == 0 {
-                l.settle(binds, id.to_u64(), ws.fast, mut ws.mem, base, i)
-            } else {
+            if period == 0 { ws.stay.push(i.to_u32()) } else if period & PERIOD_MASK == 1 { ws.done.push(i.to_u32()) } else {
                 let q = ws.keys.len()
                 for j in 0..vars { ws.mem[row(l, side, j, 0) + q] = ws.mem[row(l, base, j, 0) + i] }
-                ws.keys.push((period, rest, id))
+                ws.keys.push((period, left - ws.mem[row_rounds(l, base) + i].to_bits(), ws.ids[i]))
             }
         }
-        live = keep
+        for j in 0..vars { l.retire(j, binds[j].to_u64(), left, base, mut ws) }
+        if ws.stay.len() < live { for q in 0..ws.stay.len() { ws.ids[q] = ws.ids[ws.stay[q].to_u64()] } }
+        live = ws.stay.len()
         left -= k * chunks
         stage *= 2
     }
@@ -135,6 +135,26 @@ pub fn Program.run_loop(p: Program, s: Step, n: u64, mut ws: Work) needs { Jit }
         let at = binds[j].to_u64()
         for i in 0..n { ws.mem[at + i] = ws.mem[at + i] + gain }
     }
+}
+/// Variable `j` of the lanes in `ws.done` goes back to the program, and that of the lanes in `ws.stay` moves together.
+pub fn Loop.retire(l: Loop, j: u64, to: u64, left: u64, base: u64, mut ws: Work) {
+    let from = row(l, base, j, 0)
+    let class = l.roles[j].class
+    if class == C_STATE {
+        for i in ws.done { ws.mem[to + ws.ids[i.to_u64()].to_u64()] = ws.mem[from + i.to_u64()] }
+    } else if class == C_COUNTER {
+        let gain = l.roles[j].gain
+        for i in ws.done {
+            let q = i.to_u64()
+            let more = if (ws.mem[row_period(l, base) + q].to_bits() >> (GAIN_BIT + j)) & 1 == 1 { (left - ws.mem[row_rounds(l, base) + q].to_bits()).to_f64() } else { 0.0 }
+            let at = to + ws.ids[q].to_u64()
+            ws.mem[at] = ws.mem[at] + counted(l, ws.fast, j, ws.mem[from + q]) + more * gain
+        }
+    }
+    if class == C_STEADY { return }
+    let first: u64 = 0
+    while first < ws.stay.len() && ws.stay[first].to_u64() == first { first += 1 }
+    for q in first..ws.stay.len() { ws.mem[from + q] = ws.mem[from + ws.stay[q].to_u64()] }
 }
 /// Writes working lane `i` back to lane `id` of the program.
 pub fn Loop.settle(l: Loop, binds: [u32], id: u64, fast: bool, mut mem: [f64], base: u64, i: u64) {

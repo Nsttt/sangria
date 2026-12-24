@@ -1,0 +1,9 @@
+/// The only package of Sangria with system calls of its own: it runs the ARM64 code that `color` writes for long calculator
+/// functions. Whoever wants it depends on it with `allow_ffi: true` and provides `jit.Native` and `jit.Arm` in its `main`.
+/// `jit.main` measures functions and meshes.
+Package {
+    name: "jit"
+    entry: "jit.main"
+    deps: [ Dep { name: "color" }, Dep { name: "geo" }, ]
+    ffi: Ffi { symbols: ["mmap", "pthread_jit_write_protect_np", "sys_icache_invalidate", "bsearch", "memcpy"] }
+}

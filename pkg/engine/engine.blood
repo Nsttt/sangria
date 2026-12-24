@@ -5,7 +5,7 @@ namespace engine
 pub struct Bitmap { pub w: u32, pub h: u32, pub rgb: Vec<u8>, pub wpt: f64, pub hpt: f64 }
 
 /// Draws page `page` (from 1) with its longest side `side` pixels long, on white.
-pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+pub fn render(mut d: cos.Doc, page: u32, side: u32) -> Bitmap needs { std.tasks.Tasks, std.sys.Fs, color.Jit } fails { Error } {
     let r = try d.page(page)
     let .Ok(p) = move r else { fail .NoPage }
     if side == 0 || side > 32768 { fail .TooBig }
@@ -34,7 +34,7 @@ const FINE: u32 = 8
 
 struct Drawn { rgb: Vec<u8>, faint: bool, items: u64 }
 
-fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn needs { std.tasks.Tasks, std.sys.Fs } {
+fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn needs { std.tasks.Tasks, std.sys.Fs, color.Jit } {
     let b = p.crop
     let w = b[2] - b[0]
     let h = b[3] - b[1]
@@ -61,7 +61,27 @@ fn draw(mut d: cos.Doc, p: cos.Page, wpx: u32, hpx: u32, fine: u32) -> Drawn nee
     let faint = c.faint.len() > 1
     // The first pass only has to find out; the second one draws.
     if faint && fine == 1 && std.num.max(wpx, hpx) <= 2048 { return Drawn { rgb: [], faint: true, items: c.book.scenes[sc.to_u64()].items.len() } }
+    ready_shadings(mut c.book)
     Drawn { rgb: rasterize(c.book, sc, wpx, hpx), faint: faint, items: 0 }
+}
+
+/// Compiles long functions and bins meshes once, before the bands share them.
+fn ready_shadings(mut b: Book) needs { std.tasks.Tasks, color.Jit } {
+    let boxes: Vec<geo.IRect> = Vec.filled(b.sources.len(), geo.IRect {})
+    for sc in b.scenes {
+        for it in sc.items {
+            if it.source == NONE || it.op is .Skip || it.box.is_empty() { continue }
+            let k = it.source.to_u64()
+            boxes[k] = if boxes[k].is_empty() { it.box } else { join_box(boxes[k], it.box) }
+        }
+    }
+    for k in 0..boxes.len() {
+        if boxes[k].is_empty() { continue }
+        if b.sources[k] is .Shade(_) {
+            let s = std.mem.replace(mut b.sources[k], Source.Tile(TileUse { texture: 0, inv: geo.Mat.identity(), taps: 1 }))
+            b.sources[k] = match move s { .Shade(u) => { u.shading.prepare(u.inv, u.fwd, boxes[k]); .Shade(move u) }, x => x }
+        }
+    }
 }
 
 /// Averages `s` x `s` blocks.

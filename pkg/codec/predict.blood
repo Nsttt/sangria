@@ -42,10 +42,8 @@ priv fn png_all(mut data: Vec<u8>, s: Shape) {
         // Nothing in a row depends on what is to its right, so the missing end can be anything. A
         // tiny file may claim a huge row: undo it as a row of its own length instead.
         if rows == 0 {
-            let _ = std.slice.is_empty(data.view_of())
             unfilter_rows(mut data.slice_mut(0, n), 0, 1, n - 1, s.bpp, false)
-            let _ = data.copy_within(0, 1, n - 1)
-            data.truncate(n - 1)
+            data.drop_front(1)
             return
         }
         data.resize_u8((rows + 1) * stride, 0)

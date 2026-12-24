@@ -1,0 +1,227 @@
+namespace codec
+
+/// The run code tables of the decoder, turned round.
+@overflow(wrap)
+priv fn put_run(mut s: BitSink, run: u64, black: bool) {
+    let left = run
+    while left >= 2560 {
+        put_code(mut s, LONG_CODES[12])
+        left -= 2560
+    }
+    if left >= 1792 {
+        put_code(mut s, LONG_CODES[(left - 1792) / 64])
+        left = left % 64
+    } else if left >= 64 {
+        put_code(mut s, if black { BLACK_CODES[63 + left / 64] } else { WHITE_CODES[63 + left / 64] })
+        left = left % 64
+    }
+    put_code(mut s, if black { BLACK_CODES[left] } else { WHITE_CODES[left] })
+}
+@overflow(wrap)
+priv fn put_code(mut s: BitSink, marked: u16) {
+    let len: u64 = 0
+    while (marked.to_u64() >> (len + 1)) != 0 { len += 1 }
+    put_bits(mut s, marked.to_u64() & ((1u64 << len) - 1), len)
+}
+
+/// Whether column `x` is black; columns past the end are not there.
+priv fn ink(row: [u8], x: u64) -> bool { (row[x >> 3] & (128u8 >> (x & 7).to_u8())) != 0 }
+priv fn next_change(row: [u8], from: u64, width: u64, black: bool) -> u64 {
+    let x = from
+    while x < width && ink(row, x) == black { x += 1 }
+    x
+}
+
+@overflow(wrap)
+priv fn encode_1d(mut s: BitSink, row: [u8], width: u64) {
+    let at: u64 = 0
+    let black = false
+    while at < width {
+        let to = next_change(row, at, width, black)
+        put_run(mut s, to - at, black)
+        at = to
+        black = !black
+    }
+}
+
+@overflow(wrap)
+priv fn encode_2d(mut s: BitSink, row: [u8], above: [u8], width: u64) {
+    let at: u64 = 0
+    let first = true
+    let black = false
+    while at < width {
+        let a1 = next_change(row, at, width, black)
+        // b1: first change above after `at` to the colour opposite to `black`.
+        let b1 = if first { 0u64 } else { at + 1 }
+        while b1 < width && !(ink(above, b1) != black && (b1 == 0 || ink(above, b1 - 1) == black) && (b1 > 0 || ink(above, 0))) { b1 += 1 }
+        let b2 = if b1 < width { next_change(above, b1, width, !black) } else { width }
+        if b2 < a1 {
+            put_bits(mut s, 1, 4)
+            at = b2
+            first = false
+            continue
+        }
+        let d = a1.to_i64() - b1.to_i64()
+        if d >= -3 && d <= 3 {
+            if d == 0 { put_bits(mut s, 1, 1) } else {
+                let n = (if d < 0 { 0 - d } else { d }).to_u64()
+                let right: u64 = if d > 0 { 1 } else { 0 }
+                put_bits(mut s, 2 | right, if n == 1 { 3 } else if n == 2 { 6 } else { 7 })
+            }
+            at = a1
+            black = !black
+        } else {
+            let a2 = next_change(row, a1, width, !black)
+            put_bits(mut s, 1, 3)
+            put_run(mut s, a1 - at, black)
+            put_run(mut s, a2 - a1, !black)
+            at = a2
+        }
+        first = false
+    }
+}
+
+@derive(Copy)
+priv struct FaxHow { k: i64, eol: bool, align: bool, block: bool }
+
+/// Encodes 1-is-black rows.
+@overflow(wrap)
+priv fn fax_encode(d: [u8], width: u64, how: FaxHow) -> Vec<u8> {
+    let s = BitSink { out: [] }
+    let row = (width + 7) / 8
+    let above: Vec<u8> = Vec.zeroed_u8(row)
+    let y: u64 = 0
+    while (y + 1) * row <= d.len() {
+        let r: [u8] = d[y * row..(y + 1) * row]
+        let one = how.k == 0 || (how.k > 0 && y % how.k.to_u64() == 0)
+        if how.eol {
+            // Fill so that the code ends on a byte boundary.
+            if how.align { while (s.at + 12) % 8 != 0 { put_bits(mut s, 0, 1) } }
+            put_bits(mut s, 1, 12)
+        } else if how.align {
+            while s.at % 8 != 0 { put_bits(mut s, 0, 1) }
+        }
+        if how.k > 0 { put_bits(mut s, if one { 1 } else { 0 }, 1) }
+        if one { encode_1d(mut s, r, width) } else { encode_2d(mut s, r, above, width) }
+        above.clear()
+        above.push_bytes(r)
+        y += 1
+    }
+    if how.block {
+        if how.align && how.k < 0 { while s.at % 8 != 0 { put_bits(mut s, 0, 1) } }
+        for _ in 0..(if how.k < 0 { 2u64 } else { 6 }) {
+            put_bits(mut s, 1, 12)
+            if how.k > 0 { put_bits(mut s, 1, 1) }
+        }
+    }
+    s.out
+}
+
+/// Rows with long and short runs that often resemble the row above; bits past the width are 0.
+@overflow(wrap)
+priv fn fax_picture(seed: u64, width: u64, rows: u64) -> Vec<u8> {
+    let r = Lcg { s: seed }
+    let row = (width + 7) / 8
+    let d: Vec<u8> = []
+    for y in 0..rows {
+        let kind = roll(mut r) % 5
+        let line: Vec<u8> = Vec.zeroed_u8(row)
+        if kind < 2 && y > 0 {
+            line.clear()
+            line.push_bytes(d.view_of()[(y - 1) * row..y * row])
+            let x = roll(mut r) % width
+            line[x >> 3] = line[x >> 3] ^ (128u8 >> (x & 7).to_u8())
+        } else if kind < 4 {
+            let x: u64 = 0
+            let black = roll(mut r) % 2 == 0
+            while x < width {
+                let run = if roll(mut r) % 4 == 0 { roll(mut r) % 3000 } else { roll(mut r) % 40 }
+                for k in x..(if run < width - x { x + run } else { width }) { if black { line[k >> 3] = line[k >> 3] | (128u8 >> (k & 7).to_u8()) } }
+                x += run
+                black = !black
+            }
+        }
+        d.push_bytes(line)
+    }
+    d
+}
+
+test "fax rows of every group and option" {
+    for width in [1u64, 7, 8, 31, 200, 1728, 6000] {
+        let rows: u64 = if width > 1000 { 24 } else { 60 }
+        let d = fax_picture(width, width, rows)
+        for k in [-1i64, 0, 1, 4] {
+            for eol in [false, true] {
+                for align in [false, true] {
+                    for block in [false, true] {
+                        if k < 0 && eol { continue }
+                        let z = fax_encode(d, width, FaxHow { k, eol, align, block })
+                        let p = Fax { k, columns: width.to_i64(), rows: rows.to_i64(), end_of_line: eol, byte_align: align, end_of_block: block, black_is_1: true }
+                        let out: Vec<u8> = []
+                        assert ccitt(z, p, 1u64 << 40, mut out) && out == d
+                        // Without /Rows the end comes from the data, and the usual polarity is the inverse.
+                        let q = Fax { rows: 0, ..p }
+                        out.clear()
+                        assert ccitt(z, q, 1u64 << 40, mut out) && out == d
+                        let flip = Fax { black_is_1: false, ..p }
+                        out.clear()
+                        let _ = ccitt(z, flip, 1u64 << 40, mut out)
+                        for i in 0..out.len() { out[i] = ~out[i] }
+                        assert out == d
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a damaged Group 3 page goes on at the next line" {
+    let width: u64 = 300
+    let d = fax_picture(77, width, 40)
+    let row = (width + 7) / 8
+    for k in [0i64, 3] {
+        let z = fax_encode(d, width, FaxHow { k, eol: true, align: false, block: true })
+        let bad = z.clone()
+        let at = bad.len() / 3
+        bad[at] = 0
+        bad[at + 1] = 0xf0
+        let out: Vec<u8> = []
+        assert !ccitt(bad, Fax { k, columns: width.to_i64(), rows: 0, end_of_line: true, black_is_1: true }, 1u64 << 40, mut out)
+        // The rows before the damage and the last ones are there.
+        assert out.view_of()[..row * 8] == d.view_of()[..row * 8]
+        assert out.view_of()[out.len() - row * 5..] == d.view_of()[d.len() - row * 5..]
+    }
+}
+
+test "fax never runs away on junk" {
+    let r = Lcg { s: 8 }
+    for i in 0..400u64 {
+        let z: Vec<u8> = []
+        for _ in 0..i { z.push(if i % 3 == 0 { 0u8 } else { roll(mut r).to_u8() }) }
+        for k in [-1i64, 0, 2] {
+            for w in [0i64, 1, 1728, 1_000_000, std.i64.MAX] {
+                let out: Vec<u8> = []
+                let _ = ccitt(z, Fax { k, columns: w, rows: 0, end_of_line: i % 2 == 0, byte_align: i % 5 == 0 }, 50_000, mut out)
+                assert out.len() <= 50_000
+            }
+        }
+    }
+}
+
+/// A 61 x 13 picture and what libtiff's `tiffcp` makes of it, so that the decoder also answers to an
+/// encoder that is not ours.
+priv const PICTURE: str = "00000000000000000820846fb208210010820fbefb20821041083f7bef8208200410bdf7bee42080104177df7be0420821046f7df7b1042082103ef7df74104008213bef7de8410020820fbef7e08410420826fbef8208400420826fb1082080fffffffffffffff8"
+priv const TIFF_G4: str = "9b4711c46d18c8e647cba388e236a904108410a06108410bb082108214825082148208424820842085884108410a5108214822870821482084223c904108410c20842085241042104290410c52082154820842086904108410a4111f0821482098410a41042c52082108214a104210429442085204538410a410421042920821082184108410a4188410a410431482084254820842084229c208420852082085208218a410421042ec208420998410421042949a82d0008008"
+priv const TIFF_G3: str = "00132001b58b15a8c731f758b15ac001856b1618e6398fbac58ad0e0023ac56b0876398e78b1627001c58ad0ec731d8e63cead62b001858b10f0e6398ec73e56b1000bab58a31d8e6398ec7e162b4e0026ab15ae31d8e6398f0eb1628001b58ad3c398ec731d8ead62c001758b1618e63b1cb15ac438008ead62c4f8e6398e78b15a8001c56b1627c731f856b162b0013505a0"
+priv const TIFF_G3_2D: str = "001990008da388e2368c647323e5d1c4711b5001c2b58b0c731cc7dd62c56870010410a4104212410421042c4208420852800f162b43b1cc76398f3ab58ac004104210429208210821482086290410a800dd5ac518ec731cc763f0b15a70010410a41042c52082108214a10421042940076b15a78731d8e63b1d5ac58002082108214831082148208629041084a0031d5ac589f1cc731cf162b5000214820842085d84108413308208420852800cd41680"
+priv const TIFF_LZW: str = "80002050381020408437ac8102100041040f5f3ec408208104103f3dbbd0506020417af75f39040808a9ddbe7b7010a1604379f5eeb10244c203e7bb7ce8102042c76ef3eba0820089c41eee04204254267dc68104098a08deb183201ff53aa3fdf101"
+
+test "pictures encoded by libtiff" {
+    let want = hex(PICTURE)
+    for (k, z) in [(-1i64, TIFF_G4), (0, TIFF_G3), (4, TIFF_G3_2D)] {
+        let out: Vec<u8> = []
+        assert ccitt(hex(z), Fax { k, columns: 61, rows: 13, black_is_1: true }, 1000, mut out) && out == want
+    }
+    let out: Vec<u8> = []
+    assert lzw(hex(TIFF_LZW), true, 1000, mut out) && out == want
+}

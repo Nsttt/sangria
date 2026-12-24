@@ -24,6 +24,7 @@ pub struct Shading { pub geometry: Geometry, pub space: Space, pub func: Func, p
 /// the pixels that will be painted in `box`. Bigger meshes and longer functions gain the most; without it the pixels are the
 /// same, only later. A shading used with several matrices can be prepared again for each.
 pub fn Shading.prepare(mut s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRect) needs { std.tasks.Tasks, Jit } {
+    if s.is_ready(fwd, box) { return }
     let r = Ready { fwd: fwd, ramp: s.make_ramp(), bins: .None, box: geo.IRect {}, image: [] }
     match s.geometry {
         .Mesh(m) => { r.bins = .Some(Binned.new_par(m, s.space, s.func, fwd)) }
@@ -35,6 +36,10 @@ pub fn Shading.prepare(mut s: Shading, inv: geo.Mat, fwd: geo.Mat, box: geo.IRec
         r.image = s.plane_image(inv, box)
     }
     s.ready = .Some(r)
+}
+/// Is there nothing left for [[Shading.prepare]] to do with this matrix and these pixels?
+pub fn Shading.is_ready(s: Shading, fwd: geo.Mat, box: geo.IRect) -> bool {
+    if s.ready is .Some(r) { r.fwd == fwd && (!(s.geometry is .Plane { .. }) || !s.func.is_long() || r.box.meet(box) == box) } else { false }
 }
 /// Pixels that `prepare` computes ahead at most.
 const MAX_IMAGE: u64 = 1u64 << 25

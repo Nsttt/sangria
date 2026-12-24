@@ -33,10 +33,10 @@ pub fn stroke_ink(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64, vie
     let k = Ink { edges: Edges.new() }
     let .Some(pen) = Pen.new(s, m, sane_tol(tol), min_px) else { return k }
     if view.is_empty() { return k }
-    let t = Stroker { sink: Sink.new(view), pen }
     let dash = Dash.new(s, pen, m)
+    let t = Stroker { sink: Sink.new(view), pen }
     if dash.on {
-        let (alpha, error) = dash.blur(p, m, pen, s, t.sink)
+        let (alpha, error) = dash.blur(p, m, t.pen, s, t.sink)
         if error > 0.0 {
             k.alpha = alpha
             k.error = error
@@ -50,7 +50,6 @@ pub fn stroke_ink(p: geo.Path, s: Stroke, m: geo.Mat, tol: f64, min_px: f64, vie
 }
 
 /// The pen: maps the unit circle of pen space to the page.
-@derive(Copy)
 struct Pen {
     // Page = a, b, c, d (as in a PDF matrix) times pen space, without the translation; and its inverse.
     a: f64, b: f64, c: f64, d: f64
@@ -118,7 +117,7 @@ fn Pen.new(s: Stroke, m: geo.Mat, tol: f64, min_px: f64) -> Option<Pen> {
         p.ud = v
         p.exact = finite4(x, y, u, v)
     }
-    .Some(p)
+    .Some(move p)
 }
 
 @inline fn Pen.page(p: Pen, x: f64, y: f64) -> (f64, f64) { (p.a * x + p.c * y, p.b * x + p.d * y) }

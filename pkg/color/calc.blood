@@ -362,8 +362,8 @@ pub fn Program.follow(p: Program, from: u64, n: u64, mut ws: Work) {
 }
 
 /// Reusable memory for running programs; one per thread.
-pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv keys: Vec<(u64, u64, u32)>, priv point: Vec<f64> }
-pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], keys: [], point: [] } }
+pub struct Work { priv fast: bool, priv mem: Vec<f64>, priv lanes: Vec<i16>, priv ids: Vec<u32>, priv stay: Vec<u32>, priv done: Vec<u32>, priv keys: Vec<(u64, u64, u32)>, priv point: Vec<f64> }
+pub fn Work.new() -> Work { Work { fast: false, mem: [], lanes: [], ids: [], stay: [], done: [], keys: [], point: [] } }
 
 /// Is this program run by native code, at least in part?
 pub fn Program.is_native(p: Program) -> bool { p.native != 0 }
@@ -454,7 +454,7 @@ pub fn run_as_written(src: [u8], xs: [f64], n: u64, outputs: u32, mut out: Vec<f
 /// Runs the native chain at word `at` of the stream over `n` lanes.
 pub fn Program.enter(p: Program, mut mem: [f64], at: u64, n: u64) needs { Jit } {
     mem[HEAD_BYTES] = std.f64.from_bits((n + 1) / 2 * 16)
-    mem[HEAD_NARROW_BYTES] = std.f64.from_bits((n + 7) / 8 * 16)
+    mem[HEAD_NARROW_BYTES] = std.f64.from_bits((n + NARROW_GROUP - 1) / NARROW_GROUP * NARROW_GROUP * 2)
     Jit.enter(p.native, mut mem, p.stream[at..])
 }
 @overflow(wrap) pub fn Program.widen_lanes(p: Program, s: Step, n: u64, mut ws: Work) {
@@ -465,9 +465,9 @@ pub fn Program.enter(p: Program, mut mem: [f64], at: u64, n: u64) needs { Jit } 
         i -= 1
         let v: i32 = if ws.fast { (ws.mem[at + i / 4].to_bits() >> (16 * (i % 4))).to_u16().to_i16().to_i32() } else { ws.lanes[at + i].to_i32() }
         let x = match s.rep.form {
-            LOW => v & ((1i32 << s.rep.bits.to_i32()) - 1)
+            LOW => (v + s.rep.off) & ((1i32 << s.rep.bits.to_i32()) - 1)
             RESIDUE => {
-                let r = v % s.rep.p
+                let r = (v + s.rep.off) % s.rep.p
                 if r < 0 { r + s.rep.p } else { r }
             }
             _ => v
@@ -491,6 +491,15 @@ pub fn Program.narrow_lanes(p: Program, s: Step, n: u64, mut ws: Work) {
 }
 /// The machine code not yet installed, for tools.
 pub fn Program.machine_code(p: Program) -> [u32] { p.machine }
+/// How many times each point runs each 16-bit lane instruction that is not in a loop, for tools. Only before `install`.
+pub fn Program.narrow_operations(p: Program) -> Vec<u64> {
+    let n: Vec<u64> = Vec.filled(18, 0)
+    for x in p.links {
+        let what = p.stream[x.to_u64() + 1]
+        if what & 3 == L_SHAPE { for w in p.shapes[(what >> 2).to_u64()].code { n[w & 255] += 1 } }
+    }
+    n
+}
 /// The steps of a program in words, for tools.
 pub fn Program.outline(p: Program) -> str {
     let s: str = ""

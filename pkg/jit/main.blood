@@ -1,0 +1,111 @@
+/// `jit plane FILE X0 X1 Y0 Y1 A B C D E F SIDE [OUT.ppm]` draws a type 1 shading of a calculator function on a page of
+/// 1000 x 1000; `jit lattice FILE COLS PAGE SIDE [OUT.ppm]` draws a raw 16-bit RGB lattice. Both print times.
+/// `jit compile FILE X0 X1 Y0 Y1 TIMES` times the compiler and `jit check FILE` compares the engines on one function.
+namespace jit
+
+priv fn number(a: Vec<str>, i: u64) -> f64 { if i < a.len() { std.num.parse_f64(a[i]) ?? 0.0 } else { 0.0 } }
+priv fn ms(from: u64) -> f64 { ((std.perf.now_ns() - from) / 1000).to_f64() / 1000.0 }
+
+priv fn save(path: str, b: Vec<u8>) needs { std.sys.Stdio, std.sys.Fs } {
+    if (try std.sys.Fs.write(path, b)) is .Err(_) { std.sys.Stdio.eprintln("cannot write $path") }
+}
+priv fn counts(v: Vec<u64>) -> str {
+    let s: str = ""
+    for x in v { s.push("$x ") }
+    s
+}
+/// Bands of `BAND` rows, painted by every worker, as the engine does.
+const BAND: i32 = 32
+priv fn band(s: color.Shading, inv: geo.Mat, fwd: geo.Mat, side: i32, y: i32) -> Vec<u8> {
+    let px: Vec<f32> = []
+    let box = geo.IRect { x0: 0, y0: y, x1: side, y1: std.num.min(y + BAND, side) }
+    s.paint(inv, fwd, box, mut px)
+    let out: Vec<u8> = []
+    for i in 0..px.len() / 4 { for k in 0..3u64 { out.push(((px[4 * i + k] + 1.0 - px[4 * i + 3]) * 255.0 + 0.5).to_u8()) } }
+    out
+}
+priv fn draw(mut s: color.Shading, fwd: geo.Mat, side: i32, out: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, color.Jit } {
+    let inv = fwd.invert() ?? geo.Mat.identity()
+    for _ in 0..3 {
+        let t0 = std.perf.now_ns()
+        s.ready = .None
+        s.prepare(inv, fwd, geo.IRect { x0: 0, y0: 0, x1: side, y1: side })
+        let t1 = ms(t0)
+        let bands: Vec<i32> = []
+        let y: i32 = 0
+        while y < side { bands.push(y); y += BAND }
+        let parts = std.tasks.par_map_dynamic(bands, 1, { y => band(s, inv, fwd, side, y) })
+        std.sys.Stdio.eprintln("prepare $t1 ms, with bands ${ms(t0)} ms")
+        if out != "" {
+            let b: Vec<u8> = []
+            b.push_str("P6\n$side $side\n255\n")
+            for p in parts { b.push_bytes(p) }
+            save(out, b)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let a = std.os.args()
+    if a.len() == 7 && a[0] == "compile" {
+        let src = try std.sys.Fs.read(a[1])
+        let .Ok(src) = src else { return 1 }
+        let t0 = std.perf.now_ns()
+        let n = number(a, 6).to_u64()
+        let good: u64 = 0
+        for _ in 0..n { if (try color.Program.compile_in(src, [number(a, 2), number(a, 3), number(a, 4), number(a, 5)], 3)) is .Ok(_) { good += 1 } }
+        std.sys.Stdio.eprintln("${ms(t0) / n.to_f64()} ms each, $good good")
+        return 0
+    }
+    if a.len() == 2 && a[0] == "check" {
+        let src: Option<str> = try std.sys.Fs.read_text(a[1])
+        let .Some(src) = src else { return 1 }
+        provide { Native, Arm } {
+            let e = differ(src, [-3.0, 200.0, 0.0, 100.0], 3, 260, 1)
+            std.sys.Stdio.eprintln(e)
+            let p = try color.Program.compile_with(src, [-3.0, 200.0, 0.0, 100.0], 3, .Interpret)
+            if p is .Ok(q) { std.sys.Stdio.eprintln(q.outline()) }
+            return if e == "" { 0 } else { 3 }
+        }
+    }
+    if a.len() < 5 {
+        std.sys.Stdio.eprintln("jit plane FILE X0 X1 Y0 Y1 A B C D E F SIDE [OUT.ppm]\njit lattice FILE COLS PAGE SIDE [OUT.ppm]")
+        return 2
+    }
+    let src = try std.sys.Fs.read(a[1])
+    let .Ok(src) = src else { return 1 }
+    let interpret = a[a.len() - 1] == "interpret"
+    provide { Native, Arm, std.tasks.PoolTasks } {
+        if a[0] == "plane" {
+            let side = number(a, 12)
+            let domain = [number(a, 2), number(a, 3), number(a, 4), number(a, 5)]
+            let t0 = std.perf.now_ns()
+            let p = try color.Program.compile_with(src, domain, 3, if interpret { .Interpret } else { .Auto })
+            let .Ok(p) = p else { std.sys.Stdio.eprintln("refused"); return 1 }
+            std.sys.Stdio.eprintln("compile ${ms(t0)} ms, loop ${p.longest_loop()}, narrow operations ${counts(p.narrow_operations())}, code ${p.machine_code().len()} words")
+            if a.len() > 13 && a[13].ends_with(".bin") {
+                let b: Vec<u8> = []
+                for w in p.machine_code() { b.push_u32_le(w) }
+                save(a[13], b)
+                return 0
+            }
+            let m = geo.Mat { a: number(a, 6), b: number(a, 7), c: number(a, 8), d: number(a, 9), e: number(a, 10), f: number(a, 11) }
+            let s = color.Shading {
+                geometry: .Plane { domain: domain, m: m }, space: .Rgb, func: .Calc { domain: domain.to_vec(), range: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], prog: p }
+                background: .None, bbox: .None,
+            }
+            let k = side / 1000.0
+            draw(mut s, geo.Mat { a: k, d: -k, f: side }, side.to_i32(), if a.len() > 13 && !interpret { a[13] } else { "" })
+        } else {
+            let side = number(a, 4)
+            let i = color.MeshInfo { kind: 5, bits_coord: 16, bits_comp: 8, bits_flag: 0, cols: number(a, 2).to_u32(), comps: 3 }
+            let t0 = std.perf.now_ns()
+            let m = color.Mesh.parse_owned(move src, i, [-200.0, 1200.0, -200.0, 1200.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], 0.1)
+            std.sys.Stdio.eprintln("parse ${ms(t0)} ms, ${m.triangles()} triangles")
+            let s = color.Shading { geometry: .Mesh(m), space: .Rgb, func: .Identity, background: .None, bbox: .None }
+            let k = side / number(a, 3)
+            draw(mut s, geo.Mat { a: k, d: -k, f: side }, side.to_i32(), if a.len() > 5 { a[5] } else { "" })
+        }
+    }
+    0
+}

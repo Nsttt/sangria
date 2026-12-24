@@ -45,12 +45,18 @@ priv fn knots(f: Func, lo: f64, hi: f64, mut out: Vec<f64>, depth: u32) {
     }
 }
 
+/// Components a damaged function does not give are 0.
+priv fn pad_zeros(mut v: Vec<f32>, want: u64) {
+    if v.len() >= want { return }
+    v.reserve(want - v.len())
+    while v.len() < want { v.push(0.0) }
+}
 /// Colors for `n` values of the parameter: every red, every green, every blue.
 priv fn shade_many(func: Func, space: Space, ts: [f64], n: u64, mut ws: Work, mut out: Vec<f32>) needs { Jit } {
     let mid: Vec<f32> = []
     func.eval_points(ts, n, mut ws, mut mid)
     let want = space.comps().to_u64() * n
-    while mid.len() < want { mid.push(0.0) }
+    pad_zeros(mut mid, want)
     space.rgb_many(mid, n, mut out)
 }
 

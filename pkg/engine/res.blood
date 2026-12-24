@@ -66,7 +66,7 @@ pub fn load_func(mut d: cos.Doc, o: cos.Obj, inputs: u32, depth: u32) -> Option<
     }
     if kind == 4 {
         let s = read(mut d, f, MAX_STREAM)
-        let r = try color.Program.compile(s.data, (domain.len() / 2).to_u32(), (range.len() / 2).to_u32())
+        let r = try color.Program.compile_in(s.data, domain, (range.len() / 2).to_u32())
         if move r is .Ok(p) { return .Some(.Calc { domain: move domain, range: move range, prog: move p }) }
     }
     .None

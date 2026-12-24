@@ -31,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
     }
     defer { let _ = try std.ReadMap.close(move map) }
     let bad: u8 = 0
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, jit.Native, jit.Arm } {
         let doc = try cos.Doc.open(std.ReadMap.view_of(map))
         match move doc {
             .Err(e) => {

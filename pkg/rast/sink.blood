@@ -209,6 +209,10 @@ fn Sink.store(mut s: Sink) {
             s.e.keys.push(s.key)
         }
         s.key += 1
+        if s.key - from <= 16 && is_simple(s.e.lines.view_of()[first..first + edges * 4], s.e.keys.view_of()[first / 4..first / 4 + edges], [0]) {
+            for k in first / 4..first / 4 + edges { s.e.keys[k] = from }
+            s.key = from + 1
+        }
     }
     if lx < s.bx0 { s.bx0 = lx }
     if ly < s.by0 { s.by0 = ly }

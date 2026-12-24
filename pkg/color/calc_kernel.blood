@@ -224,100 +224,100 @@ pub fn Kernel.live(mut k: Kernel) {
 const STRIP: u64 = 256
 
 /// Runs a kernel on lanes 0..n. `binds` has the offset in `mem` of each input and then of each result; `temp` is where the
-/// temporaries begin. Reads and writes whole strips.
+/// temporaries begin. Reads and writes lanes in fours.
 pub fn Kernel.interpret(k: Kernel, mut mem: [f64], binds: [u32], temp: u64, n: u64) {
     let from: u64 = 0
     while from < n {
+        let len = std.num.min(STRIP, (n - from + 3) / 4 * 4)
         for i in 0..k.code.len() {
             let c = k.code[i]
             if c.op <= M_K { continue }
             let u = uses(c.op)
             let d = temp + k.slots[i].to_u64() * STRIP
-            let a = k.place(c.a, mut mem, binds, temp, 0, from)
-            let b = if u >= 2 { k.place(c.b, mut mem, binds, temp, 1, from) } else { a }
-            let e = if u >= 3 { k.place(c.c, mut mem, binds, temp, 2, from) } else { a }
-            strip(c.op, mut mem, d, a, b, e)
+            let a = k.place(c.a, mut mem, binds, temp, 0, from, len)
+            let b = if u >= 2 { k.place(c.b, mut mem, binds, temp, 1, from, len) } else { a }
+            let e = if u >= 3 { k.place(c.c, mut mem, binds, temp, 2, from, len) } else { a }
+            strip(c.op, mut mem, d, a, b, e, len)
         }
         // Inputs that go straight to another variable are set aside first, in case that variable is an input too.
         let keep = temp + (k.regs.to_u64() + 3) * STRIP
         for j in 0..k.outs.len() {
-            if k.code[k.outs[j].to_u64()].op == M_IN { mem.copy_within(keep + j * STRIP, k.place(k.outs[j], mut mem, binds, temp, 0, from), STRIP) }
+            if k.code[k.outs[j].to_u64()].op == M_IN { mem.copy_within(keep + j * STRIP, k.place(k.outs[j], mut mem, binds, temp, 0, from, len), len) }
         }
         for j in 0..k.outs.len() {
             let to = binds[k.ins.to_u64() + j].to_u64() + from
-            if k.code[k.outs[j].to_u64()].op == M_IN { mem.copy_within(to, keep + j * STRIP, STRIP) } else { mem.copy_within(to, k.place(k.outs[j], mut mem, binds, temp, 0, from), STRIP) }
+            if k.code[k.outs[j].to_u64()].op == M_IN { mem.copy_within(to, keep + j * STRIP, len) } else { mem.copy_within(to, k.place(k.outs[j], mut mem, binds, temp, 0, from, len), len) }
         }
         from += STRIP
     }
 }
 /// Temporaries `interpret` needs, in lanes.
 @inline pub fn Kernel.room(k: Kernel) -> u64 { (k.regs.to_u64() + 3 + k.outs.len()) * STRIP }
-pub fn Kernel.place(k: Kernel, x: u32, mut mem: [f64], binds: [u32], temp: u64, which: u64, from: u64) -> u64 {
+pub fn Kernel.place(k: Kernel, x: u32, mut mem: [f64], binds: [u32], temp: u64, which: u64, from: u64, len: u64) -> u64 {
     let c = k.code[x.to_u64()]
     if c.op == M_IN { return binds[c.a.to_u64()].to_u64() + from }
     if c.op == M_K {
         let at = temp + (k.regs.to_u64() + which) * STRIP
-        for i in at..at + STRIP { mem[i] = c.k }
+        for i in at..at + len { mem[i] = c.k }
         return at
     }
     temp + k.slots[x.to_u64()].to_u64() * STRIP
 }
 
 @inline(always) priv fn load(mem: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(mem, at) }
-@inline(always) priv fn map2(mut mem: [f64], d: u64, a: u64, b: u64, f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4>) {
+@inline(always) priv fn map2(mut mem: [f64], d: u64, a: u64, b: u64, len: u64, f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4>) {
     let i: u64 = 0
-    while i < STRIP {
+    while i < len {
         f(load(mem, a + i), load(mem, b + i)).store_slice(mut mem, d + i)
         i += 4
     }
 }
-@inline(always) priv fn map_each(mut mem: [f64], d: u64, a: u64, b: u64, f: (f64, f64) -> f64) {
-    for i in 0..STRIP { mem[d + i] = f(mem[a + i], mem[b + i]) }
+@inline(always) @overflow(wrap) priv fn map_each(mut mem: [f64], d: u64, a: u64, b: u64, len: u64, f: (f64, f64) -> f64) {
+    for i in 0..len { mem[d + i] = f(mem[a + i], mem[b + i]) }
 }
-@inline priv fn bits2(a: f64, b: f64, f: (u64, u64) -> u64) -> f64 { std.f64.from_bits(f(a.to_bits(), b.to_bits())) }
-/// One step over a strip. Every place is a whole strip inside `mem`.
-@overflow(wrap) priv fn strip(op: u8, mut mem: [f64], d: u64, a: u64, b: u64, e: u64) {
+/// One step over `len` lanes, a multiple of 4.
+@overflow(wrap) priv fn strip(op: u8, mut mem: [f64], d: u64, a: u64, b: u64, e: u64, len: u64) {
     let one = std.simd.f64x4.splat(1.0)
     let zero = std.simd.f64x4.splat(0.0)
     match op {
-        M_ADD => map2(mut mem, d, a, b, { x, y => x + y })
-        M_SUB => map2(mut mem, d, a, b, { x, y => x - y })
-        M_MUL => map2(mut mem, d, a, b, { x, y => x * y })
-        M_DIV => map2(mut mem, d, a, b, { x, y => x / y })
+        M_ADD => map2(mut mem, d, a, b, len, { x, y => x + y })
+        M_SUB => map2(mut mem, d, a, b, len, { x, y => x - y })
+        M_MUL => map2(mut mem, d, a, b, len, { x, y => x * y })
+        M_DIV => map2(mut mem, d, a, b, len, { x, y => x / y })
         M_FMA => {
             let i: u64 = 0
-            while i < STRIP {
+            while i < len {
                 std.simd.f64x4.fma(load(mem, a + i), load(mem, b + i), load(mem, e + i)).store_slice(mut mem, d + i)
                 i += 4
             }
         }
         M_SEL => {
             let i: u64 = 0
-            while i < STRIP {
+            while i < len {
                 std.simd.f64x4.select(load(mem, a + i) == zero, load(mem, e + i), load(mem, b + i)).store_slice(mut mem, d + i)
                 i += 4
             }
         }
-        M_NEG => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.neg(x) })
-        M_ABS => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.abs(x) })
-        M_SQRT => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.sqrt(x) })
-        M_LT => map2(mut mem, d, a, b, { x, y => std.simd.f64x4.select(x < y, one, zero) })
-        M_EQ => map2(mut mem, d, a, b, { x, y => std.simd.f64x4.select(x == y, one, zero) })
-        M_NOT => map2(mut mem, d, a, b, { x, _ => std.simd.f64x4.select(x == zero, one, zero) })
-        M_FLOOR => map_each(mut mem, d, a, b, { x, _ => std.f64.floor(x) })
-        M_CEIL => map_each(mut mem, d, a, b, { x, _ => std.f64.ceil(x) })
-        M_TRUNC => map_each(mut mem, d, a, b, { x, _ => std.f64.trunc(x) })
-        M_FLIP => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() ^ (y.to_i64().to_u64() << 63)) })
-        M_AND => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() & y.to_bits()) })
-        M_OR => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() | y.to_bits()) })
-        M_XOR => map_each(mut mem, d, a, b, { x, y => std.f64.from_bits(x.to_bits() ^ y.to_bits()) })
-        M_BITS => map_each(mut mem, d, a, b, { x, _ => std.f64.from_bits(x.to_i32().to_i64().to_u64()) })
-        M_WHOLE => map_each(mut mem, d, a, b, { x, _ => x.to_bits().to_i64().to_f64() })
-        M_SHIFT => map_each(mut mem, d, a, b, { x, y => bitshift(x, y) })
-        M_ATAN => map_each(mut mem, d, a, b, { x, y => atan_deg(x, y) })
-        M_POW => map_each(mut mem, d, a, b, { x, y => std.f64.pow(x, y) })
-        M_LN => map_each(mut mem, d, a, b, { x, _ => std.f64.ln(x) })
-        _ => map_each(mut mem, d, a, b, { x, _ => std.f64.log10(x) })
+        M_NEG => map2(mut mem, d, a, b, len, { x, _ => std.simd.f64x4.neg(x) })
+        M_ABS => map2(mut mem, d, a, b, len, { x, _ => std.simd.f64x4.abs(x) })
+        M_SQRT => map2(mut mem, d, a, b, len, { x, _ => std.simd.f64x4.sqrt(x) })
+        M_LT => map2(mut mem, d, a, b, len, { x, y => std.simd.f64x4.select(x < y, one, zero) })
+        M_EQ => map2(mut mem, d, a, b, len, { x, y => std.simd.f64x4.select(x == y, one, zero) })
+        M_NOT => map2(mut mem, d, a, b, len, { x, _ => std.simd.f64x4.select(x == zero, one, zero) })
+        M_FLOOR => map_each(mut mem, d, a, b, len, { x, _ => std.f64.floor(x) })
+        M_CEIL => map_each(mut mem, d, a, b, len, { x, _ => std.f64.ceil(x) })
+        M_TRUNC => map_each(mut mem, d, a, b, len, { x, _ => std.f64.trunc(x) })
+        M_FLIP => map_each(mut mem, d, a, b, len, { x, y => std.f64.from_bits(x.to_bits() ^ (y.to_i64().to_u64() << 63)) })
+        M_AND => map_each(mut mem, d, a, b, len, { x, y => std.f64.from_bits(x.to_bits() & y.to_bits()) })
+        M_OR => map_each(mut mem, d, a, b, len, { x, y => std.f64.from_bits(x.to_bits() | y.to_bits()) })
+        M_XOR => map_each(mut mem, d, a, b, len, { x, y => std.f64.from_bits(x.to_bits() ^ y.to_bits()) })
+        M_BITS => map_each(mut mem, d, a, b, len, { x, _ => std.f64.from_bits(x.to_i32().to_i64().to_u64()) })
+        M_WHOLE => map_each(mut mem, d, a, b, len, { x, _ => x.to_bits().to_i64().to_f64() })
+        M_SHIFT => map_each(mut mem, d, a, b, len, { x, y => bitshift(x, y) })
+        M_ATAN => map_each(mut mem, d, a, b, len, { x, y => atan_deg(x, y) })
+        M_POW => map_each(mut mem, d, a, b, len, { x, y => std.f64.pow(x, y) })
+        M_LN => map_each(mut mem, d, a, b, len, { x, _ => std.f64.ln(x) })
+        _ => map_each(mut mem, d, a, b, len, { x, _ => std.f64.log10(x) })
     }
 }
 
@@ -381,8 +381,8 @@ pub fn Shape.interpret(s: Shape, consts: [i16], mut lanes: [i16], binds: [u32], 
         from += STRIP
     }
 }
-@inline priv fn high(a: i16, b: i16) -> i16 { ((2 * a.to_i32() * b.to_i32() + 32768) >> 16).to_i16() }
-@inline(always) priv fn narrow_each(mut v: [i16], d: u64, a: u64, b: u64, c: u64, f: (i16, i16, i16) -> i16) {
+@inline @overflow(wrap) priv fn high(a: i16, b: i16) -> i16 { ((2 * a.to_i32() * b.to_i32() + 32768) >> 16).to_i16() }
+@inline(always) @overflow(wrap) priv fn narrow_each(mut v: [i16], d: u64, a: u64, b: u64, c: u64, f: (i16, i16, i16) -> i16) {
     for i in 0..STRIP { v[d + i] = f(v[a + i], v[b + i], v[c + i]) }
 }
 @overflow(wrap) priv fn narrow_strip(op: u8, mut v: [i16], d: u64, a: u64, b: u64, c: u64, k: i16) {
