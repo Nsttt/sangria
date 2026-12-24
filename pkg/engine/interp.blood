@@ -173,6 +173,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         let .Some(g) = load_shading(mut d, res, sh, 0.1 / std.f64.max(1.0e-12, m.mean_scale())) else { return }
         let gs = d.get(p, "ExtGState")
         let k = if is_dict(gs) { number_of(mut d, gs, "ca", 1.0).to_f32() } else { 1.0f32 }
+        ready_shade(mut g, inv, m)
         c.book.sources.push(.Shade(ShadeUse { shading: move g, inv: inv, fwd: m }))
         c.push(Item { source: (c.book.sources.len() - 1).to_u32(), alpha: alpha * k, ..it })
         return
@@ -1004,6 +1005,7 @@ fn Ctx.exec(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, src: [u8], mut f: Frame, v
                 if load_shading(mut d, res, o, 0.1 / std.f64.max(1.0e-12, f.s.ctm.mean_scale())) is .Some(g) {
                     let q = g.clone()
                     q.background = .None
+                    ready_shade(mut q, inv, f.s.ctm)
                     c.book.sources.push(.Shade(ShadeUse { shading: move q, inv: inv, fwd: f.s.ctm }))
                     c.push(Item { op: .Shade, blend: f.s.blend, clip: f.s.clip, smask: f.s.smask, alpha: f.s.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: f.s.clip_box })
                 }
