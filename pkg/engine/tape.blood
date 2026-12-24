@@ -156,10 +156,10 @@ fn Tape.fill(mut t: Tape, s: [u8], stop: u64) {
     t.end = n
 }
 
-/// Position just after the first operator that starts at or after `from`.
+/// Position just after the first operator that starts at or after `from`, or `none` if there is not one within `REACH` bytes.
 @overflow(wrap)
-fn after_operator(s: [u8], from: u64) -> u64 {
-    let n = s.len()
+fn after_operator(s: [u8], from: u64, none: u64) -> u64 {
+    let n = std.num.min(s.len(), from + REACH)
     let i = from
     // The boundary may cut a token in two.
     while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }
@@ -170,23 +170,25 @@ fn after_operator(s: [u8], from: u64) -> u64 {
         if k == 4 { while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
         if c == '%' { while i < n && s[i] != 10 && s[i] != 13 { i += 1 }; continue }
         if c == '/' { i += 1; while i < n && (CLASS[s[i].to_u64()] & 3) == 0 { i += 1 }; continue }
-        if c == '(' { i = skip_group(s, i); continue }
+        if c == '(' { i = skip_group(s[0..n], i); continue }
         if c == '<' && i + 1 < n && s[i + 1] != '<' { while i < n && s[i] != '>' { i += 1 } }
         i += 1
     }
-    n
+    none
 }
+/// Far more than the operands of any operator, so that a stream of nothing but blanks is not walked once per chunk.
+const REACH: u64 = 1_048_576
 
 pub fn tapes(s: [u8], chunk: u64) -> Vec<Tape> needs { std.tasks.Tasks } {
     let parts = std.num.max(1, s.len() / chunk)
     let size = s.len() / parts
     let idx: Vec<u64> = [i for i in 0..parts]
     let v = std.tasks.par_map_dynamic(idx, 1) { i =>
-        let from = if i == 0 { 0u64 } else { after_operator(s, i * size) }
+        let from = if i == 0 { 0u64 } else { after_operator(s, i * size, s.len()) }
         let t = Tape.at(from)
         let stop = if i + 1 == parts { s.len() } else { (i + 1) * size }
         // `stop` is where the next chunk starts guessing: the operator that crosses it is still ours.
-        if i + 1 == parts { t.fill(s, s.len()) } else if from < s.len() { t.fill(s, after_operator(s, stop)) }
+        if i + 1 == parts { t.fill(s, s.len()) } else if from < s.len() { t.fill(s, after_operator(s, stop, stop)) }
         t
     }
     // Stitch: every chunk must begin where the one before it stopped.

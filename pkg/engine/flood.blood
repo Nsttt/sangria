@@ -134,7 +134,7 @@ fn Ctx.flood(mut c: Ctx, mut d: cos.Doc, p: cos.Page, s: State) -> bool needs { 
     let idx: Vec<u64> = [i for i in 0..list.len()]
     let read = std.tasks.par_map_dynamic(idx, 1) { i =>
         let r = list[i]
-        let (one, _, whole) = codec.inflate_rows(data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE }, if i == 0 { all } else { rest })
+        let (one, _, whole) = codec.inflate_rows(data[r.0..r.0 + r.1], codec.RowPlan { predictor: 1, colors: 1, bpc: 8, columns: SLICE, rows: (67_108_864 + r.1 * 64) / SLICE.to_u64() + 1 }, if i == 0 { all } else { rest })
         // What a damaged stream still gives is for the ordinary path to say.
         if !whole && one.bad == 0 { one.bad = 33 }
         one
