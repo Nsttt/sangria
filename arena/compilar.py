@@ -15,7 +15,7 @@ BLOOD_SHA256 = '6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a
             tar -xzf {tar_blood} && rm {tar_blood}
         fi
         rm -rf {shlex.quote(dir_sangria)}
-        git clone -q --depth 1 --branch {SANGRIA_TAG} https://github.com/USUARIO/sangria.git {shlex.quote(dir_sangria)}
+        git clone -q --depth 1 --branch {SANGRIA_TAG} https://github.com/Nsttt/sangria.git {shlex.quote(dir_sangria)}
         cd {shlex.quote(dir_sangria)}
         BLOOD_TOOLCHAIN=local {shlex.quote(dir_blood)}/blood build app.main --opt 3 -o {shlex.quote(os.path.join(BIN, 'sangria'))}
     ''']))
