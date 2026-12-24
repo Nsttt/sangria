@@ -50,6 +50,7 @@ fn held(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> (f64, f64) {
 }
 /// `stroke_ink` with a pen that is sure to end.
 fn ink(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> rast.Ink {
+    if !k.dash.is_empty() && p.ops.contains(geo.CLOSE) { return ink(cut_open(p), q, k, wide) }
     let (width, tol) = held(p, q, k, wide)
     if !k.dash.is_empty() && (endless(p, q.m) || dash_count(p, q, k) > (if width < k.width || tol > TOL || k.width * (std.f64.abs(q.m.a) + std.f64.abs(q.m.b) + std.f64.abs(q.m.c) + std.f64.abs(q.m.d)) > 4.0 * WIDE_PEN { MOST_WIDE_DASHES } else { MOST_DASHES })) {
         return rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter }, q.m, tol, 0.0, q.view)
@@ -138,4 +139,28 @@ fn drop_points(move p: geo.Path) -> geo.Path {
         k += n
     }
     if any { out } else { p }
+}
+
+/// The same path with every closing line written out. Dashes begin at the first point and end at the last one, and the two are
+/// not joined there even when both are ink: every reader does it so.
+fn cut_open(p: geo.Path) -> geo.Path {
+    let out = geo.Path.new()
+    let (sx, sy): (f64, f64) = (0.0, 0.0)
+    let k: u64 = 0
+    let shut = false
+    for op in p.ops {
+        if op == geo.CLOSE {
+            if !out.is_empty() && !shut { out.line_to(sx, sy) }
+            shut = true
+            continue
+        }
+        let n: u64 = if op == geo.CUBIC { 6 } else { 2 }
+        if k + n > p.pts.len() { break }
+        if op == geo.MOVE { sx = p.pts[k]; sy = p.pts[k + 1] } else if shut { out.move_to(sx, sy) }
+        shut = false
+        out.ops.push(op)
+        for i in k..k + n { out.pts.push(p.pts[i]) }
+        k += n
+    }
+    out
 }

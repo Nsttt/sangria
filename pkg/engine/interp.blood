@@ -536,7 +536,7 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     if group {
         let box = s.clip_box
         if bb.len() >= 4 { box = box.meet(rect_of(bb).transform(s.ctm).cover()) }
-        if box.is_empty() { return }
+        if box.is_empty() { c.blended = blended; return }
         // A group that may turn out to be no more than its objects painted straight on the page leaves the clip to them.
         let plain = opaque && !knock && !c.knock
         let o = outer.clone()
