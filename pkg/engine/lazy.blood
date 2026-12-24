@@ -68,7 +68,7 @@ fn Ctx.later(mut c: Ctx, move q: Pending) -> u32 {
 }
 
 /// A form tile to be drawn when all its shapes are there. Those of a level only need the ones below.
-@derive(Copy) struct Oven { source: u32, scene: u32, side: u32, level: u32 }
+@derive(Copy) struct Oven { source: u32, scene: u32, w: u32, h: u32, level: u32 }
 
 /// [[Ctx.seal]] for a scene that nobody draws until later: its shapes can wait for the rest. `side`: of its tile, if any.
 fn Ctx.seal_soon(mut c: Ctx, move saved: Vec<Item>, side: u32) -> u32 needs { std.tasks.Tasks, std.sys.Fs } {
@@ -106,16 +106,16 @@ fn Ctx.bake(mut c: Ctx) needs { std.tasks.Tasks } {
         let now = todo.filter { o => o.level == level }
         let book: view Book = c.book
         let strips: Vec<(Oven, u32)> = []
-        for o in now { let y: u32 = 0; while y < o.side { strips.push((o, y)); y += OVEN_ROWS } }
-        let done = std.tasks.par_map_dynamic(strips, 1) { s => rasterize_part(book, s.0.scene, geo.IRect { x0: 0, y0: s.1.to_i32(), x1: s.0.side.to_i32(), y1: std.num.min(s.0.side, s.1 + OVEN_ROWS).to_i32() }) }
+        for o in now { let y: u32 = 0; while y < o.h { strips.push((o, y)); y += OVEN_ROWS } }
+        let done = std.tasks.par_map_dynamic(strips, 1) { s => rasterize_part(book, s.0.scene, geo.IRect { x0: 0, y0: s.1.to_i32(), x1: s.0.w.to_i32(), y1: std.num.min(s.0.h, s.1 + OVEN_ROWS).to_i32() }) }
         let i: u64 = 0
         let px: Vec<f32> = []
         for part in move done {
             let o = strips[i].0
             i += 1
-            if strips[i - 1].1 == 0 { px = move part; px.reserve(o.side.to_u64() * o.side.to_u64() * 4 - px.len()) } else { px.append_copy(part) }
+            if strips[i - 1].1 == 0 { px = move part; px.reserve(o.w.to_u64() * o.h.to_u64() * 4 - px.len()) } else { px.append_copy(part) }
             if i == strips.len() || strips[i].1 == 0 {
-                c.book.sources[o.source.to_u64()] = .Texture(Texture { w: o.side, h: o.side, px: std.mem.take(mut px), inv: geo.Mat.identity() })
+                c.book.sources[o.source.to_u64()] = .Texture(Texture { w: o.w, h: o.h, px: std.mem.take(mut px), inv: geo.Mat.identity() })
             }
         }
         left -= now.len()

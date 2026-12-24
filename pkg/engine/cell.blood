@@ -1,0 +1,261 @@
+/// Repeated pattern cells: a texture of one step, averaged beforehand over what a pixel covers, so that one look-up per pixel
+/// gives the mean of the pattern over that pixel.
+namespace engine
+
+/// Cells smaller than this on the page (in its pixels) are seen only through their mean color.
+const DUST: f64 = 0.3
+
+/// Texels for a step of `v` pixels: many per pixel while cells are small, fewer as they grow and their edges matter less.
+/// Inside another texture (`inner`) every pixel is already a fraction of one of the page.
+fn cell_side(v: f64, inner: bool) -> u32 {
+    let k = if inner { if v <= 32.0 { 4.0 } else { 2.0 } } else if v <= 16.0 { 16.0 } else if v <= 128.0 { 8.0 } else if v <= 256.0 { 4.0 } else { 2.0 }
+    std.f64.clamp(std.f64.ceil(v * k - 1.0e-6), if v < 1.0 || inner { 32.0 } else { 64.0 }, 2048.0).to_u32()
+}
+
+@derive(Copy)
+struct Tap { x: u64, y: u64, k: f32 }
+
+/// Bilinear samples spread evenly along `e` (texels) around a point `p` texels from the start of its texel, merged by texel.
+fn taps_along(e: (f64, f64), p: (f64, f64), w: u64, h: u64) -> Vec<Tap> {
+    let out: Vec<Tap> = []
+    let long = std.f64.max(std.f64.abs(e.0), std.f64.abs(e.1))
+    let n = std.f64.clamp(std.f64.round(long), 1.0, 64.0)
+    for i in 0..n.to_u64() {
+        let t = (i.to_f64() + 0.5) / n - 0.5
+        let x = p.0 + t * e.0 - 0.5
+        let y = p.1 + t * e.1 - 0.5
+        let fx = std.f64.floor(x + 1.0e-4)
+        let fy = std.f64.floor(y + 1.0e-4)
+        let ax = std.f64.clamp(x - fx, 0.0, 1.0)
+        let ay = std.f64.clamp(y - fy, 0.0, 1.0)
+        for c in 0..4u64 {
+            let k = (if c % 2 == 0 { 1.0 - ax } else { ax }) * (if c < 2 { 1.0 - ay } else { ay }) / n
+            if k < 1.0e-6 { continue }
+            let tx = around(fx + (c % 2).to_f64(), w)
+            let ty = around(fy + (c / 2).to_f64(), h)
+            let j: u64 = 0
+            while j < out.len() && (out[j].x != tx || out[j].y != ty) { j += 1 }
+            if j < out.len() { let o = out[j]; o.k += k.to_f32(); out[j] = o } else { out.push(Tap { x: tx, y: ty, k: k.to_f32() }) }
+        }
+    }
+    out
+}
+fn around(v: f64, n: u64) -> u64 { let m = n.to_f64(); std.num.min(std.f64.max(0.0, v - m * std.f64.floor(v / m)).to_u64(), n - 1) }
+
+@overflow(wrap)
+fn axpy(mut d: [f32], s: [f32], k: f32) {
+    let n = std.num.min(d.len(), s.len())
+    let q = std.simd.f32x4.splat(k)
+    let i: u64 = 0
+    while i + 16 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.f32x4.load_slice(s, i), q, std.simd.f32x4.load_slice(d, i)), mut d, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.f32x4.load_slice(s, i + 4), q, std.simd.f32x4.load_slice(d, i + 4)), mut d, i + 4)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.f32x4.load_slice(s, i + 8), q, std.simd.f32x4.load_slice(d, i + 8)), mut d, i + 8)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.f32x4.load_slice(s, i + 12), q, std.simd.f32x4.load_slice(d, i + 12)), mut d, i + 12)
+        i += 16
+    }
+    while i + 4 <= n { std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.f32x4.load_slice(s, i), q, std.simd.f32x4.load_slice(d, i)), mut d, i); i += 4 }
+}
+
+/// Row `j` of the sum of shifted copies.
+fn gather_row(src: [f32], w: u64, h: u64, taps: [Tap], pad: u64, j: u64, mut d: [f32]) {
+    for t in taps {
+        let s = ((j + t.y) % h) * w * 4
+        axpy(mut d[0..(w - t.x) * 4], src[s + t.x * 4..s + w * 4], t.k)
+        if t.x + pad > 0 { axpy(mut d[(w - t.x) * 4..(w + pad) * 4], src[s..s + (t.x + pad) * 4], t.k) }
+    }
+}
+/// Weighted sum of shifted copies of a texture that wraps around. `pad` repeats the first column and row at the end.
+fn gather(src: [f32], w: u64, h: u64, taps: [Tap], pad: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled((w + pad) * (h + pad) * 4, 0.0f32)
+    let wide = (w + pad) * 4
+    if w * h * taps.len() < 400_000 {
+        for j in 0..h + pad { gather_row(src, w, h, taps, pad, j, mut out.items.slice_mut(j * wide, (j + 1) * wide)) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut out.view_of_mut(), wide * 8) { b, mut rows =>
+            for j in 0..rows.len() / wide { gather_row(src, w, h, taps, pad, b * 8 + j, mut rows[j * wide..(j + 1) * wide]) }
+        }
+    }
+    out
+}
+
+/// Whether one pixel is a whole number of texels each way, so that its edges fall between them.
+fn aligned(ex: (f64, f64), ey: (f64, f64)) -> bool {
+    let all = whole(ex.0) && whole(ex.1) && whole(ey.0) && whole(ey.1)
+    all && ((ex.1 == 0.0 && ey.0 == 0.0) || (ex.0 == 0.0 && ey.1 == 0.0))
+}
+fn whole(v: f64) -> bool { std.f64.abs(v - std.f64.round(v)) < 1.0e-6 }
+
+/// The texture averaged over the parallelogram `ex`, `ey` (texels) a pixel covers, at points `p` from the start of each texel.
+/// The texels are means themselves and the look-up is linear, which blurs a little more: the parallelogram shrinks to make up
+/// for it, keeping the second moment of the whole filter that of the exact one.
+fn soften(src: [f32], w: u64, h: u64, ex: (f64, f64), ey: (f64, f64), p: (f64, f64), exact: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let kx = 1.0
+    let ky = 1.0
+    if !exact {
+        kx = std.f64.max(0.25, 1.0 - BLUR * 12.0 / std.f64.max(1.0e-9, ex.0 * ex.0 + ex.1 * ex.1)).sqrt()
+        ky = std.f64.max(0.25, 1.0 - BLUR * 12.0 / std.f64.max(1.0e-9, ey.0 * ey.0 + ey.1 * ey.1)).sqrt()
+    }
+    // Each pass brings the start along its own axis, or its samples would fall between the texels of the other.
+    let flat = std.f64.abs(ex.0) >= std.f64.abs(ex.1)
+    let half = gather(src, w, h, taps_along((ex.0 * kx, ex.1 * kx), if flat { (p.0, 0.5) } else { (0.5, p.1) }, w, h), 0)
+    gather(half, w, h, taps_along((ey.0 * ky, ey.1 * ky), if flat { (0.5, p.1) } else { (p.0, 0.5) }, w, h), 1)
+}
+/// Second moment (texels squared) the texture and its look-ups add.
+const BLUR: f64 = 0.25
+
+fn wrapped(v: f64, n: f64) -> f64 { let r = v - n * std.f64.floor(v / n); if r >= 0.0 && r < n { r } else { 0.0 } }
+
+/// Room for `n` floats, whatever they are: rows are written only where something is covered.
+fn grow(mut v: Vec<f32>, n: u64) { if v.len() < n { v.reserve(n - v.len()); while v.len() < n { v.push(0.0f32) } } }
+
+/// One linear look-up per pixel in a softened texture, only where `m` covers something.
+@overflow(wrap)
+fn sample_cell(t: Texture, inv_: geo.Mat, tint: [f32; 3], m: rast.Mask, mut out: Vec<f32>) {
+    let box = m.box
+    let n = box.w().to_u64()
+    grow(mut out, area4(box))
+    let w = t.w.to_f64()
+    let h = t.h.to_f64()
+    let wide = t.w.to_u64() + 1
+    if t.px.len() < wide * (t.h.to_u64() + 1) * 4 { return }
+    let (du, dv) = (fixed(wrapped(inv_.a, w)), fixed(wrapped(inv_.b, h)))
+    let color = std.simd.f32x4.from_array([tint[0], tint[1], tint[2], 1.0])
+    let (ew, eh) = (t.w.to_i64() << FRACTION, t.h.to_i64() << FRACTION)
+    let px = t.px.view_of()
+    for y in box.y0..box.y1 {
+        let r = (y - box.y0).to_u64() * n
+        let cov = m.data.view_of()[r..r + n]
+        let (u, v) = inv_.apply(box.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let a = std.num.min(fixed(wrapped(u, w)), ew - 1)
+        let b = std.num.min(fixed(wrapped(v, h)), eh - 1)
+        for i in 0..n {
+            if cov[i] != 0 {
+                std.simd.f32x4.store_slice(look(px, wide, a, b) * color, mut out, (r + i) * 4)
+            }
+            // Both steps are less than the texture is long.
+            a += du
+            b += dv
+            if a >= ew { a -= ew }
+            if b >= eh { b -= eh }
+        }
+    }
+}
+
+/// Most texels all the cells of a page may take; past that they are drawn small.
+const CELL_POOL: u64 = 16_000_000
+/// Side of the texture whose mean stands for a cell too small to be seen.
+const DUST_SIDE: u32 = 32
+
+/// A pattern ready to be repeated: its content, box and steps, and the color of an uncolored one.
+struct Motif { data: [u8], res: cos.Obj, cell: geo.Rect, xs: f64, ys: f64, ink: Ink, colored: bool, depth: u32 }
+
+/// Draws one step of the pattern on `tw` x `th` texels, each `grain` page pixels wide, uncolored content in `ink`. Second, whether
+/// anything in it blends.
+fn Ctx.draw_cell(mut c: Ctx, mut d: cos.Doc, g: Motif, ink: Ink, to: geo.Mat, tw: u32, th: u32, grain: f64) -> (Vec<f32>, bool) needs { std.tasks.Tasks, std.sys.Fs } {
+    let saved = std.mem.take(mut c.items)
+    let blended = c.blended
+    c.blended = false
+    let coarse = c.grain
+    let knock = c.knock
+    c.knock = false
+    c.grain = grain
+    let q = State { ctm: to, clip_box: geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() } }
+    // A cell bigger than its step spills over its neighbours.
+    let nx = std.f64.clamp(std.f64.ceil((g.cell.x1 - g.cell.x0) / g.xs - 1.0e-9), 1.0, 4.0).to_i32()
+    let ny = std.f64.clamp(std.f64.ceil((g.cell.y1 - g.cell.y0) / g.ys - 1.0e-9), 1.0, 4.0).to_i32()
+    for j in 0..ny { for i in 0..nx {
+        let t = geo.Mat.translate(-(i.to_f64()) * g.xs, -(j.to_f64()) * g.ys).then(to)
+        c.run_cell(mut d, g.res, g.data, t, g.cell, q, ink, g.colored, g.depth)
+    } }
+    let size = c.size
+    c.size = [tw, th]
+    let sc = c.seal(move saved)
+    c.size = size
+    let mixes = c.blended
+    c.blended = blended
+    c.grain = coarse
+    c.knock = knock
+    (rasterize_rgba(c.book, sc, tw, th), mixes)
+}
+/// Whether all there is in a texture is white, more or less opaque.
+fn all_white(px: [f32]) -> bool {
+    let i: u64 = 0
+    while i + 3 < px.len() { let a = px[i + 3]; if std.f32.abs(px[i] - a) > 1.0e-4 || std.f32.abs(px[i + 1] - a) > 1.0e-4 || std.f32.abs(px[i + 2] - a) > 1.0e-4 { return false }; i += 4 }
+    true
+}
+
+@overflow(wrap)
+fn stir(v: [f64]) -> u64 { let h: u64 = 14695981039346656037; for x in v { h = (h ^ x.to_bits()) * 1099511628211; h = h ^ (h >> 29) }; h }
+
+/// Fills `it` with a pattern whose steps are `dw` x `dh` pixels; `inv` takes pixels to pattern space.
+fn Ctx.repeat(mut c: Ctx, mut d: cos.Doc, it: Item, g: Motif, inv: geo.Mat, dw: f64, dh: f64) needs { std.tasks.Tasks, std.sys.Fs } {
+    let id = ref_key(ink_ref(g.ink))
+    // An uncolored cell is drawn in white and takes its color as it is used, unless what it does inside depends on the color.
+    let tint = if g.colored { [1.0f32, 1.0, 1.0] } else { g.ink.rgb }
+    let dust = dw * c.grain < DUST && dh * c.grain < DUST
+    let full = c.cell_px > CELL_POOL
+    let tw = if dust { DUST_SIDE } else if full { 64 } else { cell_side(dw, c.grain < 1.0) }
+    let th = if dust { DUST_SIDE } else if full { 64 } else { cell_side(dh, c.grain < 1.0) }
+    let to = geo.Mat { a: tw.to_f64() / g.xs, d: th.to_f64() / g.ys, e: -g.cell.x0 * tw.to_f64() / g.xs, f: -g.cell.y0 * th.to_f64() / g.ys }
+    let name = id ^ if dust { 1u64 << 59 } else { 0 }
+    let sides = (tw.to_u64() << 32) | th.to_u64()
+    let own = (name, sides, if g.colored { 0u64 } else { stir([g.ink.rgb[0].to_f64(), g.ink.rgb[1].to_f64(), g.ink.rgb[2].to_f64()]) | 1 })
+    let at = if id == 0 { NONE } else { c.cells.get_cloned((name, sides, 0)) ?? c.cells.get_cloned(own) ?? NONE }
+    if at == NONE {
+        let grain = c.grain * std.f64.max(dw / tw.to_f64(), dh / th.to_f64())
+        // In white first: when nothing but the color of the ink is in it, that is all any ink needs.
+        let (px, mixes) = c.draw_cell(mut d, g, if g.colored { g.ink } else { Ink { rgb: [1.0, 1.0, 1.0], ..g.ink } }, to, tw, th, grain)
+        let shared = g.colored || (!mixes && all_white(px))
+        if !shared { let (again, _) = c.draw_cell(mut d, g, g.ink, to, tw, th, grain); px = again.clone(); if id == 0 { tint = [1.0, 1.0, 1.0] } }
+        if dust { px = mean(px) }
+        c.cell_px += px.len() / 4
+        c.book.sources.push(.Texture(Texture { w: if dust { 1 } else { tw }, h: if dust { 1 } else { th }, px: move px, inv: geo.Mat.identity(), wrap: true }))
+        at = (c.book.sources.len() - 1).to_u32()
+        if id != 0 { c.cells.insert(if shared { (name, sides, 0) } else { own }, at) }
+    }
+    // Found under its own color: the color is in it already.
+    if id != 0 && !c.cells.contains((name, sides, 0)) { tint = [1.0, 1.0, 1.0] }
+    if dust {
+        let q: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if c.book.sources[at.to_u64()] is .Texture(t) { q = [t.px[0], t.px[1], t.px[2], t.px[3]] }
+        if q[3] > 0.0 { c.push(Item { rgb: [tint[0] * q[0] / q[3], tint[1] * q[1] / q[3], tint[2] * q[2] / q[3]], alpha: it.alpha * q[3], ..it }) }
+        return
+    }
+    let texels = inv.then(to)
+    let ex = (texels.a, texels.b)
+    let ey = (texels.c, texels.d)
+    if !std.f64.is_finite(texels.a + texels.b + texels.c + texels.d + texels.e + texels.f) { return }
+    // With pixels made of whole texels the look-ups can fall on the very means of those texels.
+    let exact = aligned(ex, ey)
+    let p: (f64, f64) = (0.5, 0.5)
+    if exact {
+        let (u, v) = texels.apply(it.box.x0.to_f64() + 0.5, it.box.y0.to_f64() + 0.5)
+        p = (std.f64.round((u - std.f64.floor(u)) * 256.0) / 256.0, std.f64.round((v - std.f64.floor(v)) * 256.0) / 256.0)
+    }
+    let soft = (at, stir([ex.0, ex.1, ey.0, ey.1, p.0, p.1]))
+    let k = c.softened.get_cloned(soft) ?? NONE
+    if k == NONE {
+        if c.cell_px > CELL_POOL {
+            c.book.sources.push(.Tile(TileUse { texture: at, inv: texels, taps: 4, tint: tint }))
+            c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
+            return
+        }
+        let px: Vec<f32> = []
+        if c.book.sources[at.to_u64()] is .Texture(t) { px = soften(t.px, tw.to_u64(), th.to_u64(), ex, ey, p, exact) }
+        c.cell_px += px.len() / 4
+        c.book.sources.push(.Texture(Texture { w: tw, h: th, px: move px, inv: geo.Mat.identity(), wrap: true }))
+        k = (c.book.sources.len() - 1).to_u32()
+        c.softened.insert(soft, k)
+    }
+    c.book.sources.push(.Cell(TileUse { texture: k, inv: texels.then(geo.Mat.translate(-p.0, -p.1)), taps: 1, tint: tint }))
+    c.push(Item { source: (c.book.sources.len() - 1).to_u32(), ..it })
+}
+fn ink_ref(i: Ink) -> cos.Obj { i.pattern }
+fn mean(px: [f32]) -> Vec<f32> {
+    let s: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0
+    while i + 3 < px.len() { for k in 0..4u64 { s[k] += px[i + k].to_f64() }; i += 4 }
+    let n = std.f64.max(1.0, (px.len() / 4).to_f64())
+    [(s[0] / n).to_f32(), (s[1] / n).to_f32(), (s[2] / n).to_f32(), (s[3] / n).to_f32()]
+}

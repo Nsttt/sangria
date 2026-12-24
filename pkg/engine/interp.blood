@@ -52,7 +52,19 @@ pub struct Ctx {
     space_ids: Map<u64, u32>,
     fonts: Vec<Font>,
     font_ids: Map<u64, u32>,
-    cells: Map<u64, u32>,
+    /// Pattern cells: (pattern, texels, color of an uncolored one) to a texture source, and those averaged for a certain pixel.
+    cells: Map<(u64, u64, u64), u32>,
+    softened: Map<(u32, u64), u32>,
+    cell_px: u64 = 0,
+    /// Textures of nested groups, which forms hold them, and whether one is being drawn.
+    groups: Map<(u64, u64, u32), u32>,
+    mixes: Map<u64, u32>,
+    form_px: u64 = 0,
+    dense: bool = false,
+    /// Whether what is drawn now goes straight into a knockout group.
+    knock: bool = false,
+    /// Page pixels to a pixel of the surface being drawn: less than one inside textures.
+    grain: f64 = 1.0,
     /// Decoded images: (image, reduction, stencil color) to a texture source.
     rasters: Map<(u64, u64, u64), u32>,
     /// Images with an exact picture, and the page pixels in all of those.
@@ -85,7 +97,7 @@ pub struct Ctx {
 }
 fn Ctx.new() -> Ctx {
     Ctx {
-        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), rasters: Map.new(), exact: Set.new(), ovens: [], levels: Map.new(), raw: [], shadings: Map.new(), forms: Map.new(), tiles: Map.new(),
+        book: Book.new(), items: [], spaces: [.Gray, .Rgb, .Cmyk], space_ids: Map.new(), fonts: [], font_ids: Map.new(), cells: Map.new(), softened: Map.new(), groups: Map.new(), mixes: Map.new(), rasters: Map.new(), exact: Set.new(), ovens: [], levels: Map.new(), raw: [], shadings: Map.new(), forms: Map.new(), tiles: Map.new(),
         faint: Map.new(), base: geo.Mat.identity(), deadline: std.perf.now_ns() + MAX_NS,
     }
 }
@@ -212,14 +224,22 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
     let dw = (wx * wx + wy * wy).sqrt()
     let dh = (hx * hx + hy * hy).sqrt()
     // Cells inside cells multiply, so nested patterns only get a handful of direct tiles each.
-    let few = if c.nest == 0 { count * (st.data.len() + 64).to_f64() < 4.0e5 } else { count <= 30.0 }
+    // Many small ones are better from a texture too: drawn in place, the edges they share are mixed twice.
+    let few = if c.nest == 0 { !(count > 16.0 && dw < 64.0 && dh < 64.0) && count * (st.data.len() + 64).to_f64() < 4.0e5 } else if count > 400.0 || dw < 128.0 || dh < 128.0 { false } else {
+        // The count is of a box around the area, which turned patterns fill badly.
+        let seen: u32 = 0
+        for j in 0..(j1 - j0 + 1.0).to_u64() { for i in 0..(i1 - i0 + 1.0).to_u64() {
+            if !cell.transform(geo.Mat.translate((i0 + i.to_f64()) * xs, (j0 + j.to_f64()) * ys).then(m)).cover().meet(it.box).is_empty() { seen += 1 }
+        } }
+        seen <= if dw >= 256.0 && dh >= 256.0 { 64 } else { 30 }
+    }
     if few && c.direct < MAX_DIRECT && dw >= 3.0 && dh >= 3.0 {
         c.direct += count.to_u64()
         // Few enough: run the cell once per tile, exactly where it goes.
         let q = State { ctm: m, clip: s.clip, clip_box: s.clip_box }
         let e = std.mem.replace(mut c.book.edges[it.shape.to_u64()], rast.Edges { lines: [], box: geo.IRect {} })
         c.add_clip(mut q, move e, it.even_odd)
-        let group = alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE
+        let group = alpha < 1.0 || !(s.blend is .Normal) || s.smask != NONE || c.knock
         let g = if group { c.open_group(s, true, false, alpha, q.clip_box) } else { MISSING }
         for j in 0..(j1 - j0 + 1.0).to_u64() {
             for i in 0..(i1 - i0 + 1.0).to_u64() {
@@ -231,54 +251,7 @@ fn Ctx.paint_pattern(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, s: State, it: Ite
         if group { c.close_group(g) }
         return
     }
-    // One cell drawn once, close to device resolution, then repeated.
-    let tiny = dw < 1.0 && dh < 1.0
-    let tw = tile_side(dw)
-    let th = tile_side(dh)
-    let key = ref_key(ink_ref(ink)) ^ (tw.to_u64() << 20) ^ (th.to_u64() << 34) ^ if tiny { 1u64 << 50 } else { 0 }
-    let k: u32 = NONE
-    let to_cell = geo.Mat { a: tw.to_f64() / xs, d: th.to_f64() / ys, e: -cell.x0 * tw.to_f64() / xs, f: -cell.y0 * th.to_f64() / ys }
-    let texels = m_inverse_to(inv, to_cell)
-    if colored && ref_key(ink_ref(ink)) != 0 { if c.cells.get_cloned(key) is .Some(v) { k = v } }
-    let px: Vec<f32> = []
-    if k == NONE {
-        let saved = std.mem.take(mut c.items)
-        let blended = c.blended
-        let box = geo.IRect { x0: 0, y0: 0, x1: tw.to_i32(), y1: th.to_i32() }
-        let q = State { ctm: to_cell, clip_box: box }
-        // A cell bigger than its step spills over its neighbours.
-        let nx = std.f64.clamp(std.f64.ceil((cell.x1 - cell.x0) / xs - 1.0e-9), 1.0, 4.0).to_i32()
-        let ny = std.f64.clamp(std.f64.ceil((cell.y1 - cell.y0) / ys - 1.0e-9), 1.0, 4.0).to_i32()
-        for j in 0..ny { for i in 0..nx {
-            let t = geo.Mat.translate(-(i.to_f64()) * xs, -(j.to_f64()) * ys).then(to_cell)
-            c.run_cell(mut d, r, st.data, t, cell, q, ink, colored, depth)
-        } }
-        let size = c.size
-        c.size = [tw, th]
-        let sc = c.seal(move saved)
-        c.size = size
-        c.blended = blended
-        px = rasterize_rgba(c.book, sc, tw, th)
-        if tiny { px = mean(px) }
-    } else if c.book.sources[k.to_u64()] is .Texture(t) { px = t.px.clone() }
-    let flat = px.len() == 4
-    c.book.sources.push(.Texture(Texture {
-        w: if flat { 1 } else { tw }, h: if flat { 1 } else { th }, px: move px, inv: texels, wrap: true, taps: if flat { 1 } else { 4 },
-    }))
-    let at = (c.book.sources.len() - 1).to_u32()
-    if k == NONE && colored && ref_key(ink_ref(ink)) != 0 { c.cells.insert(key, at) }
-    c.push(Item { source: at, ..it })
-}
-fn ink_ref(i: Ink) -> cos.Obj { i.pattern }
-fn m_inverse_to(inv: geo.Mat, to: geo.Mat) -> geo.Mat { inv.then(to) }
-/// Texels for a step of `v` pixels: exact multiples up close, a fixed 64 once cells are smaller than that.
-fn tile_side(v: f64) -> u32 { std.f64.clamp(std.f64.ceil(if v < 32.0 { 64.0 } else { v * 2.0 }), 1.0, 2048.0).to_u32() }
-fn mean(px: [f32]) -> Vec<f32> {
-    let s: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let i: u64 = 0
-    while i + 3 < px.len() { for k in 0..4u64 { s[k] += px[i + k].to_f64() }; i += 4 }
-    let n = std.f64.max(1.0, (px.len() / 4).to_f64())
-    [(s[0] / n).to_f32(), (s[1] / n).to_f32(), (s[2] / n).to_f32(), (s[3] / n).to_f32()]
+    c.repeat(mut d, it, Motif { data: st.data, res: r, cell: cell, xs: xs, ys: ys, ink: ink, colored: colored, depth: depth }, inv, dw, dh)
 }
 
 fn Ctx.run_cell(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, data: [u8], m: geo.Mat, cell: geo.Rect, q: State, ink: Ink, colored: bool, depth: u32) needs { std.tasks.Tasks, std.sys.Fs } {
@@ -315,8 +288,9 @@ fn Ctx.seal(mut c: Ctx, move saved: Vec<Item>) -> u32 needs { std.tasks.Tasks, s
 // ---- transparency groups ----
 
 fn Ctx.open_group(mut c: Ctx, s: State, isolated: bool, knockout: bool, alpha: f32, box: geo.IRect) -> u32 {
-    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended })
+    c.items.push(Item { op: .Push, blend: s.blend, isolated: isolated, knockout: knockout, clip: s.clip, smask: s.smask, alpha: alpha, box: box, even_odd: c.blended, mate: if c.knock { 1 } else { 0 } })
     c.blended = false
+    c.knock = knockout
     (c.items.len() - 1).to_u32()
 }
 fn Ctx.close_group(mut c: Ctx, at: u32) {
@@ -326,9 +300,10 @@ fn Ctx.close_group(mut c: Ctx, at: u32) {
     // What blends inside an isolated group stays inside; without isolation it has seen the backdrop.
     c.blended = p.even_odd || !(p.blend is .Normal) || (inner && !p.isolated)
     p.even_odd = false
+    c.knock = p.mate == 1
     if c.items.len() - 1 == k || p.box.is_empty() { c.items.truncate(k); return }
     // Nothing the group does can be told from painting straight onto the page.
-    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !(inner && p.isolated) {
+    if p.alpha >= 1.0 && (p.blend is .Normal) && p.smask == NONE && !p.knockout && !c.knock && !(inner && p.isolated) {
         c.items[k].op = .Skip
         if inner { c.blended = true }
         return
@@ -407,15 +382,26 @@ fn Ctx.load_smask(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, s: State
     let saved = std.mem.take(mut c.items)
     let blended = c.blended
     let hidden = c.hidden
+    let knock = c.knock
+    c.knock = false
     c.hidden = 0
+    // Inside finely sampled groups a mask is as sharp as it would be on the page.
+    let step = if c.dense && std.num.min(c.size[0], c.size[1]) >= 256 { MASK_STEP } else { 1 }
     let q = State { ctm: s.ctm, clip_box: page_box(s) }
+    if step > 1 { q.ctm = s.ctm.then(geo.Mat.scale(1.0 / step.to_f64(), 1.0 / step.to_f64())); q.clip_box = coarse_box(q.clip_box, step) }
+    let size = c.size
+    if step > 1 { c.size = [size[0] / step.to_u32() + 2, size[1] / step.to_u32() + 2] }
+    c.grain *= step.to_f64()
     c.form(mut d, res, g, q, depth + 1, true)
     c.hidden = hidden
+    c.knock = knock
     let box = geo.IRect {}
     for it in c.items { if box.is_empty() { box = it.box } else { box = join_box(box, it.box) } }
     let sc = c.seal_soon(move saved, 0)
+    c.size = size
+    c.grain /= step.to_f64()
     c.blended = blended
-    c.book.smasks.push(SoftMask { scene: sc, luminosity: lumi, backdrop: back, transfer: move table, box: box })
+    c.book.smasks.push(SoftMask { scene: sc, luminosity: lumi, backdrop: back, transfer: move table, box: box, step: step })
     (c.book.smasks.len() - 1).to_u32()
 }
 fn page_box(s: State) -> geo.IRect { s.clip_box }
@@ -445,6 +431,9 @@ fn inherited(s: State, c: Ctx) -> u64 {
     h
 }
 
+/// Texels for `v` pixels of a form: at least twice as many, and the margin.
+fn tile_side(v: f64) -> u32 { let s: u32 = 16; while (s - 2 * QUAD_EDGE).to_f64() < v * 2.0 { s *= 2 }; s }
+
 /// Draws a small, often repeated form from a texture of itself. Only for forms whose result cannot depend on what is under
 /// them: isolated groups, and content that never blends, which composes the same one object at a time or all at once.
 /// The texture has at least twice the pixels it is shown at. False when the form has to be drawn the ordinary way.
@@ -462,18 +451,20 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let h = (bx * bx + by * by).sqrt()
     let long = std.f64.max(w, h)
     if !(long <= TILE_PX) || !(r.x1 > r.x0) || !(r.y1 > r.y0) { return false }
-    let side: u32 = 4
-    while side.to_f64() < long * 2.0 { side *= 2 }
-    let key = (id, inherited(outer, c), side)
-    // One clear texel all around, so that the edge of the form is part of the texture.
-    let k = (side - 2).to_f64()
-    let to = geo.Mat { a: k / (r.x1 - r.x0), d: k / (r.y1 - r.y0), e: 1.0 - r.x0 * k / (r.x1 - r.x0), f: 1.0 - r.y0 * k / (r.y1 - r.y0) }
+    // At least twice the pixels it is shown at, and clear texels all around, so that the edge of the form is part of the texture.
+    let sw = tile_side(w)
+    let sh = tile_side(h)
+    let key = (id, inherited(outer, c), (sw << 16) | sh)
+    let kw = (sw - 2 * QUAD_EDGE).to_f64()
+    let kh = (sh - 2 * QUAD_EDGE).to_f64()
+    let z = QUAD_EDGE.to_f64()
+    let to = geo.Mat { a: kw / (r.x1 - r.x0), d: kh / (r.y1 - r.y0), e: z - r.x0 * kw / (r.x1 - r.x0), f: z - r.y0 * kh / (r.y1 - r.y0) }
     let at = c.tiles.get_cloned(key) ?? NONE
     if at == NONE {
         let saved = std.mem.take(mut c.items)
         let blended = c.blended
         c.blended = false
-        let q = State { ctm: to, clip_box: geo.IRect { x1: side.to_i32(), y1: side.to_i32() }, ..outer }
+        let q = State { ctm: to, clip_box: geo.IRect { x0: QUAD_EDGE.to_i32(), y0: QUAD_EDGE.to_i32(), x1: (sw - QUAD_EDGE).to_i32(), y1: (sh - QUAD_EDGE).to_i32() }, ..outer }
         q.clip = NONE
         q.fill_alpha = 1.0
         q.line_alpha = 1.0
@@ -482,24 +473,23 @@ fn Ctx.tile(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
         let deep = c.deep
         c.deep = 0
         c.form_body(mut d, res, f, q, depth)
-        let sc = c.seal_soon(move saved, side)
+        let sc = c.seal_soon(move saved, std.num.max(sw, sh))
         c.blended = blended
-        c.book.sources.push(.Texture(Texture { w: side, h: side, px: [], inv: geo.Mat.identity() }))
+        c.book.sources.push(.Texture(Texture { w: sw, h: sh, px: [], inv: geo.Mat.identity() }))
         at = (c.book.sources.len() - 1).to_u32()
-        c.ovens.push(Oven { source: at, scene: sc, side: side, level: c.deep + 1 })
+        c.ovens.push(Oven { source: at, scene: sc, w: sw, h: sh, level: c.deep + 1 })
         c.levels.insert(at, c.deep + 1)
         c.deep = deep
         c.tiles.insert(key, at)
     }
     c.deep = std.num.max(c.deep, c.levels.get_cloned(at) ?? 0)
     let .Some(inv) = m.invert() else { return true }
-    let e = 1.0 / k
-    let p = geo.Path.new()
-    p.rect(r.x0 - (r.x1 - r.x0) * e, r.y0 - (r.y1 - r.y0) * e, (r.x1 - r.x0) * (1.0 + 2.0 * e), (r.y1 - r.y0) * (1.0 + 2.0 * e))
-    let g = rast.flatten(p, m, TOL)
-    let box = g.box.meet(outer.clip_box)
+    let g = r.transform(m)
+    let box = geo.Rect { x0: g.x0 - 0.5, y0: g.y0 - 0.5, x1: g.x1 + 0.5, y1: g.y1 + 0.5 }.cover().meet(outer.clip_box)
     if box.is_empty() { return true }
-    c.book.sources.push(.Tile(TileUse { texture: at, inv: inv.then(to), taps: if side.to_f64() > long * 3.0 { 4 } else { 3 }, clear: true }))
+    // Four look-ups do for pixels of up to four texels or so; the few forms smaller than that need more of them.
+    let look = TileUse { texture: at, inv: inv.then(to), taps: std.f64.clamp(std.f64.ceil(std.f64.max(kw / std.f64.max(w, 1.0), kh / std.f64.max(h, 1.0))), 1.0, 8.0).to_u32(), bilinear: true }
+    c.book.sources.push(if kw < w * 5.0 && kh < h * 5.0 { .Quad(look) } else { .Tile(look) })
     c.push(Item { op: .Image, blend: outer.blend, clip: outer.clip, smask: outer.smask, alpha: outer.fill_alpha, source: (c.book.sources.len() - 1).to_u32(), box: box })
     true
 }
@@ -512,7 +502,11 @@ fn Ctx.form(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, f: cos.Obj, outer: State, 
     let opaque = outer.fill_alpha >= 1.0 && (outer.blend is .Normal) && outer.smask == NONE
     let alone = d.name(gs) == "Transparency"
     let isolated = alone && flag_of(mut d, gk, "I", false)
-    if !bare && c.hidden == 0 && (alone || opaque) && c.tile(mut d, res, f, outer, isolated, depth) { return }
+    // In a knockout group every object starts from the backdrop again, so its content cannot be drawn on its own.
+    let knock = alone && flag_of(mut d, gk, "K", false)
+    knock = knock || c.knock
+    if !bare && c.hidden == 0 && isolated && !knock && (if c.dense { c.grouped(mut d, res, f, outer, depth) } else { c.fine(mut d, res, f, outer, depth) }) { return }
+    if !bare && c.hidden == 0 && (alone || opaque) && !knock && c.tile(mut d, res, f, outer, isolated, depth) { return }
     let id = ref_key(f)
     let before = c.items.len()
     let blended = c.blended
@@ -609,7 +603,6 @@ fn Ctx.image(mut c: Ctx, mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move data: Op
     if s.fill.pattern is .Null || !stencil { c.push(it); return }
     // A stencil painted with a pattern: the pattern under a soft mask made of the stencil.
     c.book.scenes.push(Scene { items: [Item { op: .Image, shape: shape, source: source, box: box }] })
-    if s.smask != NONE { let k = s.smask.to_u64(); c.book.smasks[k].need = c.book.smasks[k].box }
     c.book.smasks.push(SoftMask { scene: (c.book.scenes.len() - 1).to_u32(), luminosity: false, backdrop: [0.0, 0.0, 0.0], transfer: [], box: box, parent: s.smask })
     let q = s
     q.smask = (c.book.smasks.len() - 1).to_u32()
