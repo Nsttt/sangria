@@ -204,6 +204,53 @@ priv fn cmap_token(d: [u8], mut s: Scan) -> [u8] {
     d[a..b]
 }
 
+/// First character of the text in angle brackets (UTF-16), or the one a name stands for. The usual ligatures are one character.
+priv fn bf_value(w: [u8]) -> Option<u32> {
+    if w.len() > 1 && w[0] == '/' { return bytes_to_unicode(w[1..w.len()]) }
+    if w.is_empty() || w[0] != '<' { return .None }
+    let v: [u32; 4] = [0, 0, 0, 0]
+    let n: u64 = 0
+    for c in w {
+        let h = hex(c)
+        if h == 255 { continue }
+        if n < 16 { v[n / 4] = (v[n / 4] << 4) | h.to_u32() }
+        n += 1
+    }
+    if n == 0 { return .None }
+    if v[0] >= 0xD800 && v[0] < 0xDC00 && v[1] >= 0xDC00 && v[1] < 0xE000 { return .Some(0x10000 + ((v[0] - 0xD800) << 10) + (v[1] - 0xDC00)) }
+    if v[0] == 'f' && n == 8 { if v[1] == 'f' { return .Some(0xFB00) }; if v[1] == 'i' { return .Some(0xFB01) }; if v[1] == 'l' { return .Some(0xFB02) } }
+    if v[0] == 'f' && v[1] == 'f' && n == 12 { if v[2] == 'i' { return .Some(0xFB03) }; if v[2] == 'l' { return .Some(0xFB04) } }
+    .Some(v[0])
+}
+/// Entries of a ToUnicode CMap: the character takes the place of the CID.
+priv fn bf_entries(d: [u8], mut s: Scan, ranges: bool, mut own: Vec<CMapRange>) {
+    while true {
+        let (lo, n) = hex_code(cmap_token(d, mut s))
+        if n == 0 { break }
+        if !ranges {
+            let .Some(u) = bf_value(cmap_token(d, mut s)) else { break }
+            own.push(CMapRange { bytes: n, lo, hi: lo, cid: u })
+            continue
+        }
+        let (hi, k) = hex_code(cmap_token(d, mut s))
+        if k == 0 { break }
+        let t = cmap_token(d, mut s)
+        if !t.is_empty() && t[0] == '[' {
+            let v = lo
+            while true {
+                let e = cmap_token(d, mut s)
+                if e.is_empty() || e[0] == ']' { break }
+                if bf_value(e) is .Some(u) { if v >= lo && v <= hi { own.push(CMapRange { bytes: n, lo: v, hi: v, cid: u }) } }
+                if v == 0xFFFFFFFF { break }
+                v += 1
+            }
+            continue
+        }
+        let .Some(u) = bf_value(t) else { break }
+        if hi >= lo { own.push(CMapRange { bytes: n, lo, hi, cid: u }) }
+    }
+}
+
 /// Embedded CMap stream; `usecmap` resolves through [[CMap.named]] or `base`.
 pub fn CMap.parse(data: [u8], base: Option<CMap>) -> CMap {
     let m = CMap { vertical: false, ranges: [], spaces: [] }
@@ -256,7 +303,7 @@ pub fn CMap.parse(data: [u8], base: Option<CMap>) -> CMap {
                 let r = CMapRange { bytes: n, lo, hi: lo, cid: std.num.clamp(cid, 0, 0x7FFFFFFF).to_u32() }
                 if nd { notdef.push(r) } else { own.push(r) }
             }
-        }
+        } else if std.bytes.eq(w, b"beginbfchar") || std.bytes.eq(w, b"beginbfrange") { bf_entries(data, mut s, w.len() == 12, mut own) }
         last = w
     }
     // What the file says wins over its .notdef ranges, and both over the map that it builds on.

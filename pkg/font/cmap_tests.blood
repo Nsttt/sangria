@@ -80,3 +80,10 @@ test "damaged CMaps still move forward" {
         assert m.next(b"abc", 0).1 >= 1
     }
 }
+
+test "ToUnicode maps give characters" {
+    let m = CMap.parse(b"1 begincodespacerange <0000> <FFFF> endcodespacerange 3 beginbfchar <0029> <0048> <0030><D83DDE00> <0031> <00660069> endbfchar\n2 beginbfrange <0040> <0042> <0061> <0050> <0052> [<0041> /space <0043>] endbfrange", .None)
+    assert m.lookup(2, 0x29) == 0x48 && m.lookup(2, 0x30) == 0x1F600 && m.lookup(2, 0x31) == 0xFB01
+    assert m.lookup(2, 0x42) == 0x63 && m.lookup(2, 0x50) == 0x41 && m.lookup(2, 0x51) == 0x20 && m.lookup(2, 0x52) == 0x43
+    assert m.lookup(2, 0x53) == 0
+}

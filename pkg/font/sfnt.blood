@@ -27,6 +27,7 @@ priv struct Sfnt {
     cmap30: u64 = 0
     cmap10: u64 = 0
     cmap14: u64 = 0
+    gsub: u64 = 0
 }
 
 @inline priv fn is_sfnt(tag: u32) -> bool {
@@ -75,6 +76,8 @@ priv fn parse_sfnt(move data: Vec<u8>, member: u32) -> Face fails { Error } {
     s.post = post
     s.post_len = post_len
     if cmap_len >= 4 { find_cmaps(d, cmap, mut s) }
+    let (gsub, _) = table(d, dir, 0x47535542)
+    s.gsub = gsub
     if cff != 0 && (glyf == 0 || rd32(d, dir) == TAG_OTTO) {
         let c = parse_cff(d, cff, cff_len, s.scale)
         if cff_glyphs(c) > 0 { return cff_face(move data, move c, move s) }

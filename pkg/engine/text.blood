@@ -263,6 +263,8 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
         let flags = int_of(mut d, desc, "Flags", 0)
         let tu = d.get(o, "ToUnicode")
         if tu is .Stream(_) { let s = read(mut d, tu, 67_108_864); f.unicode = .Some(font.CMap.parse(s.data, .None)) }
+        // Identity here says that the codes are the characters.
+        else if tu is .Name(_) { f.unicode = font.CMap.named(d.name(tu)) }
         let known = f.ordering == "Japan1" || f.ordering == "GB1" || f.ordering == "CNS1" || f.ordering == "Korea1" || f.ordering == "KR"
         if known { f.face = system_face(font.system_cjk(f.ordering, name, flags)) }
         else {
@@ -281,13 +283,21 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     }
 }
 
+/// Character of a code by /ToUnicode.
+fn Font.said(f: Font, code: u32) -> Option<u32> {
+    let .Some(m) = f.unicode else { return .None }
+    let v = m.lookup(2, code)
+    if v == 0 && code < 256 { v = m.lookup(1, code) }
+    if v == 0 { .None } else { .Some(v) }
+}
+
 /// (glyph, advance in ems, horizontal squeeze) of a CID.
 fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
     let w = f.cid_widths.get_cloned(cid) ?? f.default_width
     let .Some(face) = f.face else { return (MISSING, w, 1.0) }
     if f.substitute && !f.by_glyph {
         let u: Option<u32> = font.cid_to_unicode(f.ordering, cid)
-        if u is .None { if f.unicode is .Some(m) { let b = [(code >> 8).to_u8(), (code & 255).to_u8()]; let (_, _, v) = m.next(b, 0); if v != 0 { u = .Some(v) } } }
+        if u is .None { u = f.said(code) }
         if u is .None { u = font.windows_cid_to_unicode(cid) }
         let .Some(x) = u else { return (MISSING, w, 1.0) }
         let g = face.gid_by_unicode(x) ?? 0
@@ -299,6 +309,9 @@ fn Font.cid_glyph(f: Font, code: u32, cid: u32) -> (u32, f64, f64) {
             a = other.advance(h) ?? 0.0
             g = h | SPARE
         }
+        // Down a column the width moves nothing, so there is nothing to squeeze; dashes and brackets stand up. Latin letters
+        // stay as they are.
+        if f.vertical && x >= 0x300 { return (if (g & SPARE) == 0 { face.gid_vertical(g) } else { g }, w, 1.0) }
         return (g, w, if a > 0.0 && w > 0.0 && w < a * 0.98 { w / a } else { 1.0 })
     }
     if f.cid_gid.len() > 1 {

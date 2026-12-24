@@ -1,0 +1,67 @@
+/// The one glyph substitution that a PDF needs: the vertical forms of a font that stands in for another (`GSUB`, features
+/// `vert` and `vrt2`, lookups of type 1). Embedded fonts name their vertical glyphs themselves.
+namespace font
+
+const FEATURE_VERT: u32 = 0x76657274
+const FEATURE_VRT2: u32 = 0x76727432
+
+/// The glyph that takes the place of `gid` in vertical writing; the same one when it has no other.
+pub fn Face.gid_vertical(f: Face, gid: u32) -> u32 {
+    let g = f.sfnt.gsub
+    if g == 0 || gid > 65535 { return gid }
+    let d: [u8] = f.data
+    let features = g + rd16(d, g + 6).to_u64()
+    let lookups = g + rd16(d, g + 8).to_u64()
+    let count = rd16(d, lookups)
+    let tried: u32 = 0
+    for i in 0..std.num.min(rd16(d, features), 1024).to_u64() {
+        let e = features + 2 + i * 6
+        let tag = rd32(d, e)
+        if tag != FEATURE_VERT && tag != FEATURE_VRT2 { continue }
+        let at = features + rd16(d, e + 4).to_u64()
+        for k in 0..std.num.min(rd16(d, at + 2), 64).to_u64() {
+            let n = rd16(d, at + 4 + k * 2)
+            // Every script repeats the feature: a few looks are enough.
+            if n >= count || tried > 64 { continue }
+            tried += 1
+            let to = gsub_single(d, lookups + rd16(d, lookups + 2 + n.to_u64() * 2).to_u64(), gid)
+            if to != gid { return to }
+        }
+    }
+    gid
+}
+
+/// Single substitution by the lookup at `at`.
+@overflow(wrap) priv fn gsub_single(d: [u8], at: u64, gid: u32) -> u32 {
+    let kind = rd16(d, at)
+    for i in 0..std.num.min(rd16(d, at + 4), 256).to_u64() {
+        let s = at + rd16(d, at + 6 + i * 2).to_u64()
+        let k = kind
+        if k == 7 { k = rd16(d, s + 2); s += rd32(d, s + 4).to_u64() }
+        if k != 1 { continue }
+        let format = rd16(d, s)
+        let .Some(n) = coverage(d, s + rd16(d, s + 2).to_u64(), gid) else { continue }
+        if format == 1 { return (gid + rd16(d, s + 4)) & 65535 }
+        if format == 2 && n < rd16(d, s + 4) { return rd16(d, s + 6 + n.to_u64() * 2) }
+    }
+    gid
+}
+
+/// Index of a glyph in a coverage table.
+@overflow(wrap) priv fn coverage(d: [u8], at: u64, gid: u32) -> Option<u32> {
+    let format = rd16(d, at)
+    let lo: u64 = 0
+    let hi = rd16(d, at + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if format == 1 {
+            let g = rd16(d, at + 4 + mid * 2)
+            if g == gid { return .Some(mid.to_u32()) }
+            if g < gid { lo = mid + 1 } else { hi = mid }
+        } else {
+            let e = at + 4 + mid * 6
+            if gid < rd16(d, e) { hi = mid } else if gid > rd16(d, e + 2) { lo = mid + 1 } else { return .Some(rd16(d, e + 4) + (gid - rd16(d, e))) }
+        }
+    }
+    .None
+}

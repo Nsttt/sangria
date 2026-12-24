@@ -1,0 +1,23 @@
+namespace font
+
+test "vertical forms come from GSUB" {
+    let b = std.bytes.Bytes.new()
+    // version, scripts, features at 10, lookups at 24
+    for v in [1u16, 0, 0, 10, 24] { b.push_u16_be(v) }
+    b.push_u16_be(1)
+    b.push_str("vert")
+    b.push_u16_be(8)
+    for v in [0u16, 1, 0] { b.push_u16_be(v) }
+    // one lookup of type 1 with a subtable of each format
+    for v in [1u16, 4, 1, 0, 2, 10, 24] { b.push_u16_be(v) }
+    for v in [1u16, 6, 10, 1, 1, 7] { b.push_u16_be(v) }
+    b.push_u16_be(0)
+    for v in [2u16, 10, 2, 40, 41, 2, 1, 20, 21, 0] { b.push_u16_be(v) }
+    let g = b.into_vec()
+    let (gl, l) = glyphs_of()
+    let data = sfnt_of([("GSUB", move g), ("glyf", move gl), ("head", head_of()), ("loca", move l), ("maxp", b"\x00\x01\x00\x00\x00\x06")])
+    let f = Face.parse(move data)?
+    assert f.gid_vertical(7) == 17
+    assert f.gid_vertical(21) == 41
+    assert f.gid_vertical(8) == 8 && f.gid_vertical(22) == 22
+}
