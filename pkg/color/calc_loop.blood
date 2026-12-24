@@ -84,7 +84,8 @@ const PERIOD_MASK: u64 = 0xff_ffff_ffff
 pub fn Asm.looped(mut a: Asm, mut l: Loop) -> bool {
     if !l.kernel.native { return false }
     let start = a.w.len()
-    let tries: [(u32, u64); 11] = [(6, 8), (5, 8), (4, 8), (4, 4), (3, 12), (3, 6), (2, 14), (2, 8), (1, 14), (1, 8), (1, 0)]
+    // Eight vectors at once fill the pipes when a round is short, but the counters have to stay in memory.
+    let tries: [(u32, u64); 12] = [(EIGHT, 4), (6, 8), (5, 8), (4, 8), (4, 4), (3, 12), (3, 6), (2, 14), (2, 8), (1, 14), (1, 8), (1, 0)]
     for t in tries {
         a.free = 0xffff_ffff
         a.failed = false
@@ -103,6 +104,7 @@ pub fn Asm.looped(mut a: Asm, mut l: Loop) -> bool {
     a.failed = false
     false
 }
+const EIGHT: u32 = 8
 /// Is result `j` "keep the old value unless a condition holds"? Gives the new value, the condition and whether it is inverted.
 priv fn guarded(k: Kernel, j: u64, reads_once: bool) -> Option<(u32, u32, bool)> {
     let c = k.code[k.outs[j].to_u64()]
@@ -182,7 +184,7 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
     if a.failed { return false }
     // Registers that live through the loop.
     let home: Vec<u32> = []
-    for _ in 0..vectors { for j in 0..vars { home.push(if l.roles[j].class == C_STATE || l.roles[j].class == C_COUNTER { a.take() } else { NONE }) } }
+    for _ in 0..vectors { for j in 0..vars { home.push(if l.roles[j].class == C_STATE || (l.roles[j].class == C_COUNTER && vectors < EIGHT) { a.take() } else { NONE }) } }
     a.keep_constants(k, skip, mut r, room)
     if a.failed { return false }
     // From here x5 counts lanes still to do and the pointers move.
@@ -253,7 +255,7 @@ pub fn Asm.try_looped(mut a: Asm, l: Loop, vectors: u32, room: u64) -> bool {
         // Every lane counted every round.
         let t = a.take()
         a.put(0x4e08_0c00 | (16 << 5) | t)
-        for v in 0..vectors { for j in 0..vars { if l.roles[j].class == C_COUNTER && l.roles[j].flip == flip { let h = home[v.to_u64() * vars + j]; a.rrr(0x4ee0_8400, h, h, t) } } }
+        for v in 0..vectors { for j in 0..vars { if l.roles[j].class == C_COUNTER && l.roles[j].flip == flip { a.bump(home[v.to_u64() * vars + j], first[j], v, 0x4ee0_8400, t) } } }
         a.give(t)
         joined = .Some(a.w.len())
         a.put(0x1400_0000)
@@ -366,6 +368,15 @@ priv fn one_limit(l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool]) -> O
 /// `live` gathers those that do not. `Bare` lets every lane go on and clears the lanes of `live` whose condition fails.
 @derive(Copy, Eq) priv enum Round { Careful, Check, Bare }
 
+/// Adds `x` to (or takes it from) a counter, in its register or in its place in memory.
+priv fn Asm.bump(mut a: Asm, home: u32, at: u32, v: u32, op: u32, x: u32) {
+    if home != NONE { return a.rrr(op, home, home, x) }
+    let t = a.take()
+    a.rr(add_offset(LDR_Q, v), t, pointer(at))
+    a.rrr(op, t, t, x)
+    a.rr(add_offset(STR_Q, v), t, pointer(at))
+    a.give(t)
+}
 /// One round for vector `v` of the group.
 pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [bool], mut r: Alloc, home: [u32], first: [u32], v: u32, mode: Round, period: u32, live: u32, limit: Option<(u32, bool, u32)>, late: [u32]) {
     let check = mode is .Check
@@ -447,7 +458,7 @@ pub fn Asm.round(mut a: Asm, l: Loop, guard: [Option<(u32, u32, bool)>], skip: [
                 a.rr(V_MVN, t, m)
                 m = t
             }
-            a.rrr(V_ISUB, home[j], home[j], m)
+            a.bump(home[j], first[j], v, V_ISUB, m)
             if check {
                 let bit = 1u64 << (GAIN_BIT + j)
                 let b = a.take()
