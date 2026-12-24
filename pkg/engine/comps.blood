@@ -1,0 +1,21 @@
+/// JPEG 2000 files whose components are not the ones the image dictionary asks for.
+namespace engine
+
+/// Leaves in `s` as many components as its color space takes. One more than that is opacity when the dictionary says that the
+/// file carries it; the rest are channels nobody named. A file with too few falls back to the device space of what it has.
+@overflow(wrap)
+fn fit_comps(mut s: Samples, opaque_last: bool) {
+    let have = s.comps
+    let want: u64 = if s.space is .Some(p) { p.comps().to_u64() } else if have < 3 { 1 } else { have }
+    if want > have { want = if have >= 3 { 3 } else { 1 } }
+    if want == have || want == 0 || s.bpc != 8 { return }
+    let n = s.data.len() / have
+    let alpha = opaque_last && have == want + 1 && s.alpha.is_empty()
+    let v = Vec.with_capacity_u8(n * want)
+    for i in 0..n {
+        for k in 0..want { v.push(s.data[i * have + k]) }
+        if alpha { s.alpha.push(s.data[i * have + want]) }
+    }
+    s.data = move v
+    s.comps = want
+}

@@ -167,9 +167,9 @@ priv fn kind_of(name: str) -> Kind {
 }
 /// `short`: the abbreviated keys of inline images too. In a stream, /F is a file name.
 priv fn filters_of(mut d: Doc, dict: Obj, short: bool) -> Vec<Filter> {
-    let f = if short { get_either(mut d, dict, "Filter", "F") } else { d.get(dict, "Filter") }
+    let f = if short { get_either(mut d, dict, "F", "Filter") } else { d.get(dict, "Filter") }
     if f is .Null { return [] }
-    let p = get_either(mut d, dict, "DecodeParms", "DP")
+    let p = if short { get_either(mut d, dict, "DP", "DecodeParms") } else { get_either(mut d, dict, "DecodeParms", "DP") }
     let out: Vec<Filter> = []
     if f is .Name(_) {
         let parms = if p is .Arr(_) { d.at(p, 0) } else { p }

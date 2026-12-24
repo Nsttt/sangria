@@ -95,7 +95,11 @@ fn reduce(p: Pixels, fx: u64, fy: u64, mut out: Vec<f32>) -> (u64, u64) needs { 
 /// Decoded samples of an image dictionary's data, before color conversion.
 struct Samples { w: u64, h: u64, comps: u64, bpc: u64, data: Vec<u8>, space: Option<color.Space>, alpha: Vec<u8>, ready: bool }
 
-fn image_key(mut d: cos.Doc, o: cos.Obj, long: str, short: str) -> cos.Obj { let v = d.get(o, long); if v is .Null { d.get(o, short) } else { v } }
+/// Inline images (plain dictionaries) may abbreviate their keys, and an abbreviation wins over the full name.
+fn image_key(mut d: cos.Doc, o: cos.Obj, long: str, short: str) -> cos.Obj {
+    if o is .Dict(_) { let v = d.get(o, short); return if v is .Null { d.get(o, long) } else { v } }
+    d.get(o, long)
+}
 fn image_int(mut d: cos.Doc, o: cos.Obj, long: str, short: str, other: i64) -> i64 {
     let v = image_key(mut d, o, long, short)
     (d.num(v) ?? other.to_f64()).to_i64()
@@ -170,6 +174,7 @@ fn samples(mut d: cos.Doc, res: cos.Obj, o: cos.Obj, move src: cos.Decoded, mask
     if out.w == 0 || out.h == 0 || out.w > MAX_PIXELS / out.h { return .None }
     // A header far bigger than its data must not reserve gigabytes.
     if out.data.len() < 65536 && out.w * out.h > 268_435_456 { return .None }
+    if src.codec is .Jpx { fit_comps(mut out, int_of(mut d, o, "SMaskInData", 0) != 0) }
     if out.space is .Some(s) {
         let c = s.comps().to_u64()
         if !(src.codec is .None) && c != out.comps && !(src.codec is .Jbig2 { .. }) && !(src.codec is .Fax(_)) {
