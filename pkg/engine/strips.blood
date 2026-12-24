@@ -111,12 +111,28 @@ fn lay_side_by_side(nx: f64, ny: f64, mut all: Vec<Reach>) -> Option<Strips> {
 
 fn plain(it: Item) -> bool { it.op is .Fill && it.source == NONE && it.shape != NONE && (it.blend is .Normal) && it.smask == NONE }
 
+/// The biggest change of color or opacity from one strip to the next.
+fn Strips.contrast(q: Strips) -> f64 {
+    let most = 0.0f32
+    // The cut after a strip that has no end in sight is nowhere.
+    for i in 4..q.value.len() { if q.cut[i / 4 - 1] < 1.0e8 { most = std.f32.max(most, std.f32.abs(q.value[i] - q.value[i - 4])) } }
+    most.to_f64()
+}
+/// What two borders that cross in a pixel can be off, a quarter of the product of their contrasts, stays under a third of a
+/// level below this. (Coverages are multiplied, as if what each border leaves out had nothing to do with the other.)
+const CROSSED: f64 = 0.006
+
 /// Turns every run of strips in one color of opacity after another into one item. Only for scenes with lines of unseen dashes;
-/// answers how many of those are left as they were.
+/// answers how many of those are not drawn as they should be yet: those left as they were, and all if the runs cross each other
+/// or a clip with too much contrast.
 fn Ctx.find_strips(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) -> u64 {
     let n = items.len()
     let left: u64 = 0
     let i: u64 = 0
+    // The two greatest contrasts so far, and the lines in runs.
+    let high = 0.0
+    let next_ = 0.0
+    let inside: u64 = 0
     while i < n {
         if !plain(items[i]) { i += 1; continue }
         let e = i
@@ -154,6 +170,10 @@ fn Ctx.find_strips(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) -> u64 {
             let done = false
             if j - i > 1 {
                 if lay_side_by_side(nx, ny, mut all) is .Some(s) {
+                    let k = s.contrast()
+                    if items[i].clip != NONE { next_ = std.f64.max(next_, std.f64.min(high, 1.0)); high = 1.0 }
+                    if k > high { next_ = high; high = k } else { next_ = std.f64.max(next_, k) }
+                    inside += dashed
                     c.book.strips.push(s.clone())
                     items[i] = Item { op: .Strips, clip: items[i].clip, shape: (c.book.strips.len() - 1).to_u32(), source: 0, box: box }
                     for k in i + 1..j { items[k].op = .Skip; items[k].clip = NONE }
@@ -164,7 +184,7 @@ fn Ctx.find_strips(mut c: Ctx, mut items: Vec<Item>, w: u32, h: u32) -> u64 {
             i = j
         }
     }
-    left
+    if high * next_ > CROSSED { left + inside } else { left }
 }
 /// The item's shape from `box`, unless its own box cuts it further.
 fn Ctx.look_at(c: Ctx, it: Item, box: geo.IRect) -> Look {
