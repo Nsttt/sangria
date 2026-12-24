@@ -218,7 +218,7 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     let budget: u64 = 1_000_000
     while i + 1 < n {
         let a = d.at(w, i)
-        let first = std.f64.max(0.0, d.num(a) ?? 0.0).to_u32()
+        let first = std.f64.clamp(d.num(a) ?? 0.0, 0.0, 65535.0).to_u32()
         let b = d.at(w, i + 1)
         if b is .Arr(_) {
             for k in 0..std.num.min(d.arr_len(b), 65536) { let v = d.at(b, k); f.cid_widths.insert(first + k.to_u32(), (d.num(v) ?? 0.0) / 1000.0) }
@@ -237,7 +237,7 @@ fn load_composite(mut d: cos.Doc, o: cos.Obj, name: str, mut f: Font) needs { st
     n = std.num.min(d.arr_len(w2), 200_000)
     while i + 1 < n {
         let a = d.at(w2, i)
-        let first = std.f64.max(0.0, d.num(a) ?? 0.0).to_u32()
+        let first = std.f64.clamp(d.num(a) ?? 0.0, 0.0, 65535.0).to_u32()
         let b = d.at(w2, i + 1)
         if b is .Arr(_) {
             let v = d.nums(b)

@@ -102,7 +102,7 @@ fn image_key(mut d: cos.Doc, o: cos.Obj, long: str, short: str) -> cos.Obj {
 }
 fn image_int(mut d: cos.Doc, o: cos.Obj, long: str, short: str, other: i64) -> i64 {
     let v = image_key(mut d, o, long, short)
-    (d.num(v) ?? other.to_f64()).to_i64()
+    whole(d.num(v) ?? other.to_f64())
 }
 
 /// `spare` is how many samples per axis would be averaged into one texel anyway: codecs that can leave detail out do.

@@ -7,7 +7,7 @@ test "a pen far wider than everything in view stops growing, and its round corne
     for w in [1.0e5f64, 1.0e12, 1.0e24] {
         let q = Pending { at: 0, path: geo.Path.new(), m: geo.Mat.scale(2.0, 2.0), view: view, pen: .None }
         let k = rast.Stroke { width: w, cap: .Round, join: .Round }
-        let e = ink(p, q, k).edges
+        let e = ink(p, q, k, 0).edges
         assert e.lines.len() < 100_000
     }
 }
@@ -16,5 +16,5 @@ test "ordinary pens are left alone" {
     let p = geo.Path.new()
     p.move_to(0.0, 0.0); p.line_to(10.0, 0.0)
     let q = Pending { at: 0, path: geo.Path.new(), m: geo.Mat.identity(), view: geo.IRect { x1: 100, y1: 100 }, pen: .None }
-    assert held(p, q, rast.Stroke { width: 40.0, cap: .Round, dash: [3.0, 2.0] }) == (40.0, TOL)
+    assert held(p, q, rast.Stroke { width: 40.0, cap: .Round, dash: [3.0, 2.0] }, 0) == (40.0, TOL)
 }

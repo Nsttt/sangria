@@ -4,14 +4,21 @@ namespace engine
 
 /// Pens under this many pixels in radius go through untouched.
 const WIDE_PEN: f64 = 2048.0
-/// Points spent on the round parts of one path with a wider pen.
-const PEN_POINTS: f64 = 2.0e6
+/// Points spent on the round parts of all the paths of a page with wider pens.
+const PEN_POINTS: f64 = 4.0e6
+
+/// How many operators the shapes with wide pens have together: what they cost is shared out among all.
+fn wide_ops(todo: [Pending]) -> u64 {
+    let n: u64 = 0
+    for q in todo { if q.pen is .Some(k) { let m = q.m; if (std.f64.abs(m.a) + std.f64.abs(m.b) + std.f64.abs(m.c) + std.f64.abs(m.d)) * k.width * 0.5 > WIDE_PEN { n += if q.font == NONE { q.path.ops.len() } else { 64 } } } }
+    n
+}
 
 /// The pen to stroke `p` with under `q.m`, and the flattening tolerance.
 ///
 /// Once the pen reaches from every point of the path past everything in view, in its thinnest direction, a wider one paints
 /// the same pixels: only the ends of the segments still matter, and those do not move. So the width stops there.
-fn held(p: geo.Path, q: Pending, k: rast.Stroke) -> (f64, f64) {
+fn held(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> (f64, f64) {
     let m = q.m
     let norm = (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt()
     if !(norm * k.width * 0.5 > WIDE_PEN) { return (k.width, TOL) }
@@ -27,9 +34,10 @@ fn held(p: geo.Path, q: Pending, k: rast.Stroke) -> (f64, f64) {
     width = std.f64.min(width, 2.0e9 / norm)
     let r = width * 0.5 * norm
     let turns = 0.0
-    if k.join is .Round { turns += p.ops.len().to_f64() }
+    let count = std.num.max(wide, p.ops.len()).to_f64()
+    if k.join is .Round { turns += count }
     if k.cap is .Round {
-        let ends = p.ops.len().to_f64()
+        let ends = count
         let period = 0.0
         for v in k.dash { period += v }
         // Dashes have ends of their own: as many as fit in the longest line of the path.
@@ -41,8 +49,52 @@ fn held(p: geo.Path, q: Pending, k: rast.Stroke) -> (f64, f64) {
     (width, std.f64.max(TOL, step * step * r / 12.0))
 }
 /// `stroke_ink` with a pen that is sure to end.
-fn ink(p: geo.Path, q: Pending, k: rast.Stroke) -> rast.Ink {
-    let (width, tol) = held(p, q, k)
+fn ink(p: geo.Path, q: Pending, k: rast.Stroke, wide: u64) -> rast.Ink {
+    let (width, tol) = held(p, q, k, wide)
+    if !k.dash.is_empty() && dash_count(p, q, k) > (if width < k.width || tol > TOL || k.width * (std.f64.abs(q.m.a) + std.f64.abs(q.m.b) + std.f64.abs(q.m.c) + std.f64.abs(q.m.d)) > 4.0 * WIDE_PEN { MOST_WIDE_DASHES } else { MOST_DASHES }) {
+        return rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter }, q.m, tol, 0.0, q.view)
+    }
     if width == k.width { return rast.stroke_ink(p, k, q.m, tol, 0.0, q.view) }
     rast.stroke_ink(p, rast.Stroke { width: width, cap: k.cap, join: k.join, miter: k.miter, dash: k.dash.clone(), phase: k.phase }, q.m, tol, 0.0, q.view)
 }
+
+/// About how many dashes the rasterizer would cut along `p`: those within reach of the view.
+fn dash_count(p: geo.Path, q: Pending, k: rast.Stroke) -> f64 {
+    let period = 0.0
+    for v in k.dash { period += v }
+    if k.dash.is_empty() || !(period > 0.0) { return 0.0 }
+    let m = q.m
+    let norm = (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt()
+    let r = k.width * 0.5 * norm + 2.0
+    let across = q.view.w().to_f64() + q.view.h().to_f64() + 4.0 * r
+    let sum = 0.0
+    let i: u64 = 0
+    let (ax, ay): (f64, f64) = (0.0, 0.0)
+    while i + 1 < p.pts.len() {
+        let (x, y) = m.apply(p.pts[i], p.pts[i + 1])
+        if i > 0 { sum += std.f64.min(std.f64.abs(x - ax) + std.f64.abs(y - ay), across) }
+        ax = x
+        ay = y
+        i += 2
+    }
+    // The shortest a user space unit can be on the page; dashes are never finer than 1/128 of a pixel.
+    let thin = std.f64.max(std.f64.abs(m.det()) / std.f64.max(norm, 1.0e-300) * period, 1.0 / 128.0)
+    let n = sum / thin * (k.dash.len() / 2 + 1).to_f64()
+    // The rasterizer blurs fine patterns by itself rather than cut more than a million.
+    if norm * period <= 0.125 { return std.f64.min(n, 1.0e6) }
+    if n >= 0.0 { n } else { 1.0e18 }
+}
+/// More dashes than this in one path come out as a solid line; with pens wider than the page, more than the second.
+const MOST_DASHES: f64 = 4.0e6
+const MOST_WIDE_DASHES: f64 = 1.0e5
+
+/// Rough size in bytes of a shape once flattened, dashes included.
+fn weight(p: geo.Path, q: Pending) -> u64 {
+    let n = (p.ops.len() + 1) * 128
+    if q.pen is .Some(k) { if !k.dash.is_empty() { n += std.f64.min(dash_count(p, q, k), MOST_DASHES).to_u64() * 96 } }
+    n
+}
+/// Flattened shapes of one page may take this much memory; those that do not fit stay out.
+const MOST_EDGES: u64 = 4_000_000_000
+/// And this much is worked out before looking at what it took.
+const EDGE_STEP: u64 = 700_000_000

@@ -79,6 +79,8 @@ pub struct Ctx {
     nest: u32 = 0,
     direct: u64 = 0,
     stopped: bool = false,
+    /// Memory the flattened shapes take.
+    edge_bytes: u64 = 0,
 }
 fn Ctx.new() -> Ctx {
     Ctx {
