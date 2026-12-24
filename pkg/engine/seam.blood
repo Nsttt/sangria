@@ -169,4 +169,4 @@ fn sew_rows(book: Book, scene: u32, it: Item, box: geo.IRect, mut layer: Layer, 
 }
 
 /// Coverage of column `x` in run `g`.
-@inline fn run_at(s: rast.Spans, g: rast.Run, x: i32) -> u8 { if g.kind is .Mixed { s.data[g.at.to_u64() + (x - g.x).to_u64()] } else { g.alpha } }
+@inline @overflow(wrap) fn run_at(s: rast.Spans, g: rast.Run, x: i32) -> u8 { if g.kind is .Mixed { s.data[g.at.to_u64() + (x - g.x).to_u64()] } else { g.alpha } }
