@@ -116,10 +116,8 @@ priv fn icc_rgb(model: IccModel, n: u32, c: [f64]) -> [f32; 3] {
 }
 @inline priv fn rgb3(c: [f64]) -> [f32; 3] { [unit(at_or(c, 0, 0.0)).to_f32(), unit(at_or(c, 1, 0.0)).to_f32(), unit(at_or(c, 2, 0.0)).to_f32()] }
 priv fn cmyk(c: [f64]) -> [f32; 3] {
-    let v = cmyk_mix(
-        ink(unit(at_or(c, 0, 0.0)).to_f32(), INK_C), ink(unit(at_or(c, 1, 0.0)).to_f32(), INK_M),
-        ink(unit(at_or(c, 2, 0.0)).to_f32(), INK_Y), unit(at_or(c, 3, 0.0)).to_f32(),
-    ).to_array()
+    let at = [swop_at(at_or(c, 0, 0.0)), swop_at(at_or(c, 1, 0.0)), swop_at(at_or(c, 2, 0.0)), swop_at(at_or(c, 3, 0.0))]
+    let v = swop(at[0], at[1], at[2], at[3]).to_array()
     [v[0] / 255.0, v[1] / 255.0, v[2] / 255.0]
 }
 
@@ -136,26 +134,34 @@ priv fn palette_color(base: Space, table: [u8], i: u64) -> Vec<f64> {
     out
 }
 
-// DeviceCMYK. Printed inks on coated paper (SWOP) mix like light through overlapping dots: the color is the average of the 16
-// possible overprints weighted by the area each one covers. These are the usual sRGB values of those 16 solids, in levels of 255.
-// The bends below move the half tones of each ink halfway between that model and what a press profile gives.
-const INK_C: f32 = -0.12
-const INK_M: f32 = 0.2
-const INK_Y: f32 = 0.2
-@inline priv fn ink(v: f32, bend: f32) -> f32 { v - bend * v * (1.0 - v) }
+// DeviceCMYK has no definition of its own: what readers agree on is ink on coated paper (SWOP), whose half tones are far from
+// linear. The table has 9 levels per ink and the color comes from linear interpolation between its 16 neighbours.
+/// Table cell (0..7) of an ink level and how far into it.
+@derive(Copy) struct Level { cell: u64, part: f32 }
+@inline priv fn swop_level(v: f32) -> Level {
+    // Levels sit every 32 steps of a byte, but the last one is 255.
+    let cell = std.num.min(7, (v / 32.0).to_u64())
+    let from = cell.to_f32() * 32.0
+    Level { cell, part: (v - from) / (if cell == 7 { 31.0f32 } else { 32.0f32 }) }
+}
+@inline priv fn swop_at(v: f64) -> Level { swop_level((unit(v) * 255.0).to_f32()) }
+@inline @overflow(wrap) priv fn swop_entry(i: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([SWOP[i].to_f32(), SWOP[i + 1].to_f32(), SWOP[i + 2].to_f32(), 0.0])
+}
 @inline priv fn mix(a: simd<f32, 4>, b: simd<f32, 4>, t: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.fma(b - a, t, a) }
-@inline priv fn quad(r: f32, g: f32, b: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([r, g, b, 0.0]) }
 
-/// Levels of 255 for ink coverages in 0..1.
-@inline(always) priv fn cmyk_mix(c: f32, m: f32, y: f32, k: f32) -> simd<f32, 4> {
-    let cc = std.simd.f32x4.splat(c)
-    let mm = std.simd.f32x4.splat(m)
-    let yy = std.simd.f32x4.splat(y)
-    let p0 = mix(mix(quad(255.0, 255.0, 255.0), quad(0.0, 174.0, 239.0), cc), mix(quad(236.0, 0.0, 140.0), quad(46.0, 49.0, 146.0), cc), mm)
-    let p1 = mix(mix(quad(255.0, 242.0, 0.0), quad(0.0, 166.0, 81.0), cc), mix(quad(237.0, 28.0, 36.0), quad(54.0, 54.0, 57.0), cc), mm)
-    let q0 = mix(mix(quad(35.0, 31.0, 32.0), quad(0.0, 15.0, 30.0), cc), mix(quad(33.0, 0.0, 6.0), quad(4.0, 0.0, 14.0), cc), mm)
-    let q1 = mix(mix(quad(28.0, 26.0, 0.0), quad(0.0, 18.0, 6.0), cc), mix(quad(32.0, 0.0, 0.0), quad(0.0, 0.0, 0.0), cc), mm)
-    mix(mix(p0, p1, yy), mix(q0, q1, yy), std.simd.f32x4.splat(k))
+@inline @overflow(wrap) priv fn swop_edge(i: u64, k: simd<f32, 4>) -> simd<f32, 4> { mix(swop_entry(i), swop_entry(i + 3), k) }
+
+/// Levels of 255.
+@overflow(wrap) priv fn swop(c: Level, m: Level, y: Level, k: Level) -> simd<f32, 4> {
+    let base = (((c.cell * 9 + m.cell) * 9 + y.cell) * 9 + k.cell) * 3
+    let kk = std.simd.f32x4.splat(k.part)
+    let yy = std.simd.f32x4.splat(y.part)
+    let mm = std.simd.f32x4.splat(m.part)
+    let c0 = mix(mix(swop_edge(base, kk), swop_edge(base + 27, kk), yy), mix(swop_edge(base + 243, kk), swop_edge(base + 270, kk), yy), mm)
+    if c.part == 0.0 { return c0 }
+    let c1 = mix(mix(swop_edge(base + 2187, kk), swop_edge(base + 2214, kk), yy), mix(swop_edge(base + 2430, kk), swop_edge(base + 2457, kk), yy), mm)
+    mix(c0, c1, std.simd.f32x4.splat(c.part))
 }
 
 /// Bytes of sRGB for each value of a byte-sized component.
@@ -183,17 +189,8 @@ priv fn rgb_lut(s: Space, entries: u64, scale: f64) -> Vec<u8> {
     }
 }
 @overflow(wrap) priv fn cmyk_bytes(src: [u8], n: u64, mut dst: [u8]) {
-    let cs: [f32; 256] = [0.0; 256]
-    let ms: [f32; 256] = [0.0; 256]
-    let ys: [f32; 256] = [0.0; 256]
-    let ks: [f32; 256] = [0.0; 256]
-    for i in 0..256u64 {
-        let v = i.to_f32() / 255.0
-        cs[i] = ink(v, INK_C)
-        ms[i] = ink(v, INK_M)
-        ys[i] = ink(v, INK_Y)
-        ks[i] = v
-    }
+    let levels: [Level; 256] = [Level { cell: 0, part: 0.0 }; 256]
+    for i in 0..256u64 { levels[i] = swop_level(i.to_f32()) }
     if src.len() < n * 4 || dst.len() < n * 3 { return }
     let half = std.simd.f32x4.splat(0.5)
     let last: u32 = 0
@@ -203,7 +200,7 @@ priv fn rgb_lut(s: Space, entries: u64, scale: f64) -> Vec<u8> {
         let key = (src[at].to_u32() << 24) | (src[at + 1].to_u32() << 16) | (src[at + 2].to_u32() << 8) | src[at + 3].to_u32()
         if key != last {
             last = key
-            let v = cmyk_mix(cs[src[at].to_u64()], ms[src[at + 1].to_u64()], ys[src[at + 2].to_u64()], ks[src[at + 3].to_u64()])
+            let v = swop(levels[src[at].to_u64()], levels[src[at + 1].to_u64()], levels[src[at + 2].to_u64()], levels[src[at + 3].to_u64()])
             out = (v + half).to_i32().to_array()
         }
         dst[3 * i] = out[0].to_u8()
