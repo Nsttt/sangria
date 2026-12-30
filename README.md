@@ -1,5 +1,7 @@
 # Sangría
 
+[![BloodPkg](https://bloodpkg.org/badge/nsttt/sangria.svg)](https://bloodpkg.org/pkg/nsttt/sangria/)
+
 A PDF renderer written from scratch in [Blood](https://blood-lang.org), for the [PDF arena](https://pdf-arena.com). It has its own
 parser, Deflate, fonts, codecs (JPEG, JPEG 2000, JBIG2, CCITT, LZW), rasterizer, transparency and shadings, and links no library.
 
